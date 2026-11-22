@@ -29,7 +29,7 @@ pub struct Injector {
 
 #[derive(Clone)]
 enum InjectionRoute {
-    Keycodes,
+    Keycodes { source: Option<Language> },
     Native(String),
     Wayland { source: Language, target: Language },
 }
@@ -256,22 +256,6 @@ impl Platform for Linux {
             text: engine::reading::<Self>(keys, lang),
         }
     }
-    fn retype_layout(keys: &[Typed], text: &str, lang: Language) -> Option<Self::Retype> {
-        if engine::reading::<Self>(keys, lang).to_lowercase() != text.to_lowercase() {
-            return Self::retype_completion(text, lang);
-        }
-        Some(Retype {
-            text: text.to_owned(),
-            keys: keys
-                .iter()
-                .map(|t| {
-                    let symbol =
-                        Self::english_char_plain(t.key).is_some_and(|c| !c.is_ascii_alphabetic());
-                    (t.key, t.shift && (lang == Language::English || symbol))
-                })
-                .collect(),
-        })
-    }
     fn retype_text(text: &str) -> Option<Self::Retype> {
         Some(Retype {
             keys: text
@@ -298,7 +282,7 @@ impl Platform for Linux {
         retype.keys.extend(tail.keys);
         retype.text.push_str(&tail.text);
     }
-    fn buffer_after(retype: &Self::Retype) -> Vec<Typed> {
+    fn buffer_after(retype: &Self::Retype, _: Language) -> Vec<Typed> {
         retype
             .keys
             .rsplit(|(key, _)| {
@@ -380,7 +364,6 @@ impl Platform for Linux {
         target_layout: Option<Language>,
     ) -> bool {
         engine.injector.started.store(false, Ordering::Release);
-        *crate::types::lock_forgiving(&engine.injector.route) = InjectionRoute::Keycodes;
         if plan.terminator.is_some_and(Self::is_line_break) {
             return false;
         }
@@ -437,9 +420,11 @@ impl Platform for Linux {
         };
         // These keys already reached the app under the old layout. Switching
         // now and replaying their positions would silently change the suffix.
-        if !plan.preserves_buffered_layout(&buffered, Self::current_layout(), target_layout) {
+        let source = Self::current_layout();
+        if !plan.preserves_buffered_layout(&buffered, source, target_layout) {
             return false;
         }
+        *crate::types::lock_forgiving(&engine.injector.route) = InjectionRoute::Keycodes { source };
         engine.replacement_valid(generation)
     }
     fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Vec<Typed>> {
@@ -608,7 +593,7 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
         capturing: AtomicUsize::new(0),
         locked_mods: AtomicU32::new(0),
         locks_known: AtomicBool::new(false),
-        route: Mutex::new(InjectionRoute::Keycodes),
+        route: Mutex::new(InjectionRoute::Keycodes { source: None }),
     };
 
     // Start accessibility discovery before the first correction without putting
@@ -1074,6 +1059,14 @@ fn inject_once(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Op
     }
     let caps_lock = crate::types::lock_forgiving(&engine.state).caps_lock;
     let active_layout = crate::layout::current_layout()?;
+    let InjectionRoute::Keycodes { source } = route else {
+        return None;
+    };
+    if source != Some(active_layout)
+        && buffered.iter().any(|typed| !Linux::is_terminator(typed.key))
+    {
+        return None;
+    }
     if !crate::layout::prepare_injector(active_layout) {
         return None;
     }

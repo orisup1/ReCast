@@ -151,63 +151,6 @@ fn confirm_edit(
     .map(|_| ())
 }
 
-// Read-only accessibility controls still support ordinary keyboard editing.
-fn replace_suffix_with_keys(
-    expected: &str,
-    replacement: &str,
-    mut snapshot: impl FnMut() -> Option<(String, CFRange)>,
-    mut backspace: impl FnMut() -> Option<()>,
-    mut write: impl FnMut() -> Option<()>,
-) -> Option<()> {
-    let (original, caret) = snapshot()?;
-    let range = suffix_range(&original, caret, expected)?;
-    let original_units: Vec<_> = original.encode_utf16().collect();
-    let mut wanted_units = original_units.clone();
-    wanted_units.splice(
-        range.location as usize..caret.location as usize,
-        replacement.encode_utf16(),
-    );
-    let wanted = String::from_utf16(&wanted_units).ok()?;
-    if wanted.len() > engine::MAX_SELECTION_BYTES {
-        return None;
-    }
-    let mut value = original.clone();
-    let mut position = caret;
-    while position.location > range.location {
-        let (current, current_range) = snapshot()?;
-        if current != value || !same_range(current_range, position) {
-            return None;
-        }
-        backspace()?;
-        let (after, after_range) = wait_for_edit(&mut snapshot, |text, selection| {
-            text != value || !same_range(selection, position)
-        })?;
-        if after_range.length != 0
-            || after_range.location < range.location
-            || after_range.location >= position.location
-        {
-            return None;
-        }
-        let mut remaining = original_units[..after_range.location as usize].to_vec();
-        remaining.extend_from_slice(&original_units[caret.location as usize..]);
-        if String::from_utf16(&remaining).ok()? != after {
-            return None;
-        }
-        value = after;
-        position = after_range;
-    }
-    // Insertion follows only acknowledged deletion, with the entire literal suffix.
-    write()?;
-    confirm_edit(
-        &mut snapshot,
-        &wanted,
-        Some(CFRange {
-            location: range.location + replacement.encode_utf16().count() as isize,
-            length: 0,
-        }),
-    )
-}
-
 fn text_snapshot(
     engine: &Engine<Mac>,
     focus: &Focus,
@@ -229,7 +172,7 @@ fn replace_suffix(
     replacement: &str,
     mut snapshot: impl FnMut() -> Option<(String, CFRange)>,
     mut select: impl FnMut(CFRange) -> Option<()>,
-    mut write: impl FnMut() -> Option<()>,
+    write: impl FnOnce(CFRange) -> Option<()>,
 ) -> Option<()> {
     let (original, caret) = snapshot()?;
     let selected = suffix_range(&original, caret, expected)?;
@@ -253,7 +196,7 @@ fn replace_suffix(
         }
         select(selected)?;
         confirm_edit(&mut snapshot, &original, Some(selected))?;
-        write()?;
+        write(selected)?;
         // AX success and CGEventPost mean accepted, not necessarily applied.
         confirm_edit(&mut snapshot, &wanted, None)?;
         select(collapsed)?;
@@ -269,7 +212,7 @@ fn replace_suffix(
     result
 }
 
-/// Prefer native replacement; read-only controls use acknowledged keyboard edits.
+/// Confirm the exact selection before writing through accessibility or keyboard input.
 pub(super) fn replace_expected_suffix(
     engine: &Engine<Mac>,
     focus: &Focus,
@@ -284,54 +227,20 @@ pub(super) fn replace_expected_suffix(
         AXUIElementIsAttributeSettable(focus.0, attribute.as_concrete_TypeRef(), &mut writable) == 0
             && writable != 0
     };
-    if !settable(&range_attribute) || !settable(&text_attribute) {
-        let (value, range) = text_snapshot(engine, focus, generation)?;
-        let selected = suffix_range(&value, range, expected)?;
-        // Backspace must not cross a composed-character boundary into earlier text.
-        let value = CFString::new(&value);
-        let composed: cocoa::foundation::NSRange = unsafe {
-            use objc::{msg_send, sel, sel_impl};
-            msg_send![value.as_concrete_TypeRef() as cocoa::base::id,
-            rangeOfComposedCharacterSequencesForRange: cocoa::foundation::NSRange {
-                location: selected.location as u64,
-                length: selected.length as u64,
-            }]
-        };
-        if composed.location != selected.location as u64
-            || composed.length != selected.length as u64
-        {
+    if !settable(&range_attribute) {
+        return None;
+    }
+    let native_text = settable(&text_attribute);
+    let replacement_value = CFString::new(replacement);
+    let events = if native_text {
+        Vec::new()
+    } else {
+        // A literal insertion can replace a verified selection without sending Delete.
+        if replacement.is_empty() {
             return None;
         }
-        let text = text_events(replacement)?;
-        let mut deletion = Vec::new();
-        for down in [true, false] {
-            deletion.push(DeferredEvent {
-                kind: if down {
-                    KCG_EVENT_KEY_DOWN
-                } else {
-                    KCG_EVENT_KEY_UP
-                },
-                event: keyboard_event(51, down, false)?,
-            });
-        }
-        return replace_suffix_with_keys(
-            expected,
-            replacement,
-            || text_snapshot(engine, focus, generation),
-            || {
-                text_snapshot(engine, focus, generation)?;
-                engine.injector.store(true, Ordering::Relaxed);
-                post_events(&deletion);
-                Some(())
-            },
-            || {
-                text_snapshot(engine, focus, generation)?;
-                post_events(&text);
-                Some(())
-            },
-        );
-    }
-    let replacement_value = CFString::new(replacement);
+        text_events(replacement)?
+    };
     replace_suffix(
         expected,
         replacement,
@@ -353,17 +262,29 @@ pub(super) fn replace_expected_suffix(
             ) == 0)
                 .then_some(())
         },
-        || unsafe {
-            if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus) {
+        |range| {
+            let selection = Mac::selection(focus)?;
+            if selection.start != range.location
+                || selection.length != range.length
+                || selection.text != expected
+                || !engine.replacement_valid(generation)
+                || focused_target().as_ref() != Some(focus)
+            {
                 return None;
             }
+            if !native_text {
+                post_events(&events);
+                return Some(());
+            }
             // Never retry a failed setter: it may already have changed text.
-            (AXUIElementSetAttributeValue(
-                focus.0,
-                text_attribute.as_concrete_TypeRef(),
-                replacement_value.as_CFTypeRef(),
-            ) == 0)
-                .then_some(())
+            unsafe {
+                (AXUIElementSetAttributeValue(
+                    focus.0,
+                    text_attribute.as_concrete_TypeRef(),
+                    replacement_value.as_CFTypeRef(),
+                ) == 0)
+                    .then_some(())
+            }
         },
     )
 }
@@ -550,9 +471,10 @@ mod suffix_edit_tests {
             ("recieve next ", "receive next "),
             ("word", ""),
         ] {
-            let original = format!("earlier 🙂 {expected}untouched");
+            let prefix = "Keep this sentence. 🙂\n";
+            let original = format!("{prefix}{expected}untouched");
             let caret = CFRange {
-                location: format!("earlier 🙂 {expected}").encode_utf16().count() as isize,
+                location: format!("{prefix}{expected}").encode_utf16().count() as isize,
                 length: 0,
             };
             let control = RefCell::new((original, caret));
@@ -564,9 +486,9 @@ mod suffix_edit_tests {
                     control.borrow_mut().1 = range;
                     Some(())
                 },
-                || {
+                |range| {
                     let mut control = control.borrow_mut();
-                    let range = control.1;
+                    assert!(same_range(control.1, range));
                     let mut units: Vec<_> = control.0.encode_utf16().collect();
                     units.splice(
                         range.location as usize..(range.location + range.length) as usize,
@@ -578,11 +500,11 @@ mod suffix_edit_tests {
             )
             .unwrap();
             let control = control.borrow();
-            assert_eq!(control.0, format!("earlier 🙂 {replacement}untouched"));
+            assert_eq!(control.0, format!("{prefix}{replacement}untouched"));
             assert!(same_range(
                 control.1,
                 CFRange {
-                    location: format!("earlier 🙂 {replacement}").encode_utf16().count() as isize,
+                    location: format!("{prefix}{replacement}").encode_utf16().count() as isize,
                     length: 0,
                 }
             ));
@@ -611,7 +533,7 @@ mod suffix_edit_tests {
                 ))
             },
             |_| panic!("stale snapshot changed selection"),
-            || panic!("stale snapshot wrote text"),
+            |_| panic!("stale snapshot wrote text"),
         )
         .is_none());
         for (expected, replacement) in [
@@ -629,7 +551,7 @@ mod suffix_edit_tests {
                     }
                 )),
                 |_| panic!("invalid edit changed selection"),
-                || panic!("invalid edit wrote text"),
+                |_| panic!("invalid edit wrote text"),
             )
             .is_none());
         }
@@ -637,26 +559,37 @@ mod suffix_edit_tests {
 
     #[test]
     fn ignored_or_wrong_selection_never_writes_even_if_selected_text_matches() {
-        for wrong_location in [Some(0), None] {
-            let original = "recieve recieve ".to_owned();
+        let prefix = "Keep this sentence. akuo ";
+        let original = format!("{prefix}akuo ");
+        let end = original.encode_utf16().count() as isize;
+        for wrong_range in [
+            Some(CFRange {
+                location: end - 10,
+                length: 5,
+            }),
+            Some(CFRange {
+                location: 0,
+                length: end,
+            }),
+            None,
+        ] {
             let caret = CFRange {
-                location: 16,
+                location: end,
                 length: 0,
             };
             let control = RefCell::new((original.clone(), caret));
             let writes = Cell::new(0);
             assert!(replace_suffix(
-                "recieve ",
-                "receive ",
+                "akuo ",
+                "שלום ",
                 || Some(control.borrow().clone()),
-                |mut range| {
-                    if let Some(location) = wrong_location {
-                        range.location = location;
+                |_| {
+                    if let Some(range) = wrong_range {
                         control.borrow_mut().1 = range;
                     }
                     Some(())
                 },
-                || {
+                |_| {
                     writes.set(writes.get() + 1);
                     Some(())
                 },
@@ -692,7 +625,7 @@ mod suffix_edit_tests {
                     control.borrow_mut().1 = range;
                     Some(())
                 },
-                || {
+                |_| {
                     writes.set(writes.get() + 1);
                     control.borrow_mut().0 = after.to_owned();
                     success.then_some(())
@@ -737,7 +670,7 @@ mod suffix_edit_tests {
                 control.borrow_mut().1 = range;
                 Some(())
             },
-            || {
+            |_| {
                 pending.set(true);
                 Some(())
             },
@@ -774,7 +707,7 @@ mod suffix_edit_tests {
                 valid.set(false);
                 Some(())
             },
-            || {
+            |_| {
                 writes.set(writes.get() + 1);
                 Some(())
             },
@@ -782,155 +715,5 @@ mod suffix_edit_tests {
         .is_none());
         assert_eq!(selections.get(), 1);
         assert_eq!(writes.get(), 0);
-    }
-}
-
-#[cfg(test)]
-mod keyboard_edit_tests {
-    use super::*;
-    use std::cell::{Cell, RefCell};
-
-    #[test]
-    fn read_only_controls_apply_complete_corrections_without_range_setters() {
-        for (expected, replacement) in [
-            ("recieve ", "receive "),
-            ("akuo ", "שלום "),
-            ("שלום ", "akuo "),
-            ("recieve next ", "receive next "),
-            ("שָׁלוֹם ", "שלום "),
-            ("word ", "a much longer expansion than one event "),
-        ] {
-            let prefix = "earlier 🙂 ";
-            let original = format!("{prefix}{expected}untouched");
-            let caret = CFRange {
-                location: format!("{prefix}{expected}").encode_utf16().count() as isize,
-                length: 0,
-            };
-            let control = RefCell::new((original, caret));
-            let deletions = Cell::new(0);
-            replace_suffix_with_keys(
-                expected,
-                replacement,
-                || Some(control.borrow().clone()),
-                || {
-                    deletions.set(deletions.get() + 1);
-                    let mut control = control.borrow_mut();
-                    let mut units: Vec<_> = control.0.encode_utf16().collect();
-                    let end = control.1.location as usize;
-                    // Model deletion of a whole Hebrew base plus its combining marks.
-                    let mut start = end - 1;
-                    while start > 0 && (0x0591..=0x05c7).contains(&units[start]) {
-                        start -= 1;
-                    }
-                    units.drain(start..end);
-                    control.0 = String::from_utf16(&units).unwrap();
-                    control.1.location = start as isize;
-                    Some(())
-                },
-                || {
-                    let mut control = control.borrow_mut();
-                    assert_eq!(control.0, format!("{prefix}untouched"));
-                    assert_eq!(control.1.location, prefix.encode_utf16().count() as isize);
-                    control.0 = format!("{prefix}{replacement}untouched");
-                    control.1.location += replacement.encode_utf16().count() as isize;
-                    Some(())
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                control.borrow().0,
-                format!("{prefix}{replacement}untouched")
-            );
-            assert!(deletions.get() > 0);
-        }
-    }
-
-    #[test]
-    fn dropped_backspace_never_advances_deletion_or_inserts_into_original_word() {
-        let deletions = Cell::new(0);
-        assert!(replace_suffix_with_keys(
-            "recieve ",
-            "receive ",
-            || Some((
-                "earlier recieve next".to_owned(),
-                CFRange {
-                    location: 16,
-                    length: 0
-                }
-            )),
-            || {
-                deletions.set(deletions.get() + 1);
-                Some(())
-            },
-            || panic!("inserted before deletion was acknowledged"),
-        )
-        .is_none());
-        assert_eq!(deletions.get(), 1);
-    }
-
-    #[test]
-    fn delayed_deletion_is_acknowledged_before_next_key_or_insertion() {
-        let control = RefCell::new((
-            "before x after".to_owned(),
-            CFRange {
-                location: 8,
-                length: 0,
-            },
-        ));
-        let pending = Cell::new(false);
-        let reads = Cell::new(0);
-        replace_suffix_with_keys(
-            "x",
-            "replacement",
-            || {
-                if pending.get() {
-                    reads.set(reads.get() + 1);
-                    if reads.get() == 3 {
-                        control.borrow_mut().0 = "before  after".to_owned();
-                        control.borrow_mut().1.location = 7;
-                        pending.set(false);
-                    }
-                }
-                Some(control.borrow().clone())
-            },
-            || {
-                assert!(!pending.replace(true));
-                Some(())
-            },
-            || {
-                assert!(!pending.get());
-                control.borrow_mut().0 = "before replacement after".to_owned();
-                control.borrow_mut().1.location = 18;
-                Some(())
-            },
-        )
-        .unwrap();
-        assert_eq!(reads.get(), 3);
-    }
-
-    #[test]
-    fn unexpected_host_edit_stops_before_another_deletion_or_insertion() {
-        let control = RefCell::new((
-            "before recieve after".to_owned(),
-            CFRange {
-                location: 15,
-                length: 0,
-            },
-        ));
-        let deletions = Cell::new(0);
-        assert!(replace_suffix_with_keys(
-            "recieve ",
-            "receive ",
-            || Some(control.borrow().clone()),
-            || {
-                deletions.set(deletions.get() + 1);
-                control.borrow_mut().0 = "before receive after".to_owned();
-                Some(())
-            },
-            || panic!("unexpected host edit must cancel insertion"),
-        )
-        .is_none());
-        assert_eq!(deletions.get(), 1);
-        assert_eq!(control.borrow().0, "before receive after");
     }
 }

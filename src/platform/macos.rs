@@ -55,9 +55,6 @@ impl Platform for Mac {
     fn retype_original(keys: &[Typed], lang: Language) -> String {
         engine::reading::<Self>(keys, lang)
     }
-    fn retype_layout(_: &[Typed], text: &str, _: Language) -> Option<String> {
-        textkeys::retype_text(text)
-    }
     fn retype_text(text: &str) -> Option<String> {
         textkeys::retype_text(text)
     }
@@ -67,8 +64,8 @@ impl Platform for Mac {
     fn append_retype(text: &mut String, tail: String) {
         text.push_str(&tail);
     }
-    fn buffer_after(text: &String) -> Vec<Typed> {
-        textkeys::buffer_after(text)
+    fn buffer_after(text: &String, lang: Language) -> Vec<Typed> {
+        textkeys::buffer_after(text, lang)
     }
     fn injecting_flag(injector: &AtomicBool) -> Option<&AtomicBool> {
         Some(injector)

@@ -157,20 +157,13 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// punctuation. macOS and Windows build the string [`super::reading`] gives.
     fn retype_original(keys: &[Typed<Self::Key>], lang: Language) -> Self::Retype;
 
-    /// A layout fix: the same keys under the other layout. `keys` is the run
-    /// being replaced and `text` is what it spells there — Linux uses the
-    /// former (the layout has already changed, so replaying them produces that
-    /// text) and macOS and Windows the latter.
-    fn retype_layout(keys: &[Typed<Self::Key>], text: &str, lang: Language)
-        -> Option<Self::Retype>;
-
     /// Arbitrary text — a spelling correction, an expansion, a completion.
     /// `None` when this platform cannot type some character of it, which is a
     /// reason to drop the fix rather than inject half a word.
     fn retype_text(text: &str) -> Option<Self::Retype>;
 
-    /// Completion and in-language spelling stay in the supplied layout,
-    /// including Hebrew on keycode injectors.
+    /// Encode the planned replacement in the supplied layout, including
+    /// Hebrew on keycode injectors.
     fn retype_completion(text: &str, _lang: Language) -> Option<Self::Retype> {
         Self::retype_text(text)
     }
@@ -185,7 +178,7 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// The word buffer to leave behind once this is on screen: the last word of
     /// it, since an abbreviation expansion may carry spaces and only the tail
     /// is still in progress.
-    fn buffer_after(retype: &Self::Retype) -> Vec<Typed<Self::Key>>;
+    fn buffer_after(retype: &Self::Retype, lang: Language) -> Vec<Typed<Self::Key>>;
 
     // ── injection ───────────────────────────────────────────────────────────
 

@@ -396,7 +396,9 @@ impl<P: Platform> Engine<P> {
             // deletion tail still describes them exactly.
             let fallback = |st: &AppState<P>| -> Option<(Vec<Typed<P::Key>>, bool)> {
                 let tail = st.deletion_tail.as_ref()?;
-                if tail.len() < keys.len() + 1 {
+                if !tail.starts_with(&keys)
+                    || tail.get(keys.len()).is_none_or(|typed| typed.key != key)
+                {
                     return None;
                 }
                 let spaces = tail.len() - (keys.len() + 1);
@@ -1136,7 +1138,7 @@ impl<P: Platform> Engine<P> {
         let visible = if back_to_typed {
             typed.clone()
         } else {
-            P::buffer_after(&retype)
+            P::buffer_after(&retype, target_lang)
         };
         let keep = if trailing_spaces.is_empty() {
             visible.clone()
@@ -1428,7 +1430,7 @@ pub(super) fn replacement<P: Platform>(
     match fix? {
         Fix::Layout { start, text, lang } => Some(Replacement {
             erase: keys.len() - start,
-            retype: P::retype_layout(&keys[start..], &text, lang)?,
+            retype: P::retype_completion(&text, lang)?,
             text,
             previous_layout: Some(lang.other()),
             target_layout: lang,
@@ -1476,13 +1478,16 @@ pub(super) fn undo_of<P: Platform>(
 ) -> LastFix<P> {
     let original = &keys[keys.len() - rep.erase..];
     let was = rep.previous_layout.unwrap_or(rep.target_layout);
-    let suffix = P::buffer_after(&rep.retype);
-    let mut visible = if suffix.len() == P::retype_len(&rep.retype) {
-        keys[..keys.len() - rep.erase].to_vec()
+    let prefix = &keys[..keys.len() - rep.erase];
+    let visible = if prefix.is_empty() {
+        P::buffer_after(&rep.retype, rep.target_layout)
     } else {
-        Vec::new()
+        // Untouched punctuation can occupy different keys in the new layout.
+        let text = format!("{}{}", reading::<P>(prefix, was), rep.text);
+        P::retype_completion(&text, rep.target_layout)
+            .map(|retype| P::buffer_after(&retype, rep.target_layout))
+            .unwrap_or_default()
     };
-    visible.extend(suffix);
     LastFix {
         expected: format!(
             "{}{}",

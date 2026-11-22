@@ -757,15 +757,8 @@ pub enum Fix {
     /// place. `start = 0` is the whole buffer; a non-zero `start` comes from
     /// the missing-space split.
     ///
-    /// Two ways to put it back, and platforms pick whichever their injection
-    /// API supports: `text` is the finished word (what `keys[start..]` spells
-    /// in the *new* layout, capitalization included) for platforms that insert
-    /// text directly, and replaying `keys[start..]` produces exactly the same
-    /// characters now that the layout has changed, for platforms that can only
-    /// send keycodes. `lang` is the layout that was switched to — a keycode
-    /// replay needs it to know whether re-pressing shift reproduces the user's
-    /// capitals (English) or mangles the word (Hebrew has no case, and shift
-    /// there types punctuation).
+    /// `text` is the finished word, including its planned capitalization and
+    /// punctuation. Keycode injectors encode that text under the target `lang`.
     Layout {
         start: usize,
         text: String,

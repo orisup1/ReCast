@@ -117,9 +117,6 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn retype_original(keys: &[Typed<char>], lang: Language) -> String {
         reading::<Self>(keys, lang)
     }
-    fn retype_layout(_: &[Typed<char>], text: &str, _: Language) -> Option<String> {
-        Some(text.to_string())
-    }
     fn retype_text(text: &str) -> Option<String> {
         Some(text.to_string())
     }
@@ -132,10 +129,10 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn append_retype(text: &mut String, tail: String) {
         text.push_str(&tail);
     }
-    fn buffer_after(text: &String) -> Vec<Typed<char>> {
+    fn buffer_after(text: &String, lang: Language) -> Vec<Typed<char>> {
         let text = text.rsplit(char::is_whitespace).next().unwrap_or_default();
-        let physical = if text.chars().any(|c| ('א'..='ת').contains(&c)) {
-            crate::keymap::convert_selection(text)
+        let physical = if lang == Language::Hebrew {
+            crate::keymap::hebrew_text_to_physical_english(text).unwrap_or_default()
         } else {
             text.to_owned()
         };
@@ -2994,6 +2991,65 @@ fn spelling_matches_the_whole_word_and_undo_learns_the_whole_word() {
 }
 
 #[test]
+fn layout_reinsertion_tracks_untouched_wrappers_in_both_directions() {
+    for (source, physical, corrected, visible) in [
+        (Language::English, "[akuo]", "שלום]", "[שלום]"),
+        (Language::Hebrew, "]hello[", "hello]", "[hello]"),
+    ] {
+        let keys: Vec<_> = physical
+            .chars()
+            .map(|key| Typed { key, shift: false })
+            .collect();
+        let rep = replacement::<Simulated>(
+            &keys,
+            Some(Fix::Layout {
+                start: 1,
+                text: corrected.into(),
+                lang: source.other(),
+            }),
+        )
+        .unwrap();
+        let undo = undo_of::<Simulated>(&keys, &rep, Some(' '));
+        assert_eq!(reading::<Simulated>(&undo.visible, source.other()), visible);
+        assert_eq!(
+            reading::<Simulated>(&undo.restore, source),
+            reading::<Simulated>(&keys[1..], source)
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn layout_reinsertion_encodes_planned_text_for_keycodes() {
+    use crate::platform::linux::Linux;
+    for (physical, text, lang) in [
+        ("hELLo", "hello", Language::English),
+        ("(AKUO)", "(שלום)", Language::Hebrew),
+    ] {
+        let keys: Vec<_> = physical
+            .chars()
+            .map(|c| {
+                let (key, shift) = crate::keymap::english_char_to_evkey_shifted(c).unwrap();
+                Typed { key, shift }
+            })
+            .collect();
+        let rep = replacement::<Linux>(
+            &keys,
+            Some(Fix::Layout {
+                start: 0,
+                text: text.into(),
+                lang,
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            reading::<Linux>(&Linux::buffer_after(&rep.retype, lang), lang),
+            text
+        );
+    }
+}
+
+#[test]
 fn hebrew_spelling_preserves_language_and_exact_undo() {
     let before = "שלומ";
     let keys: Vec<_> = crate::keymap::convert_selection(before)
@@ -4956,6 +5012,46 @@ fn automatic_search_cancels_unsafe_suffixes_and_preserves_finished_words() {
     s.finish();
     assert_eq!(s.text(), "recieve next!");
     assert_eq!(s.engine.control.fixed_count(), 0);
+
+    for (lang, typo, newer) in [
+        (Language::English, "recieve", "another"),
+        (Language::Hebrew, "תודדה", "מילים"),
+    ] {
+        SIMULATED_LAYOUT.store(usize::from(lang == Language::Hebrew), Ordering::SeqCst);
+        let s = SessionWithPolicy::<false, false>::new();
+        let (ready, reached) = mpsc::sync_channel(0);
+        let (proceed, resume) = mpsc::channel();
+        *CHECK_GATE.lock().unwrap() = Some(FocusGate {
+            ready,
+            proceed: resume,
+        });
+        let physical = |text: &str| {
+            if lang == Language::Hebrew {
+                crate::keymap::hebrew_text_to_physical_english(text).unwrap()
+            } else {
+                text.to_owned()
+            }
+        };
+        s.type_while_checking(&physical(&format!("{typo} ")));
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        // Only the reconstructed tail is available, and it belongs to another word.
+        let expected = format!("{newer} ");
+        *s.engine.injector.text.lock().unwrap() = expected.clone();
+        let mut st = s.engine.lock();
+        st.tracked_text.clear();
+        st.deletion_tail = Some(
+            physical(&expected)
+                .chars()
+                .map(|key| Typed { key, shift: false })
+                .collect(),
+        );
+        drop(st);
+        proceed.send(()).unwrap();
+        s.checks_ready();
+        assert!(!s.engine.lock().is_replacing, "{lang:?}");
+        assert_eq!(s.text(), expected);
+    }
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
 
     for suffix in ["next", "  "] {
         let s = SessionWithPolicy::<false, false>::new();

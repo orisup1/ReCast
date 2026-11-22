@@ -21,7 +21,7 @@ pub(super) const MAX_UNDO_SUFFIX: usize = MAX_UNDO_SPACES;
 /// The buffer holds key *positions*, which carry no case of their own, so the
 /// shift has to be recorded here or the capitalization is lost by the time a
 /// correction is typed back.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Typed<K> {
     pub key: K,
     pub shift: bool,

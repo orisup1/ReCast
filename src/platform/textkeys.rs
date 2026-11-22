@@ -19,6 +19,7 @@ use super::engine::Typed;
 use crate::keymap::{
     english_char_to_key, key_to_english_char, key_to_english_char_shifted, key_to_hebrew_char,
 };
+use crate::types::Language;
 
 /// Space or Enter — the keys that finish a word.
 pub fn is_terminator(key: Key) -> bool {
@@ -100,9 +101,9 @@ pub fn retype_len(text: &str) -> usize {
 /// The word buffer that matches `text` now being on screen. Only the last word
 /// of it is still in progress — an abbreviation expansion may carry spaces —
 /// Hebrew is mapped back to the same physical keys used by the capture buffer.
-pub fn buffer_after(text: &str) -> Vec<Typed<Key>> {
+pub fn buffer_after(text: &str, lang: Language) -> Vec<Typed<Key>> {
     let word = text.rsplit(char::is_whitespace).next().unwrap_or_default();
-    let physical = if word.chars().any(|c| ('\u{0590}'..='\u{05ff}').contains(&c)) {
+    let physical = if lang == Language::Hebrew {
         crate::keymap::hebrew_text_to_physical_english(word).unwrap_or_default()
     } else {
         word.to_owned()
@@ -125,24 +126,25 @@ pub const BACKSPACE: Key = Key::Backspace;
 #[cfg(test)]
 #[test]
 fn hebrew_completion_buffer_preserves_physical_keys() {
-    let keys = buffer_after("שלום");
+    let keys = buffer_after("שלום", Language::Hebrew);
     assert_eq!(keys.len(), 4);
     let hebrew: String = keys.iter().filter_map(|t| hebrew_char(t.key)).collect();
     assert_eq!(hebrew, "שלום");
     assert!(keys.iter().all(|t| !t.shift));
-    let english: String = buffer_after("by the way")
+    let english: String = buffer_after("by the way", Language::English)
         .iter()
         .filter_map(|t| english_char(t.key, t.shift))
         .collect();
     assert_eq!(english, "way");
-    assert_eq!(buffer_after("hello\nworld").len(), 5);
-    assert!(buffer_after("hello🙂").is_empty());
+    assert_eq!(buffer_after("hello\nworld", Language::English).len(), 5);
+    assert!(buffer_after("hello🙂", Language::English).is_empty());
 }
 
 #[cfg(test)]
 #[test]
 fn hebrew_inserted_symbols_reconstruct_their_actual_physical_keys() {
     for text in [
+        "[]",
         "(שלום)",
         "[שלום]",
         "{שלום}",
@@ -154,7 +156,7 @@ fn hebrew_inserted_symbols_reconstruct_their_actual_physical_keys() {
             "שלום,.;'/'"
         },
     ] {
-        let keys = buffer_after(text);
+        let keys = buffer_after(text, Language::Hebrew);
         let visible: String = keys
             .iter()
             .map(|typed| {
@@ -183,7 +185,7 @@ fn hebrew_inserted_symbols_reconstruct_their_actual_physical_keys() {
                 .unwrap()
             })
             .collect();
-        let restored: String = buffer_after(&converted)
+        let restored: String = buffer_after(&converted, Language::Hebrew)
             .iter()
             .filter_map(|typed| english_char(typed.key, typed.shift))
             .collect();
@@ -192,10 +194,10 @@ fn hebrew_inserted_symbols_reconstruct_their_actual_physical_keys() {
 
     // Unrepresentable text must not fabricate physical keys for later edits.
     for text in ["helloשלום", "שלוםhello", "שלום🙂"] {
-        assert!(buffer_after(text).is_empty(), "{text}");
+        assert!(buffer_after(text, Language::Hebrew).is_empty(), "{text}");
     }
     #[cfg(target_os = "macos")]
     for text in ["שלום'", "שלום\\"] {
-        assert!(buffer_after(text).is_empty(), "{text}");
+        assert!(buffer_after(text, Language::Hebrew).is_empty(), "{text}");
     }
 }

@@ -25,8 +25,8 @@ It uses the current keyboard layout, dictionary matches, and word frequency to d
 whether to rewrite them. Each word gets one rewrite or none; capitalization and
 the terminator are preserved. Spelling corrections match the whole original word
 so a host application's own correction cannot be mistaken for the tracked typo.
-On macOS, keyboard fallback also requires an exact text match at the caret;
-unreadable or changed text is left untouched.
+On macOS, ReCast replaces text only after accessibility confirms the exact
+selection. Controls that cannot select the range are left untouched.
 Windows native Edit/RichEdit controls also decline keyboard fallback after a
 failed native match. Linux honors an explicit password-field refusal from its
 accessibility helper instead of falling through to keyboard injection.
@@ -328,8 +328,8 @@ On macOS, an undo gesture completed while a correction is landing waits for that
 correction to finish; later typing or cursor movement still cancels the queued undo.
 macOS, Windows native Edit/RichEdit controls, and Linux AT-SPI editable controls
 prefer verified replacement when supported, preserving surrounding text.
-Unsupported controls use keyboard events; native undo grouping and formatting
-depend on the host application.
+On macOS, controls with a writable selection can receive replacement text as
+keyboard input. Native undo grouping and formatting depend on the host application.
 Verified correction and undo preserve text typed while their worker is waiting
 to edit. Undo uses the captured source layout to keep that text verbatim even
 when restoring another keyboard layout. A tracked trailing Space lets the next
