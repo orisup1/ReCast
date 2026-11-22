@@ -272,6 +272,7 @@ impl<P: Platform> Engine<P> {
     pub(super) fn rescue_selection(self: &Arc<Self>, mut st: MutexGuard<'_, AppState<P>>) {
         let undo = st.last_action.take();
         let generation = st.generation;
+        st.retype = None;
         st.is_replacing = true;
         st.selection_replacing = true;
         drop(st);

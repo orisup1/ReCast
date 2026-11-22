@@ -389,7 +389,13 @@ fn search(
         if letters[index].1.is_empty() {
             let mut deleted = letters.clone();
             deleted.remove(index);
-            consider(deleted, deletion_cost(&letters, index), 1);
+            let mut cost = deletion_cost(&letters, index);
+            // As in English, an exact word plus one stray terminal key is
+            // a plausible slip. Keep the discount out of two-edit search.
+            if index == deleted.len() && deleted.len() >= min_len.max(4) {
+                cost = cost.min(super::COST_STRAY_KEY);
+            }
+            consider(deleted, cost, 1);
         }
         for letter in 'א'..='ת' {
             let mut replaced = letters.clone();

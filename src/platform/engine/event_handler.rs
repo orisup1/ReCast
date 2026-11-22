@@ -54,6 +54,7 @@ impl<P: Platform> Engine<P> {
             // Foreground targets can have different layouts without a hotkey.
             crate::layout::invalidate();
             st.phrase.clear();
+            st.retype = None;
         }
         st.mode = mode;
         st.practice = self
@@ -63,6 +64,7 @@ impl<P: Platform> Engine<P> {
             && focus.as_ref().is_some_and(P::is_own_focus);
         if st.practice || st.mode != crate::config::AppMode::Full {
             st.phrase.clear();
+            st.retype = None;
         }
         Some((st, focus))
     }
@@ -153,6 +155,7 @@ impl<P: Platform> Engine<P> {
         st.sync_shortcuts(&config);
         if !config.personal_enabled {
             st.phrase.forget_learning();
+            st.retype = None;
         }
 
         if st.duplicate_press(key, repeat, timestamp, P::DEDUP_WINDOW) {
@@ -419,11 +422,17 @@ impl<P: Platform> Engine<P> {
                 st.invalidate_text();
             } else if !st.keys.is_empty() {
                 st.keys.pop();
+                if let Some(retype) = &mut st.retype {
+                    retype.deleted_letter = true;
+                }
                 if st.keys.is_empty() && !st.no_fix {
                     st.deletion_tail.get_or_insert_with(Vec::new);
                 }
                 st.pop_fix_suffix();
             } else if let Some(mut tail) = st.deletion_tail.take() {
+                if tail.is_empty() {
+                    st.retype = None;
+                }
                 tail.pop();
                 // Re-enter the known word only after its separators are gone.
                 // Until then the current word is still empty.
@@ -453,9 +462,16 @@ impl<P: Platform> Engine<P> {
                     st.tracked_text.pop_front();
                 }
             }
-            self.word_finished(st, key, shift, focus);
+            self.word_finished(st, key, shift, focus, &config);
         } else if is_text {
             if st.keys.is_empty() && !st.is_replacing {
+                if st
+                    .deletion_tail
+                    .as_ref()
+                    .is_some_and(|tail| !tail.is_empty())
+                {
+                    st.retype = None;
+                }
                 if st.focus != focus {
                     st.deletion_tail = None;
                 }
@@ -504,6 +520,7 @@ impl<P: Platform> Engine<P> {
             if !st.is_replacing && st.keys.is_empty() {
                 // The word buffer gave up on an overlong token.
                 st.deletion_tail = None;
+                st.retype = None;
                 st.no_fix = true;
             }
         }
@@ -557,6 +574,7 @@ impl<P: Platform> Engine<P> {
         // layout and inject the result under the right one.
         if st.layout_hotkey && P::is_modifier(key) {
             st.layout_hotkey = false;
+            st.retype = None;
             crate::layout::invalidate();
         }
 

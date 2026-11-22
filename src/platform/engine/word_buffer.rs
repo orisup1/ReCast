@@ -204,6 +204,13 @@ pub(super) struct PendingLearning {
     pub(super) manual_pair: Option<(String, String)>,
 }
 
+/// A finished word the user can still reach with ordinary Backspace.
+pub(super) struct Retype {
+    pub(super) original: String,
+    pub(super) layout: Language,
+    pub(super) deleted_letter: bool,
+}
+
 /// Listener state, shared by every capture thread of a platform.
 pub struct AppState<P: Platform> {
     pub(super) mode: crate::config::AppMode,
@@ -255,6 +262,7 @@ pub struct AppState<P: Platform> {
     /// Non-Shift presses, Shift chords, and deliberate taps; typing Shift adds no text event.
     pub(super) press_revision: u64,
     pub(super) pending_learning: Option<PendingLearning>,
+    pub(super) retype: Option<Retype>,
     pub(super) phrase: crate::complete::PhraseContext,
     pub(super) completion_use: Option<bool>,
     /// What language the last few finished words were in — the context every
@@ -315,6 +323,7 @@ impl<P: Platform> AppState<P> {
             word_check_worker: false,
             press_revision: 0,
             pending_learning: None,
+            retype: None,
             phrase: crate::complete::PhraseContext::default(),
             completion_use: None,
             history: History::default(),
@@ -451,6 +460,7 @@ impl<P: Platform> AppState<P> {
         self.word_checks.clear();
         self.forget_gestures();
         self.pending_learning = None;
+        self.retype = None;
         self.deletion_tail = None;
         self.preserved_word_tail = None;
         self.tracked_text.clear();

@@ -467,6 +467,7 @@ pub fn complaints(numeric_keys: &[&str], boolean_keys: &[&str], all_keys: &[&str
         }
     }
     let mut shortcuts = crate::config::Config::from_env();
+    let correction_disabled = shortcuts.correction_shortcut == "none";
     shortcuts.completion_shortcut = get("RECAST_COMPLETION_SHORTCUT")
         .filter(|value| crate::config::valid_completion_shortcut(value))
         .unwrap_or_else(|| "right_shift".into());
@@ -480,7 +481,7 @@ pub fn complaints(numeric_keys: &[&str], boolean_keys: &[&str], all_keys: &[&str
         );
         shortcuts.completion_shortcut = "none".into();
     }
-    if shortcuts.correction_conflict() {
+    if correction_disabled && shortcuts.correction_conflict() {
         out.push("Correction shortcut conflicts with completion or an action/undo key — correction shortcut disabled.".into());
     }
 
@@ -752,6 +753,21 @@ mod tests {
             return;
         }
         let control = crate::types::AppControl::new_for_test();
+        std::env::set_var("RECAST_COMPLETION_SHORTCUT", "left_shift");
+        let shortcuts = crate::config::Config::from_env();
+        assert_eq!(shortcuts.completion_shortcut, "left_shift");
+        assert_eq!(shortcuts.correction_shortcut, "right_shift");
+        assert!(complaints(&[], &[], &[]).is_empty());
+        std::env::set_var("RECAST_CORRECTION_SHORTCUT", "left_shift");
+        assert_eq!(
+            crate::config::Config::from_env().correction_shortcut,
+            "none"
+        );
+        assert!(complaints(&[], &[], &[])
+            .iter()
+            .any(|message| message.contains("correction shortcut disabled")));
+        std::env::remove_var("RECAST_CORRECTION_SHORTCUT");
+        std::env::remove_var("RECAST_COMPLETION_SHORTCUT");
         use crate::config::LanguagePreference;
         assert_eq!(
             crate::config::Config::global().language_preference,

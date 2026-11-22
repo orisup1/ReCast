@@ -134,6 +134,7 @@ impl Config {
     ///                   (default: disabled).
     /// RECAST_PREFER – balanced (default), english, or hebrew.
     pub fn from_env() -> Self {
+        let configured_correction = crate::settings::get("RECAST_CORRECTION_SHORTCUT");
         let mut config = Self {
             excluded_apps: parse_excluded_apps(
                 &crate::settings::get("RECAST_EXCLUDE_APPS").unwrap_or_default(),
@@ -153,9 +154,11 @@ impl Config {
             completion_shortcut: crate::settings::get("RECAST_COMPLETION_SHORTCUT")
                 .filter(|value| valid_completion_shortcut(value))
                 .unwrap_or_else(|| "right_shift".into()),
-            correction_shortcut: crate::settings::get("RECAST_CORRECTION_SHORTCUT")
+            correction_shortcut: configured_correction
+                .as_deref()
                 .filter(|value| valid_completion_shortcut(value))
-                .unwrap_or_else(|| "left_shift".into()),
+                .unwrap_or("left_shift")
+                .into(),
             personal_enabled: crate::settings::flag("RECAST_PERSONAL", false),
             rule_stats_enabled: crate::settings::flag("RECAST_RULE_STATS", false),
             wayland_input_enabled: crate::settings::flag("RECAST_WAYLAND_INPUT", true),
@@ -178,7 +181,15 @@ impl Config {
             config.completion_shortcut = "none".into();
         }
         if config.correction_conflict() {
-            config.correction_shortcut = "none".into();
+            config.correction_shortcut = if configured_correction.is_none()
+                && config.completion_shortcut != "right_shift"
+                && !config.tap_conflicts_action("right_shift")
+            {
+                "right_shift"
+            } else {
+                "none"
+            }
+            .into();
         }
         config
     }

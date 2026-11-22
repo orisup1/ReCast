@@ -3617,6 +3617,97 @@ fn explicit_feedback_requires_acceptance_and_trusted_focus() {
 }
 
 #[test]
+fn ordinary_backspace_repairs_teach_repeated_typos() {
+    const CHILD: &str = "RECAST_RETYPE_LEARNING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::engine::tests::ordinary_backspace_repairs_teach_repeated_typos",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    crate::config::Config::update_live(|config| config.personal_enabled = true);
+    let keys = crate::keymap::convert_selection;
+    for (layout, typo, target) in [(0, "plce", "place"), (1, "הצלחח", "הצלחה")] {
+        SIMULATED_LAYOUT.store(layout, Ordering::SeqCst);
+        let physical = |word: &str| {
+            if layout == 1 {
+                keys(word)
+            } else {
+                word.to_owned()
+            }
+        };
+        for learned in [None, Some(target)] {
+            let session = Session::new();
+            session.type_text(&format!("{}  ", physical(typo)));
+            assert!(
+                !session.engine.lock().is_replacing,
+                "test typo {typo} must initially be missed"
+            );
+            assert_eq!(session.text(), format!("{typo}  "));
+            // Exercise both complete retyping and editing only the changed suffix.
+            let (kept, rest) = if learned.is_none() {
+                (0, target)
+            } else if layout == 1 {
+                (4, "ה")
+            } else {
+                (2, "ace")
+            };
+            for _ in kept..typo.chars().count() + 2 {
+                session.backspace();
+            }
+            session.type_text(&format!("{} ", physical(rest)));
+            assert_eq!(session.text(), format!("{target} "));
+            assert_eq!(
+                crate::personal::personal_correction(typo).as_deref(),
+                learned
+            );
+        }
+
+        let session = Session::new();
+        session.type_text(&format!("{} ", physical(typo)));
+        session.pending();
+        session.finish();
+        assert_eq!(session.text(), format!("{target} "));
+    }
+
+    // Ordinary revisions and edits interrupted by a focus change are not votes.
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    for _ in 0..2 {
+        let session = Session::new();
+        session.type_text("forms ");
+        session.backspace();
+        session.backspace();
+        session.type_text(" ");
+        assert_eq!(session.text(), "form ");
+
+        SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+        let session = Session::new();
+        session.type_text(&format!("{} ", keys("מחשבש")));
+        for _ in 0..6 {
+            session.backspace();
+        }
+        FOCUS.store(2, Ordering::SeqCst);
+        session.type_text(&format!("{} ", keys("מחשב")));
+        FOCUS.store(1, Ordering::SeqCst);
+        SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    }
+    assert_eq!(crate::personal::personal_correction("forms"), None);
+    assert_eq!(crate::personal::personal_correction("מחשבש"), None);
+}
+
+#[test]
 fn completions_and_learning_require_retained_choices() {
     const CHILD: &str = "RECAST_COMPLETION_LEARNING_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {

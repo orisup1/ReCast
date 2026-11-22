@@ -1498,6 +1498,49 @@ fn learned_plan(
     None
 }
 
+/// A repeated near-identical retype of an unrecognized word can teach a repair.
+/// Treat each observation as a passive vote because Backspace can also revise prose.
+pub(crate) fn learn_retyped_spelling(
+    from: &str,
+    to: &str,
+    layout: Language,
+    en_dict: Dict,
+    he_dict: Dict,
+) {
+    let config = Config::global();
+    let source_len = from.chars().count();
+    if !config.personal_enabled
+        || !config.spell_enabled
+        || config.spell_max_dist == 0
+        || source_len < config.spell_min_len.max(4)
+        || to.chars().count() < 4
+        || from == to
+        || valid_loose(from, layout, en_dict, he_dict)
+        || freq_rank(from, layout, en_freq(), he_freq()).is_some()
+        || crate::complete::suppressed(from)
+        || crate::complete::ignored(from)
+        || crate::complete::learned(from)
+        || !valid_strict(to, layout, en_dict, he_dict)
+        || freq_rank(to, layout, en_freq(), he_freq())
+            .is_none_or(|rank| rank > config.spell_max_rank)
+    {
+        return;
+    }
+    let a: Vec<_> = from.chars().collect();
+    let b: Vec<_> = to.chars().collect();
+    let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
+    let single_edit = match (&a[prefix..], &b[prefix..]) {
+        ([_, rest @ ..], other) if rest == other => true,
+        (other, [_, rest @ ..]) if rest == other => true,
+        ([_, a @ ..], [_, b @ ..]) if a == b => true,
+        ([x, y, a @ ..], [u, v, b @ ..]) => x == v && y == u && a == b,
+        _ => false,
+    };
+    if single_edit {
+        crate::personal::record_confusion(from, to);
+    }
+}
+
 /// Evaluate both spelling hypotheses before choosing a layout. An alternate
 /// repair accepted without context cannot be vetoed or replaced by context.
 /// A rejected candidate remains evidence of ambiguity; failure to accept a

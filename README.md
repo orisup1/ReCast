@@ -588,9 +588,11 @@ correction_shortcut = "left_shift" # explicit spelling alternatives; same choice
 # macOS uses bundle IDs; Windows uses executable filenames including .exe.
 ```
 
-A conflicting shortcut configuration keeps action/undo bindings first, then completion,
-and disables conflicting completion or spelling-suggestion gestures at startup.
-Diagnostics report the disabled gesture. Abbreviation expansion is unaffected.
+At startup, action and undo bindings take priority, followed by completion.
+If the default spelling shortcut (Left Shift) is taken, spelling suggestions
+use Right Shift when it is free. An explicitly configured shortcut that
+conflicts is disabled and reported in diagnostics. Abbreviation expansion is
+unaffected.
 
 Excluded apps receive no corrections, expansions, completion, undo rewrites,
 word logging, or learning. Global events still track key releases. Off takes
@@ -688,6 +690,11 @@ pairs only after subsequent typing retains the result; undo, deletion, and detec
 focus changes cancel pending learning. Completion offers do not train replacement
 pairs merely by being displayed: only a retained choice, finished with Space or
 Enter, can train word frequency or a manual spelling repair.
+When ReCast misses an English or Hebrew typo, you can Backspace into the finished
+word, fix it, and press Space again. With personalization enabled, each such
+repair contributes one vote when the original is unrecognized and the new word
+is a ranked dictionary word one edit away. At least two votes are required for
+an automatic learned replacement.
 Completion ranks exact and edited prefix matches together, penalizing each edit
 tenfold (a hundredfold for two-error recovery) and accounting for the taps needed
 to reach each choice. Frequency and context
@@ -765,8 +772,10 @@ requests can offer these long-stem repairs regardless of automatic settings.
 Automatic Hebrew corrections require at least four letters and a 20-point lead
 over both the next candidate and keeping the original; phrase context contributes
 at most eight points to candidate ranking. Neighboring physical keys and repeated
-letters receive lower costs. These cheap repairs use the configured spelling rank
-ceiling; speculative single edits retain a ceiling of 30,000. Inferred prefixes receive
+letters receive lower costs. A stray key after an otherwise exact word of at
+least four letters also receives a lower one-edit cost. These cheap repairs use
+the configured spelling rank ceiling; speculative single edits retain a ceiling
+of 30,000. Inferred prefixes receive
 a score surcharge rather than inheriting the stem's full confidence. Correction
 details show candidates, costs, frequency rejections, prefix evidence, learned
 discounts, and the keep-original comparison.

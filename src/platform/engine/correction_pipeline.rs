@@ -1,7 +1,7 @@
 //! Automatic correction, explicit suggestions, and replacement planning.
 
 use super::injection::{Commit, RetryContext};
-use super::word_buffer::{hebrew_char, non_empty, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX};
+use super::word_buffer::{hebrew_char, non_empty, Retype, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX};
 use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Plan, Platform, Typed,
 };
@@ -23,6 +23,7 @@ pub(super) struct WordCheck<P: Platform> {
     layout: Option<Language>,
     generation: u64,
     presses: u64,
+    retyped_from: Option<String>,
 }
 
 impl<P: Platform> AppState<P> {
@@ -71,11 +72,24 @@ impl<P: Platform> AppState<P> {
                     layout,
                     generation: self.generation,
                     presses: self.press_revision.wrapping_sub(following as u64),
+                    retyped_from: None,
                 });
             }
             start = end + 1;
         }
     }
+}
+
+fn retype_reading<P: Platform>(keys: &[Typed<P::Key>], layout: Language) -> Option<String> {
+    let text = reading::<P>(keys, layout);
+    let plain = match layout {
+        Language::English => {
+            text.bytes().all(|c| c.is_ascii_alphabetic())
+                && text.bytes().any(|c| c.is_ascii_lowercase())
+        }
+        Language::Hebrew => text.chars().all(|c| ('א'..='ת').contains(&c)),
+    };
+    (plain && text.chars().count() == keys.len()).then(|| text.to_ascii_lowercase())
 }
 
 /// Undo exceptions use the same word boundaries as automatic correction.
@@ -142,6 +156,7 @@ impl<P: Platform> Engine<P> {
         key: P::Key,
         shift: bool,
         focus: Option<P::Focus>,
+        config: &crate::config::Config,
     ) {
         if st.is_replacing {
             st.buffered_keys.push(Typed { key, shift });
@@ -190,6 +205,7 @@ impl<P: Platform> Engine<P> {
             return;
         }
         if std::mem::take(&mut st.no_fix) || !self.control.is_enabled() {
+            st.retype = None;
             // Suppressing an automatic edit must not discard the user's next
             // explicit opportunity to convert the freshly tracked word.
             if !P::is_line_break(key)
@@ -280,6 +296,25 @@ impl<P: Platform> Engine<P> {
             return;
         }
         let layout = P::current_layout();
+        let retyped_from = st
+            .retype
+            .take()
+            .filter(|retype| retype.deleted_letter && Some(retype.layout) == layout)
+            .map(|retype| retype.original);
+        if config.personal_enabled
+            && config.spell_enabled
+            && config.spell_max_dist > 0
+            && !st.practice
+            && st.mode == crate::config::AppMode::Full
+        {
+            st.retype = layout.and_then(|layout| {
+                retype_reading::<P>(&st.keys, layout).map(|original| Retype {
+                    original,
+                    layout,
+                    deleted_letter: false,
+                })
+            });
+        }
         if st.last_action.is_none() {
             st.last_action = Some(LastAction::Unchanged {
                 keys: st.keys.to_vec(),
@@ -299,6 +334,7 @@ impl<P: Platform> Engine<P> {
             layout,
             generation: st.generation,
             presses: st.press_revision,
+            retyped_from,
         };
         st.enqueue_word_check(check);
         st.keys.clear();
@@ -361,6 +397,7 @@ impl<P: Platform> Engine<P> {
             layout,
             generation,
             presses,
+            retyped_from,
         } = check;
         #[cfg(test)]
         super::tests::pause_word_check();
@@ -481,6 +518,7 @@ impl<P: Platform> Engine<P> {
                         layout,
                         generation,
                         presses,
+                        retyped_from,
                     });
                 }
             }
@@ -637,6 +675,17 @@ impl<P: Platform> Engine<P> {
             if let Some(lang) = current_layout {
                 let word = reading::<P>(&keys, lang);
                 st.retain_phrase_word(&word);
+                if let Some(from) = retyped_from {
+                    if let Some(to) = retype_reading::<P>(&keys, lang) {
+                        crate::dictionary::learn_retyped_spelling(
+                            &from,
+                            &to,
+                            lang,
+                            self.en_dict,
+                            self.he_dict,
+                        );
+                    }
+                }
             } else {
                 st.phrase.clear();
             }
