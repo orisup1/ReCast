@@ -1677,7 +1677,7 @@ mod setup_tests {
     #[ignore = "requires an unsandboxed macOS WindowServer; constructs events without posting"]
     fn injected_events_have_only_the_requested_modifiers() {
         // Construct events without posting them or capturing any real typing.
-        for code in [0, 36, 51] {
+        for code in [0, 36, 51, 123, 124] {
             for down in [false, true] {
                 for shift in [false, true] {
                     let event = keyboard_event(code, down, shift).unwrap();
