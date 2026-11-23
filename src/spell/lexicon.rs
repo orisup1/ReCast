@@ -63,6 +63,37 @@ const MISSPELLINGS: &[(&str, &str)] = &[
     ("withdrawl", "withdrawal"),
 ];
 
+/// Folded contractions that have no competing ordinary English spelling.
+pub(super) fn missing_apostrophe(
+    word: &str,
+    dict: Dict,
+    freq: Freq,
+) -> Option<(&'static str, u32)> {
+    let target = match word {
+        "arent" => "aren't",
+        "couldnt" => "couldn't",
+        "didnt" => "didn't",
+        "doesnt" => "doesn't",
+        "dont" => "don't",
+        "hadnt" => "hadn't",
+        "hasnt" => "hasn't",
+        "havent" => "haven't",
+        "isnt" => "isn't",
+        "shouldnt" => "shouldn't",
+        "wasnt" => "wasn't",
+        "werent" => "weren't",
+        "wouldnt" => "wouldn't",
+        _ => return None,
+    };
+    // The corpus also tokenizes contractions at the apostrophe ("weren", "t").
+    let rank = crate::dictionary::english_form_rank(target, dict, freq).or_else(|| {
+        let (fragment, _) = target.split_once('\'')?;
+        let (verb, _) = crate::dictionary::english_form(target)?;
+        dict.contains(verb).then(|| freq.rank(fragment)).flatten()
+    })?;
+    Some((target, rank))
+}
+
 pub(super) fn reviewed_misspelling(word: &str) -> Option<&'static str> {
     MISSPELLINGS
         .binary_search_by_key(&word, |(typed, _)| *typed)

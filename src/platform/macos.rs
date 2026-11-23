@@ -1252,9 +1252,9 @@ fn keyboard_event_with_tag(code: u16, down: bool, shift: bool, tag: i64) -> Opti
 }
 
 // Allocate the entire fallback before selecting any text.
-fn text_events(text: &str) -> Option<Vec<DeferredEvent>> {
+fn text_events(text: &str, one_character_per_key: bool) -> Option<Vec<DeferredEvent>> {
     let mut events = Vec::new();
-    super::unicode_text_events(text, |utf16, down| unsafe {
+    let mut emit = |utf16: &[u16], down| unsafe {
         let event = keyboard_event(0, down, false)?;
         CGEventKeyboardSetUnicodeString(event, utf16.len(), utf16.as_ptr());
         events.push(DeferredEvent {
@@ -1266,7 +1266,17 @@ fn text_events(text: &str) -> Option<Vec<DeferredEvent>> {
             event,
         });
         Some(())
-    })?;
+    };
+    if one_character_per_key {
+        for ch in text.chars() {
+            let mut units = [0; 2];
+            let scalar = ch.encode_utf16(&mut units);
+            emit(scalar, true)?;
+            emit(scalar, false)?;
+        }
+    } else {
+        super::unicode_text_events(text, emit)?;
+    }
     Some(events)
 }
 
@@ -1693,7 +1703,8 @@ mod setup_tests {
             }
         }
         for text in ["receive ".to_owned(), "שלום 🙂 ".repeat(8)] {
-            let events = text_events(&text).unwrap();
+            let events = text_events(&text, true).unwrap();
+            assert_eq!(events.len(), 2 * text.chars().count());
             for kind in [KCG_EVENT_KEY_DOWN, KCG_EVENT_KEY_UP] {
                 let mut received = Vec::new();
                 for event in events.iter().filter(|event| event.kind == kind) {

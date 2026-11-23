@@ -27,6 +27,30 @@ pub(super) struct WordCheck<P: Platform> {
 }
 
 impl<P: Platform> AppState<P> {
+    pub(super) fn remember_retype(
+        &mut self,
+        config: &crate::config::Config,
+        layout: impl FnOnce() -> Option<Language>,
+    ) {
+        if self.retype.is_none()
+            && !self.no_fix
+            && config.personal_enabled
+            && config.spell_enabled
+            && config.spell_max_dist > 0
+            && !self.practice
+            && self.mode == crate::config::AppMode::Full
+            && self.keys.len() >= config.spell_min_len.max(4)
+        {
+            self.retype = layout().and_then(|layout| {
+                retype_reading::<P>(&self.keys, layout).map(|original| Retype {
+                    original,
+                    layout,
+                    deleted_letter: false,
+                })
+            });
+        }
+    }
+
     fn enqueue_word_check(&mut self, check: WordCheck<P>) {
         if self.word_checks.len() >= MAX_UNDO_SUFFIX {
             self.word_checks.pop_front();
@@ -301,20 +325,7 @@ impl<P: Platform> Engine<P> {
             .take()
             .filter(|retype| retype.deleted_letter && Some(retype.layout) == layout)
             .map(|retype| retype.original);
-        if config.personal_enabled
-            && config.spell_enabled
-            && config.spell_max_dist > 0
-            && !st.practice
-            && st.mode == crate::config::AppMode::Full
-        {
-            st.retype = layout.and_then(|layout| {
-                retype_reading::<P>(&st.keys, layout).map(|original| Retype {
-                    original,
-                    layout,
-                    deleted_letter: false,
-                })
-            });
-        }
+        st.remember_retype(config, || layout);
         if st.last_action.is_none() {
             st.last_action = Some(LastAction::Unchanged {
                 keys: st.keys.to_vec(),

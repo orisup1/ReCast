@@ -204,7 +204,7 @@ pub(super) struct PendingLearning {
     pub(super) manual_pair: Option<(String, String)>,
 }
 
-/// A finished word the user can still reach with ordinary Backspace.
+/// A tracked word before the user edits it with Backspace.
 pub(super) struct Retype {
     pub(super) original: String,
     pub(super) layout: Language,

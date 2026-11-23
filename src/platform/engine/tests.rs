@@ -3639,7 +3639,11 @@ fn ordinary_backspace_repairs_teach_repeated_typos() {
     }
     crate::config::Config::update_live(|config| config.personal_enabled = true);
     let keys = crate::keymap::convert_selection;
-    for (layout, typo, target) in [(0, "plce", "place"), (1, "הצלחח", "הצלחה")] {
+    for (layout, typo, target) in [
+        (0, "plce", "place"),
+        (1, "הצלחח", "הצלחה"),
+        (0, "zorkspacf", "workspace"),
+    ] {
         SIMULATED_LAYOUT.store(layout, Ordering::SeqCst);
         let physical = |word: &str| {
             if layout == 1 {
@@ -3650,21 +3654,23 @@ fn ordinary_backspace_repairs_teach_repeated_typos() {
         };
         for learned in [None, Some(target)] {
             let session = Session::new();
-            session.type_text(&format!("{}  ", physical(typo)));
+            // Catch the same mistake both before Space and after finishing the word.
+            let spaces = if learned.is_none() { "  " } else { "" };
+            session.type_text(&format!("{}{spaces}", physical(typo)));
             assert!(
                 !session.engine.lock().is_replacing,
                 "test typo {typo} must initially be missed"
             );
-            assert_eq!(session.text(), format!("{typo}  "));
+            assert_eq!(session.text(), format!("{typo}{spaces}"));
             // Exercise both complete retyping and editing only the changed suffix.
-            let (kept, rest) = if learned.is_none() {
+            let (kept, rest) = if learned.is_none() || typo == "zorkspacf" {
                 (0, target)
             } else if layout == 1 {
                 (4, "ה")
             } else {
                 (2, "ace")
             };
-            for _ in kept..typo.chars().count() + 2 {
+            for _ in kept..typo.chars().count() + spaces.len() {
                 session.backspace();
             }
             session.type_text(&format!("{} ", physical(rest)));

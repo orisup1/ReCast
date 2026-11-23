@@ -351,6 +351,10 @@ fn explain_previews_both_layouts_and_rejects_invalid_arguments() {
     };
     for (word, layout, expected, reason) in [
         ("recieve", "en", "receive", "English spelling"),
+        ("Doesnt,", "en", "Doesn't,", "English spelling"),
+        ("werent", "en", "weren't", "English spelling"),
+        ("cant", "en", "cant", "Protected word"),
+        ("wont", "en", "wont", "Protected word"),
         ("hellorecieve", "en", "receive", "Merged-token"),
         ("helloRecieve!", "en", "Receive!", "Merged-token"),
         ("helloakuo", "en", "שלום", "Merged-token"),

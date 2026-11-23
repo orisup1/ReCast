@@ -368,7 +368,11 @@ pub(crate) fn correction_suggestions(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    offers.into_iter().map(|(_, _, word)| word).collect()
+    lexicon::missing_apostrophe(word, dict, freq)
+        .map(|(target, _)| target.to_owned())
+        .into_iter()
+        .chain(offers.into_iter().map(|(_, _, word)| word))
+        .collect()
 }
 
 /// Result and evidence from one spelling search. No diagnostic replay is needed.
@@ -600,6 +604,24 @@ fn assess_with_visible_context(
             "Spelling requires lowercase English letters; digits and internal punctuation are protected."
         });
     };
+    if let Some((target, rank)) = lexicon::missing_apostrophe(word, en_dict, en_freq) {
+        if rank <= max_rank {
+            return Assessment {
+                correction: Some(target.into()),
+                details: format!(
+                    "Restored the missing apostrophe in {target} (frequency rank {rank})."
+                ),
+                best: Some(Candidate {
+                    text: target.into(),
+                    score: score(COST_EDIT, rank, target),
+                    cost: COST_EDIT,
+                    rank,
+                }),
+                lead: 16.0,
+                abstain: None,
+            };
+        }
+    }
     let mut max_rank = max_rank;
     // Layout dictionaries are intentionally permissive. Reviewed nonwords do
     // not become trusted spellings merely because an imported list contains them.

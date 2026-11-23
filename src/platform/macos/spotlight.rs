@@ -21,6 +21,15 @@ pub(super) fn selected_range(focus: &Focus) -> Option<CFRange> {
     Some(range)
 }
 
+// Rich text editors can expose a typed space as NBSP in their accessibility value.
+fn matches_typed(actual: &[u16], typed: &[u16]) -> bool {
+    actual.len() == typed.len()
+        && actual
+            .iter()
+            .zip(typed)
+            .all(|(&a, &t)| a == t || (a == 0xa0 && t == 0x20))
+}
+
 fn suffix_range(value: &str, range: CFRange, expected: &str) -> Option<CFRange> {
     if range.length != 0 || value.len() > engine::MAX_SELECTION_BYTES {
         return None;
@@ -29,7 +38,7 @@ fn suffix_range(value: &str, range: CFRange, expected: &str) -> Option<CFRange> 
     let suffix: Vec<_> = expected.encode_utf16().collect();
     let caret = usize::try_from(range.location).ok()?;
     let start = caret.checked_sub(suffix.len())?;
-    if suffix.is_empty() || units.get(start..caret)? != suffix {
+    if suffix.is_empty() || !matches_typed(units.get(start..caret)?, &suffix) {
         return None;
     }
     Some(CFRange {
@@ -236,16 +245,38 @@ fn replace_suffix(
     write: impl FnOnce(&str, CFRange) -> Option<()>,
 ) -> Option<()> {
     let (mut original, mut caret) = snapshot()?;
-    // Capture sees Space before a busy editor has published it to accessibility.
-    if expected
-        .strip_suffix(' ')
-        .is_some_and(|word| suffix_range(&original, caret, word).is_some())
-    {
+    // Capture can be a few keystrokes ahead of a busy editor. Wait only when
+    // the complete source word is visible at the expected insertion point.
+    let selected = if let Some(range) = suffix_range(&original, caret, expected) {
+        range
+    } else {
+        let (word, _) = expected.split_once(' ')?;
+        if word.is_empty() || caret.length != 0 || original.len() > engine::MAX_SELECTION_BYTES {
+            return None;
+        }
+        let before: Vec<_> = original.encode_utf16().collect();
+        let typed: Vec<_> = expected.encode_utf16().collect();
+        let pos = usize::try_from(caret.location).ok()?;
+        let left = before.get(..pos)?;
+        let word_len = word.encode_utf16().count();
+        let seen = (word_len..typed.len())
+            .rev()
+            .find(|&n| n <= pos && matches_typed(&left[pos - n..], &typed[..n]))?;
+        let start = pos - seen;
+        let end = start + typed.len();
         (original, caret) = wait_for_edit(&mut snapshot, |value, range| {
-            suffix_range(value, range, expected).is_some()
+            if range.length != 0 || usize::try_from(range.location) != Ok(end) {
+                return false;
+            }
+            let current: Vec<_> = value.encode_utf16().collect();
+            current.get(..start) == Some(&before[..start])
+                && current.get(end..) == Some(&before[pos..])
+                && current
+                    .get(start..end)
+                    .is_some_and(|body| matches_typed(body, &typed))
         })?;
-    }
-    let selected = suffix_range(&original, caret, expected)?;
+        suffix_range(&original, caret, expected)?
+    };
     let mut units: Vec<_> = original.encode_utf16().collect();
     units.splice(
         selected.location as usize..caret.location as usize,
@@ -268,11 +299,22 @@ fn replace_suffix(
         confirm_edit(&mut snapshot, &original, Some(selected))?;
         write(&original, selected)?;
         // AX success and CGEventPost mean accepted, not necessarily applied.
-        let (_, after) = wait_for_edit(&mut snapshot, |text, _| text == wanted)?;
+        let (applied, after) = wait_for_edit(&mut snapshot, |text, _| {
+            if text == wanted {
+                return true;
+            }
+            let actual: Vec<_> = text.encode_utf16().collect();
+            let start = selected.location as usize;
+            let end = collapsed.location as usize;
+            actual.len() == units.len()
+                && actual[..start] == units[..start]
+                && matches_typed(&actual[start..end], &units[start..end])
+                && actual[end..] == units[end..]
+        })?;
         if !same_range(after, collapsed) {
             select(collapsed)?;
         }
-        confirm_edit(&mut snapshot, &wanted, Some(collapsed))
+        confirm_edit(&mut snapshot, &applied, Some(collapsed))
     })();
     if result.is_none() {
         // Restore only an unchanged document and our own temporary selection.
@@ -300,7 +342,14 @@ pub(super) fn replace_expected_suffix(
             && writable != 0
     };
     let native_range = settable(&range_attribute);
-    let native_text = native_range && settable(&text_attribute);
+    // These composers maintain draft state through keyboard input. An AX text
+    // assignment can update the visible field without updating the draft.
+    let composer_keys = !replacement.is_empty()
+        && matches!(
+            Mac::app_id(focus).as_deref(),
+            Some("com.t3tools.t3code" | "net.whatsapp.WhatsApp")
+        );
+    let native_text = !composer_keys && native_range && settable(&text_attribute);
     let replacement_value = CFString::new(replacement);
     let events = if native_text {
         Vec::new()
@@ -309,7 +358,7 @@ pub(super) fn replace_expected_suffix(
         if replacement.is_empty() {
             return None;
         }
-        text_events(replacement)?
+        text_events(replacement, composer_keys)?
     };
     let snapshot = || text_snapshot(engine, focus, generation);
     let arrow = |right, shift| {
@@ -387,7 +436,12 @@ pub(super) fn replace_expected_suffix(
             // text as an additional check when the control supplies it.
             if let Some(selected) = ax_attribute(focus, "AXSelectedText") {
                 let selected = selected.downcast::<CFString>()?;
-                if selected.char_len() != range.length || selected.to_string() != expected {
+                if selected.char_len() != range.length
+                    || !matches_typed(
+                        &selected.to_string().encode_utf16().collect::<Vec<_>>(),
+                        &expected.encode_utf16().collect::<Vec<_>>(),
+                    )
+                {
                     return None;
                 }
             }
@@ -399,19 +453,40 @@ pub(super) fn replace_expected_suffix(
             {
                 return None;
             }
-            if !native_text {
-                post_events(&events);
-                return Some(());
+            if native_text {
+                let status = unsafe {
+                    AXUIElementSetAttributeValue(
+                        focus.0,
+                        text_attribute.as_concrete_TypeRef(),
+                        replacement_value.as_CFTypeRef(),
+                    )
+                };
+                match status {
+                    0 => return Some(()),
+                    // AXErrorAttributeUnsupported / AXErrorNotImplemented. Some
+                    // controls advertise a setter they do not implement.
+                    -25205 | -25208 if !replacement.is_empty() => {
+                        let fallback = text_events(replacement, false)?;
+                        let (value, selection) = snapshot()?;
+                        if value != original || !same_range(selection, range) {
+                            return None;
+                        }
+                        post_events(&fallback);
+                    }
+                    // Timeouts and other uncertain results may have applied.
+                    _ => return None,
+                }
+            } else {
+                for pair in events.chunks_exact(2) {
+                    if !engine.replacement_valid(generation)
+                        || focused_target().as_ref() != Some(focus)
+                    {
+                        return None;
+                    }
+                    post_events(pair);
+                }
             }
-            // Never retry a failed setter: it may already have changed text.
-            unsafe {
-                (AXUIElementSetAttributeValue(
-                    focus.0,
-                    text_attribute.as_concrete_TypeRef(),
-                    replacement_value.as_CFTypeRef(),
-                ) == 0)
-                    .then_some(())
-            }
+            Some(())
         },
     )
 }
@@ -623,6 +698,108 @@ mod suffix_edit_tests {
         )
         .unwrap();
         assert_eq!(control.borrow().0, "Keep this sentence. שלום ");
+    }
+
+    #[test]
+    fn busy_editor_can_publish_the_next_word_after_the_check_starts() {
+        for visible in ["🙂 recieve", "🙂 recieve ", "🙂 recieve n"] {
+            let caret = CFRange {
+                location: visible.encode_utf16().count() as isize,
+                length: 0,
+            };
+            let control = RefCell::new((format!("{visible}|"), caret));
+            let reads = Cell::new(0);
+            replace_suffix(
+                "recieve ne",
+                "receive ne",
+                || {
+                    reads.set(reads.get() + 1);
+                    if reads.get() == 3 {
+                        *control.borrow_mut() = (
+                            "🙂 recieve\u{a0}ne|".into(),
+                            CFRange {
+                                location: 13,
+                                length: 0,
+                            },
+                        );
+                    }
+                    Some(control.borrow().clone())
+                },
+                |range| {
+                    control.borrow_mut().1 = range;
+                    Some(())
+                },
+                |_, range| {
+                    assert_eq!((range.location, range.length), (3, 10));
+                    control.borrow_mut().0 = "🙂 receive ne|".into();
+                    Some(())
+                },
+            )
+            .unwrap();
+            assert_eq!(control.borrow().1.location, 13);
+        }
+    }
+
+    #[test]
+    fn waiting_for_a_busy_editor_cannot_retarget_another_occurrence() {
+        let first_read = Cell::new(true);
+        assert!(replace_suffix(
+            "recieve ne",
+            "receive ne",
+            || {
+                let (value, pos) = if first_read.replace(false) {
+                    ("one recieve n|", 13)
+                } else {
+                    ("two recieve ne|", 14)
+                };
+                Some((
+                    value.to_owned(),
+                    CFRange {
+                        location: pos,
+                        length: 0,
+                    },
+                ))
+            },
+            |_| panic!("selected a different occurrence"),
+            |_, _| panic!("changed a different occurrence"),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn rich_editor_spaces_match_only_inside_the_tracked_edit() {
+        let original = "🙂 abc recieve\u{a0}tail";
+        let control = RefCell::new((
+            original.to_owned(),
+            CFRange {
+                location: 15,
+                length: 0,
+            },
+        ));
+        replace_suffix(
+            "recieve ",
+            "receive ",
+            || Some(control.borrow().clone()),
+            |range| {
+                control.borrow_mut().1 = range;
+                Some(())
+            },
+            |_, range| {
+                assert_eq!((range.location, range.length), (7, 8));
+                control.borrow_mut().0 = "🙂 abc receive\u{a0}tail".into();
+                Some(())
+            },
+        )
+        .unwrap();
+        assert_eq!(control.borrow().1.location, 15);
+        for separator in ["\t", "\n", "\u{2009}"] {
+            assert!(suffix_range(
+                &format!("🙂 abc recieve{separator}tail"),
+                control.borrow().1,
+                "recieve "
+            )
+            .is_none());
+        }
     }
 
     #[test]

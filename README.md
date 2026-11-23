@@ -111,6 +111,12 @@ and open it from Finder. To build and install the app from source:
 make app
 ```
 
+Run `./scripts/signed-build.sh` to build and sign the release app, then verify
+its signature. The output is `target/bundle/ReCast.app`. The script remaps local
+home and checkout paths in the executable. Local builds use ad-hoc signing by default.
+Set `CODESIGN_ID` to your Developer ID Application identity to sign with that
+certificate.
+
 Setup opens on first launch or whenever a requirement is missing. It checks
 **Accessibility** and both keyboards, links to System Settings, and offers
 **Check again**. Keyboard capture uses an active session event tap authorized by

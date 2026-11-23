@@ -421,6 +421,7 @@ impl<P: Platform> Engine<P> {
             if st.focus != focus {
                 st.invalidate_text();
             } else if !st.keys.is_empty() {
+                st.remember_retype(&config, P::current_layout);
                 st.keys.pop();
                 if let Some(retype) = &mut st.retype {
                     retype.deleted_letter = true;

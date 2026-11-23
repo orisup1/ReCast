@@ -22,3 +22,4 @@ Thumbs.db
 # Logs
 *.log
 /graphify-out
+/scripts/signed-build.sh

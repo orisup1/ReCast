@@ -1528,16 +1528,49 @@ pub(crate) fn learn_retyped_spelling(
     }
     let a: Vec<_> = from.chars().collect();
     let b: Vec<_> = to.chars().collect();
-    let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
-    let single_edit = match (&a[prefix..], &b[prefix..]) {
-        ([_, rest @ ..], other) if rest == other => true,
-        (other, [_, rest @ ..]) if rest == other => true,
-        ([_, a @ ..], [_, b @ ..]) if a == b => true,
-        ([x, y, a @ ..], [u, v, b @ ..]) => x == v && y == u && a == b,
-        _ => false,
+    // Two independent slips are plausible in a longer word. The existing
+    // repeated-observation requirement still applies before a pair is used.
+    let edits = if a.len().min(b.len()) >= 7 {
+        config.spell_max_dist.min(2)
+    } else {
+        1
     };
-    if single_edit {
+    if within_retype_edits(&a, &b, edits) {
         crate::personal::record_confusion(from, to);
+    }
+}
+
+fn within_retype_edits(typed: &[char], target: &[char], remaining: u8) -> bool {
+    let prefix = typed.iter().zip(target).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&typed[prefix..], &target[prefix..]);
+    if a.is_empty() || b.is_empty() {
+        return a.len().max(b.len()) <= usize::from(remaining);
+    }
+    if remaining == 0 || a.len().abs_diff(b.len()) > usize::from(remaining) {
+        return false;
+    }
+    let next = remaining - 1;
+    within_retype_edits(&a[1..], &b[1..], next)
+        || within_retype_edits(&a[1..], b, next)
+        || within_retype_edits(a, &b[1..], next)
+        || (a.get(1) == Some(&b[0])
+            && b.get(1) == Some(&a[0])
+            && within_retype_edits(&a[2..], &b[2..], next))
+}
+
+#[test]
+fn retyped_words_can_contain_two_independent_slips() {
+    for (source, target, edits) in [
+        ("keybaordd", "keyboard", 2),
+        ("langauges", "language", 2),
+        ("abc", "abcd", 1),
+        ("אבגד", "אגבד", 1),
+        ("something", "somewhere", 4),
+    ] {
+        let source: Vec<_> = source.chars().collect();
+        let target: Vec<_> = target.chars().collect();
+        assert!(!within_retype_edits(&source, &target, edits - 1));
+        assert!(within_retype_edits(&source, &target, edits));
     }
 }
 
