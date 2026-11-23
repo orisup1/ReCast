@@ -21,13 +21,24 @@ pub(super) fn selected_range(focus: &Focus) -> Option<CFRange> {
     Some(range)
 }
 
-// Rich text editors can expose a typed space as NBSP in their accessibility value.
+// Accept rich editors' spacing and in-word English apostrophe substitutions.
+// Keep delimiters, standalone quotation marks, and surrounding text exact.
 fn matches_typed(actual: &[u16], typed: &[u16]) -> bool {
     actual.len() == typed.len()
-        && actual
-            .iter()
-            .zip(typed)
-            .all(|(&a, &t)| a == t || (a == 0xa0 && t == 0x20))
+        && actual.iter().zip(typed).enumerate().all(|(i, (&a, &t))| {
+            a == t
+                || (a == 0xa0 && t == 0x20)
+                || (a == 0x2019
+                    && t == 0x27
+                    && i > 0
+                    && i + 1 < typed.len()
+                    && ascii_letter(typed[i - 1])
+                    && ascii_letter(typed[i + 1]))
+        })
+}
+
+fn ascii_letter(unit: u16) -> bool {
+    u8::try_from(unit).is_ok_and(|byte| byte.is_ascii_alphabetic())
 }
 
 fn suffix_range(value: &str, range: CFRange, expected: &str) -> Option<CFRange> {
@@ -698,6 +709,54 @@ mod suffix_edit_tests {
         )
         .unwrap();
         assert_eq!(control.borrow().0, "Keep this sentence. שלום ");
+    }
+
+    #[test]
+    fn smart_apostrophe_correction_and_undo_keep_the_editor_caret() {
+        let prefix = "🙂 ";
+        let control = RefCell::new((
+            format!("{prefix}shouldve tail"),
+            CFRange {
+                location: 12,
+                length: 0,
+            },
+        ));
+        for (expected, replacement, displayed) in [
+            ("shouldve ", "should've ", "should’ve "),
+            ("should've ", "shouldve ", "shouldve "),
+        ] {
+            replace_suffix(
+                expected,
+                replacement,
+                || Some(control.borrow().clone()),
+                |range| {
+                    control.borrow_mut().1 = range;
+                    Some(())
+                },
+                |_, range| {
+                    assert_eq!(range.location, 3);
+                    assert_eq!(range.length, expected.encode_utf16().count() as isize);
+                    control.borrow_mut().0 = format!("{prefix}{displayed}tail");
+                    Some(())
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                control.borrow().1.location,
+                3 + displayed.encode_utf16().count() as isize
+            );
+        }
+        for (actual, typed) in [
+            ("dogs’", "dogs'"),
+            ("‘x’", "'x'"),
+            ("1’2", "1'2"),
+            ("can‘t", "can't"),
+        ] {
+            assert!(!matches_typed(
+                &actual.encode_utf16().collect::<Vec<_>>(),
+                &typed.encode_utf16().collect::<Vec<_>>()
+            ));
+        }
     }
 
     #[test]

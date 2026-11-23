@@ -72,6 +72,7 @@ pub(super) fn missing_apostrophe(
     let target = match word {
         "arent" => "aren't",
         "couldnt" => "couldn't",
+        "couldve" => "could've",
         "didnt" => "didn't",
         "doesnt" => "doesn't",
         "dont" => "don't",
@@ -79,17 +80,30 @@ pub(super) fn missing_apostrophe(
         "hasnt" => "hasn't",
         "havent" => "haven't",
         "isnt" => "isn't",
+        "itll" => "it'll",
+        "mightve" => "might've",
+        "mustve" => "must've",
         "shouldnt" => "shouldn't",
+        "shouldve" => "should've",
+        "thatll" => "that'll",
+        "theyll" => "they'll",
+        "theyre" => "they're",
+        "theyve" => "they've",
         "wasnt" => "wasn't",
         "werent" => "weren't",
+        "weve" => "we've",
         "wouldnt" => "wouldn't",
+        "wouldve" => "would've",
+        "youll" => "you'll",
+        "youre" => "you're",
+        "youve" => "you've",
         _ => return None,
     };
     // The corpus also tokenizes contractions at the apostrophe ("weren", "t").
     let rank = crate::dictionary::english_form_rank(target, dict, freq).or_else(|| {
         let (fragment, _) = target.split_once('\'')?;
-        let (verb, _) = crate::dictionary::english_form(target)?;
-        dict.contains(verb).then(|| freq.rank(fragment)).flatten()
+        let (stem, _) = crate::dictionary::english_form(target)?;
+        dict.contains(stem).then(|| freq.rank(fragment)).flatten()
     })?;
     Some((target, rank))
 }
