@@ -114,6 +114,31 @@ pub(super) fn missing_apostrophe(
     Some((target, rank))
 }
 
+/// An existing apostrophe one key early or late distinguishes a contraction
+/// from a literal word such as "cant". Keep the letters and their order exact.
+pub(super) fn misplaced_apostrophe(
+    word: &str,
+    dict: Dict,
+    freq: Freq,
+) -> Option<(&'static str, u32)> {
+    let (left, right) = word.split_once('\'')?;
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    let folded = format!("{left}{right}");
+    let (target, rank) = match folded.as_str() {
+        "cant" | "wont" => {
+            let target = if folded == "cant" { "can't" } else { "won't" };
+            (
+                target,
+                crate::dictionary::english_form_rank(target, dict, freq)?,
+            )
+        }
+        _ => missing_apostrophe(&folded, dict, freq)?,
+    };
+    (left.len().abs_diff(target.find('\'')?) == 1).then_some((target, rank))
+}
+
 /// The corpus left these fragments when splitting negative contractions.
 pub(super) fn contraction_fragment(word: &str) -> bool {
     matches!(

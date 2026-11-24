@@ -332,6 +332,9 @@ pub(crate) fn correction_suggestions(
     if word.len() > crate::types::MAX_WORD_KEYS {
         return Vec::new();
     }
+    if let Some((target, _)) = lexicon::misplaced_apostrophe(word, dict, freq) {
+        return vec![target.to_owned()];
+    }
     if let Some((stem, suffix)) = crate::dictionary::english_form(word) {
         return correction_suggestions(stem, dict, freq, context)
             .into_iter()
@@ -640,6 +643,37 @@ fn assess_with_visible_context(
     } else {
         min_len
     };
+    let has_apostrophe = word.contains('\'');
+    let letters = word.len() - usize::from(has_apostrophe);
+    if max_dist > 0 && letters >= min_len && word.len() <= MAX_LEN {
+        let (repair, cost, reason) = if has_apostrophe {
+            (
+                lexicon::misplaced_apostrophe(word, en_dict, en_freq),
+                COST_TRANSPOSE,
+                "Moved the misplaced apostrophe",
+            )
+        } else {
+            (
+                lexicon::missing_apostrophe(word, en_dict, en_freq),
+                COST_EDIT,
+                "Restored the missing apostrophe",
+            )
+        };
+        if let Some((target, rank)) = repair.filter(|(_, rank)| *rank <= max_rank) {
+            return Assessment {
+                correction: Some(target.into()),
+                details: format!("{reason} in {target} (frequency rank {rank})."),
+                best: Some(Candidate {
+                    text: target.into(),
+                    score: score(cost, rank, target),
+                    cost,
+                    rank,
+                }),
+                lead: 16.0,
+                abstain: None,
+            };
+        }
+    }
     let Some(mut budget) = budget_for(word, min_len, max_dist) else {
         return Assessment::unchanged(if max_dist == 0 {
             "English spelling is disabled by the edit-distance limit."
@@ -651,24 +685,6 @@ fn assess_with_visible_context(
             "Spelling requires lowercase English letters; digits and internal punctuation are protected."
         });
     };
-    if let Some((target, rank)) = lexicon::missing_apostrophe(word, en_dict, en_freq) {
-        if rank <= max_rank {
-            return Assessment {
-                correction: Some(target.into()),
-                details: format!(
-                    "Restored the missing apostrophe in {target} (frequency rank {rank})."
-                ),
-                best: Some(Candidate {
-                    text: target.into(),
-                    score: score(COST_EDIT, rank, target),
-                    cost: COST_EDIT,
-                    rank,
-                }),
-                lead: 16.0,
-                abstain: None,
-            };
-        }
-    }
     let mut max_rank = max_rank;
     // Layout dictionaries are intentionally permissive. Reviewed nonwords do
     // not become trusted spellings merely because an imported list contains them.
@@ -1968,6 +1984,24 @@ mod tests {
         let offers = correction_suggestions("dindt", dict, freq, None);
         assert!(offers.iter().any(|offer| offer == "didn't"));
         assert!(!offers.iter().any(|offer| offer == "didnt"));
+    }
+
+    #[test]
+    fn misplaced_apostrophes_require_ranked_contractions_and_one_edit() {
+        let dict = Dict::of(&["did", "didnt", "cant", "wont"]);
+        let freq = Freq::of(&[("didnt", 100), ("cant", 120), ("wont", 140)]);
+        let typed = "did'nt";
+        assert_eq!(
+            correct_with(typed, dict, freq, 4, 100, 1).as_deref(),
+            Some("didn't")
+        );
+        assert_eq!(correction_suggestions(typed, dict, freq, None), ["didn't"]);
+        for (minimum, rank, edits) in [(6, 100, 1), (4, 99, 1), (4, 100, 0)] {
+            assert_eq!(correct_with(typed, dict, freq, minimum, rank, edits), None);
+        }
+        for word in ["di'dnt", "did''nt", "didn't", "cant", "wont"] {
+            assert_eq!(correct_with(word, dict, freq, 4, 200, 1), None, "{word}");
+        }
     }
 
     #[test]

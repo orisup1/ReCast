@@ -1699,6 +1699,10 @@ fn plan_spelling(
             crate::spell::Assessment::unchanged(
                 "ALL CAPS tokens are protected from English spelling changes.",
             )
+        } else if current == Language::English && case == Case::Mixed {
+            crate::spell::Assessment::unchanged(
+                "Internal capitals suggest a name or identifier; skipped whole-word English spelling.",
+            )
         } else if crate::complete::ignored(en.word) || crate::complete::learned(en.word) {
             crate::spell::Assessment::unchanged(
                 "Spelling skipped: the English reading is an ignored word or a learned undo exception.",

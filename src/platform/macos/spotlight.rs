@@ -260,7 +260,8 @@ fn replace_suffix(
 ) -> Option<()> {
     let (mut original, mut caret) = snapshot()?;
     // Capture can be a few keystrokes ahead of a busy editor. Wait only when
-    // the complete source word is visible at the expected insertion point.
+    // a matching prefix anchors the edit. Even the final letter may still be
+    // queued. Require the entire suffix and unchanged surroundings before selecting.
     let selected = if let Some(range) = suffix_range(&original, caret, expected) {
         range
     } else {
@@ -273,7 +274,10 @@ fn replace_suffix(
         let pos = usize::try_from(caret.location).ok()?;
         let left = before.get(..pos)?;
         let word_len = word.encode_utf16().count();
-        let seen = (word_len..typed.len())
+        // Keep short words exact. Longer words can be up to two UTF-16 units
+        // behind, with at least three units already on screen.
+        let min_seen = word_len.saturating_sub(2).max(3).min(word_len);
+        let seen = (min_seen..typed.len())
             .rev()
             .find(|&n| n <= pos && matches_typed(&left[pos - n..], &typed[..n]))?;
         let start = pos - seen;
@@ -911,7 +915,13 @@ mod suffix_edit_tests {
 
     #[test]
     fn busy_editor_can_publish_the_next_word_after_the_check_starts() {
-        for visible in ["🙂 recieve", "🙂 recieve ", "🙂 recieve n"] {
+        for visible in [
+            "🙂 recie",
+            "🙂 reciev",
+            "🙂 recieve",
+            "🙂 recieve ",
+            "🙂 recieve n",
+        ] {
             let caret = CFRange {
                 location: visible.encode_utf16().count() as isize,
                 length: 0,
