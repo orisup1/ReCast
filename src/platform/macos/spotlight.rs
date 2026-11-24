@@ -339,7 +339,7 @@ fn replace_suffix(
         select(selected)?;
         confirm_edit(&mut snapshot, &original, Some(selected))?;
         write(&original, selected)?;
-        // AX success and CGEventPost mean accepted, not necessarily applied.
+        // Confirm the text that actually reached the editor before moving the caret.
         let (applied, after) = wait_for_edit(&mut snapshot, |text, _| {
             if text == wanted {
                 return true;
@@ -367,6 +367,12 @@ fn replace_suffix(
     result
 }
 
+// A messaging timeout leaves the setter's outcome uncertain. Keep waiting for
+// exact readback as with success, without issuing another write.
+fn ax_write_may_have_applied(status: i32) -> Option<()> {
+    matches!(status, 0 | AX_ERROR_CANNOT_COMPLETE).then_some(())
+}
+
 // An editor can advertise a writable range but explicitly refuse to set it.
 fn select_range(
     native: &mut bool,
@@ -375,10 +381,8 @@ fn select_range(
 ) -> Option<()> {
     if *native {
         match set_range()? {
-            0 => return Some(()),
             AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED => *native = false,
-            // An uncertain result may have moved the selection.
-            _ => return None,
+            status => return ax_write_may_have_applied(status),
         }
     }
     select_with_keys()
@@ -557,7 +561,6 @@ pub(super) fn replace_expected_suffix(
                     )
                 };
                 match status {
-                    0 => return Some(()),
                     AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED
                         if !replacement.is_empty() =>
                     {
@@ -568,8 +571,7 @@ pub(super) fn replace_expected_suffix(
                         }
                         fallback
                     }
-                    // Timeouts and other uncertain results may have applied.
-                    _ => return None,
+                    status => return ax_write_may_have_applied(status),
                 }
             } else {
                 events
@@ -688,14 +690,11 @@ pub(super) fn replace_spotlight_query(
             return None;
         }
         engine.injector.store(true, Ordering::Relaxed);
-        if AXUIElementSetAttributeValue(
+        ax_write_may_have_applied(AXUIElementSetAttributeValue(
             focus.0,
             value_attribute.as_concrete_TypeRef(),
             replacement.as_CFTypeRef(),
-        ) != 0
-        {
-            return None;
-        }
+        ))?;
         confirm_spotlight_query(
             &query,
             || text_snapshot(engine, focus, generation),
@@ -704,12 +703,11 @@ pub(super) fn replace_spotlight_query(
                 {
                     return None;
                 }
-                (AXUIElementSetAttributeValue(
+                ax_write_may_have_applied(AXUIElementSetAttributeValue(
                     focus.0,
                     range_attribute.as_concrete_TypeRef(),
                     caret_value.as_CFTypeRef(),
-                ) == 0)
-                    .then_some(())
+                ))
             },
         )
     }
@@ -757,7 +755,7 @@ mod tests {
                 },
                 || {
                     assert!(!moved.replace(true));
-                    Some(())
+                    ax_write_may_have_applied(AX_ERROR_CANNOT_COMPLETE)
                 },
             ),
             Some(())
@@ -1099,7 +1097,8 @@ mod suffix_edit_tests {
             (Some(0), Some(()), false),
             (Some(AX_ERROR_ATTRIBUTE_UNSUPPORTED), Some(()), true),
             (Some(AX_ERROR_NOT_IMPLEMENTED), Some(()), true),
-            (Some(AX_ERROR_CANNOT_COMPLETE), None, false),
+            (Some(AX_ERROR_CANNOT_COMPLETE), Some(()), false),
+            (Some(AX_ERROR_FAILURE), None, false),
             (None, None, false),
         ] {
             let mut native = true;
@@ -1341,7 +1340,7 @@ mod suffix_edit_tests {
                     if let Some(range) = wrong_range {
                         control.borrow_mut().1 = range;
                     }
-                    Some(())
+                    ax_write_may_have_applied(AX_ERROR_CANNOT_COMPLETE)
                 },
                 |_, _| {
                     writes.set(writes.get() + 1);
@@ -1406,6 +1405,7 @@ mod suffix_edit_tests {
         let control = RefCell::new(("earlier recieve next".to_owned(), caret));
         let pending = Cell::new(false);
         let reads = Cell::new(0);
+        let mut native = true;
         replace_suffix(
             "recieve ",
             "a longer correction ",
@@ -1421,12 +1421,18 @@ mod suffix_edit_tests {
             },
             |range| {
                 assert!(!pending.get(), "caret moved before write landed");
-                control.borrow_mut().1 = range;
-                Some(())
+                select_range(
+                    &mut native,
+                    || {
+                        control.borrow_mut().1 = range;
+                        Some(AX_ERROR_CANNOT_COMPLETE)
+                    },
+                    || panic!("timed-out selection was already applied"),
+                )
             },
             |_, _| {
                 pending.set(true);
-                Some(())
+                ax_write_may_have_applied(AX_ERROR_CANNOT_COMPLETE)
             },
         )
         .unwrap();

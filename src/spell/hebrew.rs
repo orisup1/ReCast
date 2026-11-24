@@ -16,6 +16,7 @@ enum Request {
 
 const MIN_SCORE_GAP: f32 = 20.0;
 const PREFIX_INFERENCE_COST: u32 = 12;
+const FINAL_FORM_COST: u32 = 30;
 const TWO_EDIT_MIN_LEN: usize = 6;
 const TWO_EDIT_BUDGET: u32 = 180;
 
@@ -405,9 +406,15 @@ fn search(
         if index + 1 < letters.len() {
             let mut swapped = letters.clone();
             swapped.swap(index, index + 1);
-            consider(swapped.clone(), 60, 1);
-            // A transposition can coincide with a wrong medial form at word end.
+            consider(swapped.clone(), super::COST_TRANSPOSE, 1);
+            // A swap at the end can put a final letter inside the word.
             if (explicit || config.spell_max_dist >= 2) && letters.len() >= 5 {
+                if index + 2 == letters.len() && medial(swapped[index].0) != swapped[index].0 {
+                    let mut repaired = swapped.clone();
+                    repaired[index].0 = medial(repaired[index].0);
+                    consider(repaired, super::COST_TRANSPOSE + FINAL_FORM_COST, 2);
+                }
+                // A letter at the end can also need its final form.
                 let last = swapped.last_mut().unwrap();
                 let final_letter = match last.0 {
                     'כ' => 'ך',
@@ -419,7 +426,7 @@ fn search(
                 };
                 if last.0 != final_letter {
                     last.0 = final_letter;
-                    consider(swapped, 90, 2);
+                    consider(swapped, super::COST_TRANSPOSE + FINAL_FORM_COST, 2);
                 }
             }
         }
@@ -654,7 +661,7 @@ fn spelling_letters(word: &str, decorated: bool) -> Option<Vec<(char, String)>> 
 
 fn substitution_cost(a: char, b: char) -> u32 {
     if medial(a) == medial(b) {
-        return 30;
+        return FINAL_FORM_COST;
     }
     static POSITIONS: OnceLock<[Option<(i32, i32)>; 27]> = OnceLock::new();
     let positions = POSITIONS.get_or_init(|| {
@@ -1274,6 +1281,39 @@ mod tests {
         );
         assert_eq!(
             assess_with("טלופנ", dict, Freq::EMPTY, None, &config).correction,
+            None
+        );
+    }
+
+    #[test]
+    fn transposition_can_move_a_final_letter_inside_the_word() {
+        let dict = Dict::of(&["אנחנו"]);
+        let freq = Freq::of(&[("אנחנו", 24)]);
+        let mut config = Config::global();
+        config.spell_max_dist = 2;
+        config.spell_max_rank = 1_000;
+        let typed = "אנחון";
+        assert_eq!(
+            assess_with(typed, dict, freq, None, &config)
+                .correction
+                .as_deref(),
+            Some("אנחנו")
+        );
+        assert_eq!(correction_suggestions(typed, dict, freq, None), ["אנחנו"]);
+        let real_words = Dict::of(&["אנחון", "אנחנו"]);
+        assert_eq!(
+            assess_with(typed, real_words, freq, None, &config).correction,
+            None
+        );
+        config.spell_max_rank = 23;
+        assert_eq!(
+            assess_with(typed, dict, freq, None, &config).correction,
+            None
+        );
+        config.spell_max_rank = 1_000;
+        config.spell_max_dist = 1;
+        assert_eq!(
+            assess_with(typed, dict, freq, None, &config).correction,
             None
         );
     }

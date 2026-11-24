@@ -1107,11 +1107,27 @@ fn command_modifiers_cancel_pending_keycode_replacement() {
         let s = SessionWithPolicy::<QUEUE_UNDO>::new();
         s.type_text("recieve ");
         s.pending();
+        let completion = modifier == Simulated::SHIFT_RIGHT;
+        if completion {
+            s.type_text("keyb");
+        }
         let generation = s.engine.lock().generation;
         s.tap(modifier);
         assert_eq!(s.engine.lock().generation, generation);
+        if completion {
+            assert_eq!(s.engine.lock().pending_suggestion, Some(false));
+            s.proceed.send(()).unwrap();
+            s.pending();
+        }
         s.finish();
-        assert_eq!(s.text(), "receive ");
+        assert_eq!(
+            s.text(),
+            if completion {
+                "receive keyboard"
+            } else {
+                "receive "
+            }
+        );
     }
     gesture_survives::<false>(Simulated::SHIFT_RIGHT);
     gesture_survives::<true>(Simulated::CTRL_LEFT);
