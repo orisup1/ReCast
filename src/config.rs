@@ -57,6 +57,34 @@ pub struct Config {
     pub complete_max_rank: u32,
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            excluded_apps: Vec::new(),
+            layout_only_apps: Vec::new(),
+            manual_only_apps: Vec::new(),
+            undo_shortcut: "none".into(),
+            action_shortcut: "ctrl".into(),
+            completion_shortcut: "right_shift".into(),
+            correction_shortcut: "left_shift".into(),
+            personal_enabled: false,
+            rule_stats_enabled: false,
+            wayland_input_enabled: true,
+            language_preference: LanguagePreference::Balanced,
+            short_enabled: true,
+            split_enabled: true,
+            freq_enabled: true,
+            spell_enabled: true,
+            spell_min_len: DEFAULT_SPELL_MIN_LEN,
+            spell_max_rank: DEFAULT_SPELL_MAX_RANK,
+            spell_max_dist: DEFAULT_SPELL_MAX_DIST,
+            complete_enabled: true,
+            complete_min_len: DEFAULT_COMPLETE_MIN_LEN,
+            complete_max_rank: DEFAULT_COMPLETE_MAX_RANK,
+        }
+    }
+}
+
 /// Shipped spelling defaults balance broader recall with word-length and cost gates.
 pub const DEFAULT_SPELL_MIN_LEN: usize = 4;
 pub const DEFAULT_SPELL_MAX_RANK: u32 = 75_000;
@@ -438,7 +466,7 @@ mod tests {
 
     #[test]
     fn explicit_correction_requires_its_own_tap_key() {
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         config.action_shortcut = "ctrl".into();
         config.undo_shortcut = "none".into();
         config.completion_shortcut = "right_shift".into();
@@ -544,7 +572,7 @@ mod undo_recommendation_tests {
     use super::*;
     #[test]
     fn undo_hint_tracks_enabled_binding_and_shared_key_delay() {
-        let mut config = Config::global().clone();
+        let mut config = Config::global().as_ref().clone();
         config.action_shortcut = "none".into();
         config.undo_shortcut = "right_ctrl".into();
         assert_eq!(config.undo_gesture(), "tap Right Ctrl");
@@ -563,7 +591,7 @@ mod undo_recommendation_tests {
     }
     #[test]
     fn recommends_only_an_available_separate_ctrl_without_remapping() {
-        let mut config = Config::global().clone();
+        let mut config = Config::global().as_ref().clone();
         config.action_shortcut = "ctrl".into();
         config.undo_shortcut = "none".into();
         config.completion_shortcut = "right_shift".into();

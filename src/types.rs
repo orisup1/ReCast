@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -24,44 +24,19 @@ impl Language {
 
 /// Runtime configuration. Menu edits replace values under a short-held lock;
 /// callers take snapshots so dictionary searches never hold up a settings edit.
-static GLOBAL_CONFIG: OnceLock<Mutex<Config>> = OnceLock::new();
+static GLOBAL_CONFIG: OnceLock<Mutex<Arc<Config>>> = OnceLock::new();
 
 impl Config {
-    /// Access the global config, falling back to defaults if not yet set
-    /// (matches the `from_env` defaults: short-word switching on, split on,
-    /// spelling autocorrect on).
-    pub fn global() -> Config {
-        lock_forgiving(GLOBAL_CONFIG.get_or_init(|| {
-            Mutex::new(Config {
-                excluded_apps: Vec::new(),
-                layout_only_apps: Vec::new(),
-                manual_only_apps: Vec::new(),
-                undo_shortcut: "none".into(),
-                action_shortcut: "ctrl".into(),
-                completion_shortcut: "right_shift".into(),
-                correction_shortcut: "left_shift".into(),
-                personal_enabled: false,
-                rule_stats_enabled: false,
-                wayland_input_enabled: true,
-                language_preference: crate::config::LanguagePreference::Balanced,
-                short_enabled: true,
-                split_enabled: true,
-                freq_enabled: true,
-                spell_enabled: true,
-                spell_min_len: crate::config::DEFAULT_SPELL_MIN_LEN,
-                spell_max_rank: crate::config::DEFAULT_SPELL_MAX_RANK,
-                spell_max_dist: crate::config::DEFAULT_SPELL_MAX_DIST,
-                complete_enabled: true,
-                complete_min_len: crate::config::DEFAULT_COMPLETE_MIN_LEN,
-                complete_max_rank: crate::config::DEFAULT_COMPLETE_MAX_RANK,
-            })
-        }))
-        .clone()
+    fn store() -> &'static Mutex<Arc<Self>> {
+        GLOBAL_CONFIG.get_or_init(|| Mutex::new(Arc::default()))
+    }
+
+    pub fn global() -> Arc<Self> {
+        Arc::clone(&lock_forgiving(Self::store()))
     }
 
     pub fn update_live(update: impl FnOnce(&mut Config)) {
-        let _ = Self::global();
-        update(&mut lock_forgiving(GLOBAL_CONFIG.get().unwrap()));
+        update(Arc::make_mut(&mut *lock_forgiving(Self::store())));
     }
 }
 
@@ -482,7 +457,7 @@ impl AppControl {
         let excluded_apps = Mutex::new(cfg.excluded_apps.clone());
         let layout_only_apps = Mutex::new(cfg.layout_only_apps.clone());
         let manual_only_apps = Mutex::new(cfg.manual_only_apps.clone());
-        let _ = GLOBAL_CONFIG.set(Mutex::new(cfg));
+        let _ = GLOBAL_CONFIG.set(Mutex::new(Arc::new(cfg)));
         Self {
             excluded_apps,
             layout_only_apps,
@@ -509,29 +484,7 @@ impl AppControl {
     /// the defaults rather than anything a single test would want to vary.
     #[cfg(test)]
     pub fn new_for_test() -> Self {
-        Self::new_with_config(Config {
-            excluded_apps: Vec::new(),
-            layout_only_apps: Vec::new(),
-            manual_only_apps: Vec::new(),
-            undo_shortcut: "none".into(),
-            action_shortcut: "ctrl".into(),
-            completion_shortcut: "right_shift".into(),
-            correction_shortcut: "left_shift".into(),
-            personal_enabled: false,
-            rule_stats_enabled: false,
-            wayland_input_enabled: true,
-            language_preference: crate::config::LanguagePreference::Balanced,
-            short_enabled: true,
-            split_enabled: true,
-            freq_enabled: true,
-            spell_enabled: true,
-            spell_min_len: crate::config::DEFAULT_SPELL_MIN_LEN,
-            spell_max_rank: crate::config::DEFAULT_SPELL_MAX_RANK,
-            spell_max_dist: crate::config::DEFAULT_SPELL_MAX_DIST,
-            complete_enabled: true,
-            complete_min_len: crate::config::DEFAULT_COMPLETE_MIN_LEN,
-            complete_max_rank: crate::config::DEFAULT_COMPLETE_MAX_RANK,
-        })
+        Self::new_with_config(Config::default())
     }
 
     /// As [`new_with_config`](Self::new_with_config), but starting from the

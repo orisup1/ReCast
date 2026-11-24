@@ -1063,7 +1063,9 @@ fn inject_once(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Op
         return None;
     };
     if source != Some(active_layout)
-        && buffered.iter().any(|typed| !Linux::is_terminator(typed.key))
+        && buffered
+            .iter()
+            .any(|typed| !Linux::is_terminator(typed.key))
     {
         return None;
     }

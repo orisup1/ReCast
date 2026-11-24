@@ -111,9 +111,8 @@ and open it from Finder. To build and install the app from source:
 make app
 ```
 
-Run `./scripts/signed-build.sh` to build and sign the release app, then verify
-its signature. The output is `target/bundle/ReCast.app`. The script remaps local
-home and checkout paths in the executable. Local builds use ad-hoc signing by default.
+Run `make bundle` to build, sign, and verify the app in
+`target/bundle/ReCast.app`. Local builds use ad-hoc signing by default.
 Set `CODESIGN_ID` to your Developer ID Application identity to sign with that
 certificate.
 

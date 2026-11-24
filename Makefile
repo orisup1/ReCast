@@ -106,10 +106,10 @@ all: build
 build: $(BIN_SRC)
 
 $(BIN_SRC): $(SRC)
-	$(CARGO) build --release
+	$(CARGO) build --release --target-dir target
 
 clean:
-	$(CARGO) clean
+	$(CARGO) clean --target-dir target
 
 rebuild: clean
 	$(MAKE) build
@@ -136,7 +136,7 @@ deploy: clean
 	$(MAKE) install
 
 run: build
-	$(CARGO) run --release -- $(ARGS)
+	$(CARGO) run --release --target-dir target -- $(ARGS)
 
 # Stable, opt-in microbenchmarks. They print latency/throughput without making
 # timing-sensitive assertions that would be unreliable on shared CI runners.

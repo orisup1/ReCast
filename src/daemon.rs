@@ -6,10 +6,8 @@
 // these would all be unused imports.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use std::fs::OpenOptions;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::io::Write;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::process;
 
@@ -87,21 +85,13 @@ pub fn daemonize() {
 /// Write the current process ID so `--status` and `--stop` can find it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn write_pidfile() -> std::io::Result<()> {
-    let mut dir = dirs::cache_dir().ok_or_else(|| {
+    let path = pidfile_path().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "Unable to locate cache directory",
         )
     })?;
-    dir.push("recast");
-    fs::create_dir_all(&dir)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(dir.join("pid"))?;
-    writeln!(file, "{}", process::id())?;
-    Ok(())
+    crate::settings::write_atomic(&path, &format!("{}\n", process::id()))
 }
 
 /// Where the running instance records its PID.
@@ -338,8 +328,8 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
     // Checked before the signal is sent, not after: this is the whole
     // difference between stopping our daemon and killing whatever inherited
     // its PID.
-    if !is_our_process(pid) {
-        let _ = fs::remove_file(&pidfile);
+    if pid == process::id() || !is_our_process(pid) {
+        forget_pidfile(pid);
         return Ok(Stopped::Stale);
     }
     #[cfg(target_os = "macos")]
@@ -354,14 +344,14 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
     // because it never looked at the exit status.
     match signal::kill(Pid::from_raw(pid as i32), Signal::SIGTERM) {
         Ok(()) => {
-            let _ = fs::remove_file(&pidfile);
+            forget_pidfile(pid);
             Ok(Stopped::Signalled(pid))
         }
         // The identity check above passed, so the process was ours a moment
         // ago; ESRCH here means it exited in between. Nothing to stop, and the
         // pidfile is now stale.
         Err(nix::errno::Errno::ESRCH) => {
-            let _ = fs::remove_file(&pidfile);
+            forget_pidfile(pid);
             Ok(Stopped::Stale)
         }
         Err(e) => Err(std::io::Error::other(format!(

@@ -76,12 +76,7 @@ fn write_user_file(name: &str, contents: &str) {
     let Some(path) = user_path(name) else {
         return;
     };
-    if let Some(dir) = path.parent() {
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-    }
-    let _ = std::fs::write(path, contents);
+    let _ = crate::settings::write_atomic(&path, contents);
 }
 
 // ---------------------------------------------------------------------------

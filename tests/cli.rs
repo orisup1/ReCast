@@ -29,6 +29,22 @@ fn stop_reports_pidfile_read_errors() {
     );
     assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to stop ReCast"));
     std::fs::remove_dir(&pidfile).unwrap();
+    // A stale PID can be reused by the stop command itself.
+    let result = Command::new("sh")
+        .args([
+            "-c",
+            r#"echo "$$" > "$1" && exec "$2" --stop"#,
+            "recast-test",
+        ])
+        .arg(&pidfile)
+        .arg(&binary)
+        .env("HOME", &dir)
+        .env("XDG_CACHE_HOME", &dir)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("stale pidfile"));
+    assert!(!pidfile.exists());
     std::fs::write(&pidfile, [0xff]).unwrap();
     assert!(
         !stop().status.success(),

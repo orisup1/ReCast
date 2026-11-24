@@ -904,7 +904,7 @@ fn layout_changes_preserve_buffered_text_only_with_native_verification() {
 fn benchmark_engine_typing() {
     use std::hint::black_box;
 
-    let saved = crate::config::Config::global();
+    let saved = crate::config::Config::global().as_ref().clone();
     crate::config::Config::update_live(|config| config.personal_enabled = false);
     let session = Session::new();
     let engine = &session.engine;
@@ -6282,7 +6282,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
         crate::platform::status_for::<Simulated>(&s.engine.control, None)
             .starts_with("Paused · 1 min remaining —")
     );
-    let disabled = AppControl::new_with_config_and_state(crate::config::Config::global(), false);
+    let disabled = AppControl::new_with_config_and_state(crate::config::Config::default(), false);
     disabled.pause_for(Duration::from_secs(60));
     assert!(crate::platform::status_for::<Simulated>(&disabled, None)
         .starts_with("Disabled until you enable it —"));

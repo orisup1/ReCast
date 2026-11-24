@@ -928,6 +928,7 @@ pub fn clear_data() -> Result<Option<PathBuf>, String> {
 }
 
 fn clear_dir(dir: &std::path::Path) -> Result<(), String> {
+    check_personal_directory(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let names = [
         PERSONAL_FREQ_FILE,
         CONFUSIONS_FILE,
@@ -996,7 +997,20 @@ fn personal_path(name: &str) -> Option<PathBuf> {
     data_dir().map(|dir| dir.join(name))
 }
 
+// A linked personal directory can point at unrelated files with the same names.
+fn check_personal_directory(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::other(
+            "Personal data directory is a symlink",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    check_personal_directory(path)?;
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -1404,6 +1418,31 @@ mod tests {
         clear_dir(&dir).expect("remove empty personal data directory");
         assert!(!dir.exists());
         clear_dir(&dir).expect("clearing missing data remains harmless");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_personal_directory_preserves_target_files_and_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = config_dir().unwrap().join("linked-personal-dir");
+        let target = root.join("other");
+        let linked = root.join("personal");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(target.join(PROFILE_FILE), "unrelated").unwrap();
+        symlink(&target, &linked).unwrap();
+        assert!(write_private(&linked.join(PROFILE_FILE), "new profile").is_err());
+        assert!(clear_dir(&linked).is_err());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join(PROFILE_FILE)).unwrap(),
+            "unrelated"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

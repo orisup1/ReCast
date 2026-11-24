@@ -809,7 +809,7 @@ mod tests {
             context.retain("מקור");
         }
         context.retain("זזמקור");
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         config.spell_enabled = true;
         config.spell_min_len = 4;
         config.spell_max_dist = 1;
@@ -846,7 +846,7 @@ mod tests {
 
     #[test]
     fn cheap_hebrew_repairs_use_the_configured_rank_ceiling() {
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         config.spell_enabled = true;
         config.spell_min_len = 4;
         config.spell_max_dist = 1;
@@ -907,7 +907,7 @@ mod tests {
                     "{suggestions:?}"
                 );
                 assert!(!unranked_repeat_base("וכשמקלדתת", d, f));
-                let mut config = Config::global();
+                let mut config = Config::global().as_ref().clone();
                 config.spell_enabled = true;
                 config.spell_max_dist = 1;
                 config.spell_max_rank = 30_000;
@@ -1069,7 +1069,7 @@ mod tests {
     fn explicit_correction_ignores_automatic_spelling_settings() {
         let dict = Dict::of(&["שלום", "שלוש", "שלם"]);
         let freq = Freq::of(&[("שלום", 100), ("שלוש", 100), ("שלם", 30_000)]);
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         config.spell_enabled = false;
         config.spell_min_len = 10;
         config.spell_max_dist = 0;
@@ -1125,7 +1125,7 @@ mod tests {
             ("מערכות", 700),
             ("מחשב", 20),
         ]);
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         for (typed, expected) in [
             ("אינטררנטט", "אינטרנט"),
             ("מחששבבים", "מחשבים"),
@@ -1174,7 +1174,7 @@ mod tests {
     fn two_edit_hebrew_repairs_allow_costlier_slips_within_configured_limits() {
         let dict = Dict::of(&["אינטרנט"]);
         let freq = Freq::of(&[("אינטרנט", 5_000)]);
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         for (typed, expected) in [("אינרטנ", "אינטרנט"), ("וכשאינרטנ", "וכשאינטרנט")]
         {
             let result = assess_with(typed, dict, freq, None, &config);
@@ -1203,7 +1203,7 @@ mod tests {
     fn two_edit_hebrew_repairs_keep_ambiguity_and_explicit_request_independence() {
         let dict = Dict::of(&["מערכות", "מערכים"]);
         let freq = Freq::of(&[("מערכות", 100), ("מערכים", 100)]);
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         assert_eq!(
             assess_with("מעכרותת", dict, freq, None, &config)
                 .correction
@@ -1261,7 +1261,7 @@ mod tests {
     fn transposition_with_final_form_keeps_rank_and_distance_gates() {
         let dict = Dict::of(&["טלפון"]);
         let freq = Freq::of(&[("טלפון", 951)]);
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         assert_eq!(
             assess_with("טלופנ", dict, freq, None, &config)
                 .correction
@@ -1289,7 +1289,7 @@ mod tests {
     fn transposition_can_move_a_final_letter_inside_the_word() {
         let dict = Dict::of(&["אנחנו"]);
         let freq = Freq::of(&[("אנחנו", 24)]);
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         config.spell_max_dist = 2;
         config.spell_max_rank = 1_000;
         let typed = "אנחון";

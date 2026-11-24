@@ -1372,20 +1372,24 @@ fn watch_forever() {
         return poll_watch();
     }
 
-    loop {
-        // Blocks. No timer, no wakeups, nothing scheduled — the whole point of
-        // this over the poll it replaces.
+    // Edits to a symlink target outside this directory generate no events here.
+    let linked_rules = || {
+        WATCHED.iter().any(|name| {
+            std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.file_type().is_symlink())
+        })
+    };
+    // Apply edits made after the tables were loaded but before registration.
+    reload_user_files();
+    while !linked_rules() {
         match watch_once(&inotify) {
             Ok(WatchEvent::Reload) => reload_user_files(),
             Ok(WatchEvent::Unrelated) => {}
-            // Directory lifecycle events have no filename and are returned as
-            // successful reads. A moved watch still follows the old inode.
-            Ok(WatchEvent::Lost) | Err(_) => {
-                drop(inotify);
-                return poll_watch();
-            }
+            // A moved watch still follows the old inode.
+            Ok(WatchEvent::Lost) | Err(_) => break,
         }
     }
+    drop(inotify);
+    poll_watch();
 }
 
 #[cfg(target_os = "linux")]
@@ -1393,6 +1397,7 @@ fn watch_flags() -> nix::sys::inotify::AddWatchFlags {
     use nix::sys::inotify::AddWatchFlags as Flags;
     // Track both ordinary file saves and loss of the directory's pathname.
     Flags::IN_CLOSE_WRITE
+        | Flags::IN_MOVED_FROM
         | Flags::IN_MOVED_TO
         | Flags::IN_CREATE
         | Flags::IN_DELETE
@@ -3136,6 +3141,10 @@ mod watch_tests {
             seen.iter().any(|n| n == "abbrev.txt"),
             "a rename-over save went unnoticed: {seen:?}"
         );
+
+        // Renaming a list to a backup removes its rules just like deleting it.
+        std::fs::rename(dir.join("abbrev.txt"), dir.join("abbrev.bak")).unwrap();
+        assert_eq!(watch_once(&inotify).unwrap(), WatchEvent::Reload);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

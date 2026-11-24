@@ -1137,10 +1137,7 @@ pub fn setup_guidance() -> bool {
         match action {
             SetupAction::Start => {
                 if let Some(path) = &marker {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                        let _ = std::fs::write(path, "Setup completed\n");
-                    }
+                    let _ = crate::settings::write_atomic(path, "Setup completed\n");
                 }
                 return true;
             }

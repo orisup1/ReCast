@@ -50,22 +50,27 @@ class BuildOrderingTests(unittest.TestCase):
                 binary.write_text("old binary\n")
                 (root / "cargo.py").write_text('''\
 from pathlib import Path
+import os
 import shutil
 import sys
 import time
 
+target_dir = Path(os.environ["CARGO_TARGET_DIR"])
+if "--target-dir" in sys.argv:
+    target_dir = Path(sys.argv[sys.argv.index("--target-dir") + 1])
 if sys.argv[1] == "clean":
     time.sleep(0.1)
-    shutil.rmtree("target")
+    shutil.rmtree(target_dir, ignore_errors=True)
 else:
-    path = Path("target/release/recast")
+    path = target_dir / "release/recast"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("fresh binary\\n")
 ''')
                 result = subprocess.run(
                     ["make", "-j4", target, "SRC=Cargo.toml",
                      f"CARGO={sys.executable} cargo.py", "PREFIX=installed"],
-                    cwd=root, capture_output=True, text=True, timeout=10,
+                    cwd=root, env={**os.environ, "CARGO_TARGET_DIR": "other-target"},
+                    capture_output=True, text=True, timeout=10,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue(binary.exists(), result.stdout + result.stderr)

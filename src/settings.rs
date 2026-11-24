@@ -67,7 +67,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         "correction_shortcut" if crate::config::valid_completion_shortcut(value) => (),
         _ => return Err("Invalid setting value".into()),
     }
-    let mut candidate = crate::config::Config::global();
+    let mut candidate = crate::config::Config::global().as_ref().clone();
     match key {
         "undo_shortcut" => candidate.undo_shortcut = value.into(),
         "action_shortcut" => candidate.action_shortcut = value.into(),
@@ -835,7 +835,12 @@ mod tests {
             crate::spell::correct("helo", dict, freq).as_deref(),
             Some("hello")
         );
+        let previous = crate::config::Config::global();
         set_live(&control, "spell", "false").unwrap();
+        assert!(
+            previous.spell_enabled,
+            "in-flight searches keep their snapshot"
+        );
         assert!(crate::spell::correct("helo", dict, freq).is_none());
         set_live(&control, "spell", "true").unwrap();
         assert_eq!(

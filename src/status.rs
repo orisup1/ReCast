@@ -268,7 +268,10 @@ fn diagnostics(control: Option<&AppControl>) -> String {
     // reported, so someone who set RECAST_SPELL_DIST had no way to confirm it
     // had been read — least of all when the value was a typo and had silently
     // fallen back to the default.
-    let cfg = control.map_or_else(config::Config::from_env, |_| config::Config::global());
+    let cfg = control.map_or_else(
+        || Arc::new(config::Config::from_env()),
+        |_| config::Config::global(),
+    );
     writeln!(out, "\n  settings:").unwrap();
     writeln!(
         out,
