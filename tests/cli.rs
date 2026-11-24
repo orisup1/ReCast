@@ -351,6 +351,11 @@ fn explain_previews_both_layouts_and_rejects_invalid_arguments() {
     };
     for (word, layout, expected, reason) in [
         ("recieve", "en", "receive", "English spelling"),
+        ("(THanks!)", "en", "(Thanks!)", "English spelling"),
+        ("THe", "en", "The", "English spelling"),
+        ("TEh", "en", "The", "English spelling"),
+        ("iPhone", "en", "iPhone", "Protected word"),
+        ("HELLO", "en", "HELLO", "Protected word"),
         ("Shouldve,", "en", "Should've,", "English spelling"),
         ("itll", "en", "it'll", "English spelling"),
         ("shell", "en", "shell", "Protected word"),

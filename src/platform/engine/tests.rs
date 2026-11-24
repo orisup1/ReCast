@@ -4400,6 +4400,19 @@ fn capitalizing_the_next_word_keeps_automatic_correction() {
             }
         }
     }
+    let s = Session::new();
+    s.engine.key_press(Simulated::SHIFT_LEFT);
+    s.type_text("th");
+    s.engine.key_release(Simulated::SHIFT_LEFT);
+    s.type_text("anks! ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "Thanks! ");
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "THanks! ");
+
     // Releasing capitalization during the first letter's focus query is harmless too.
     let s = Session::new();
     s.engine.key_press(Simulated::SHIFT_LEFT);

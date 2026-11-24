@@ -694,6 +694,13 @@ fn decide_unknown(
     None
 }
 
+/// Common prose words where a second initial capital is usually a late Shift release.
+const DOUBLE_INITIAL_WORDS: &[&str] = &[
+    "because", "could", "hello", "please", "should", "sorry", "thank", "thanks", "that", "the",
+    "their", "there", "these", "they", "this", "those", "what", "when", "where", "which", "while",
+    "would",
+];
+
 /// The capitalization the user typed, recovered from the shift/caps-lock state
 /// of each key. The word buffers hold key *positions*, which say nothing about
 /// case on their own, so this is tracked alongside them and re-applied to
@@ -705,6 +712,8 @@ pub enum Case {
     Lower,
     /// First letter shifted, the rest not: a sentence opener or a name.
     Title,
+    /// Shift stayed down for the second letter of an otherwise lowercase word.
+    DoubleInitial,
     /// Every letter shifted: an acronym, or someone shouting.
     Upper,
 }
@@ -720,6 +729,7 @@ impl Case {
             Some((true, [])) => Case::Title,
             Some((true, rest)) if rest.iter().all(|&s| s) => Case::Upper,
             Some((true, rest)) if rest.iter().all(|&s| !s) => Case::Title,
+            Some((true, [true, tail @ ..])) if tail.iter().all(|&s| !s) => Case::DoubleInitial,
             // Anything else (sHiFtY) is not a pattern worth reproducing.
             Some((true, _)) => Case::Lower,
         }
@@ -732,7 +742,7 @@ impl Case {
         match self {
             Case::Lower => text.to_string(),
             Case::Upper => text.to_uppercase(),
-            Case::Title => {
+            Case::Title | Case::DoubleInitial => {
                 let mut out = String::with_capacity(text.len());
                 let mut chars = text.chars();
                 if let Some(first) = chars.next() {
@@ -1286,6 +1296,37 @@ fn plan_candidate(
             );
         } else if whole.is_none() && valid_loose(typed, current, en_dict, he_dict) {
             details.push_str("\nLayout preserved: the current reading is a recognized form; no alternate reading overcame its protection.");
+        }
+    }
+    // Restrict case-only rewrites to ordinary prose. The same Shift pattern
+    // occurs intentionally in names such as IPv6 and identifiers such as DBus.
+    if case == Case::DoubleInitial
+        && current == Some(Language::English)
+        && whole.is_none()
+        && !layout_only
+        && DOUBLE_INITIAL_WORDS.contains(&word_en)
+        && en.tail.bytes().all(|c| b".,!?:;)]}\"'".contains(&c))
+    {
+        let config = Config::global();
+        let min_len = if config.spell_min_len == crate::config::DEFAULT_SPELL_MIN_LEN {
+            config.spell_min_len.min(3)
+        } else {
+            config.spell_min_len
+        };
+        if config.spell_enabled
+            && config.spell_max_dist > 0
+            && word_en.len() >= min_len
+            && en_dict.contains(word_en)
+            && en_freq
+                .rank(word_en)
+                .is_some_and(|rank| rank <= config.spell_max_rank)
+            && !crate::complete::ignored(word_en)
+            && !crate::complete::learned(word_en)
+        {
+            details.push_str("\nRepaired two initial capitals on a common English word.");
+            return PlanningResult::accepted(Plan::Spell {
+                text: word_en.to_owned(),
+            });
         }
     }
     // Establish layout matches before the joint intent comparison. Once exact
