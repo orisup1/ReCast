@@ -45,7 +45,7 @@ impl<P: Platform> AppState<P> {
                 retype_reading::<P>(&self.keys, layout).map(|original| Retype {
                     original,
                     layout,
-                    deleted_letter: false,
+                    backspaced: false,
                 })
             });
         }
@@ -329,7 +329,7 @@ impl<P: Platform> Engine<P> {
         let retyped_from = st
             .retype
             .take()
-            .filter(|retype| retype.deleted_letter && Some(retype.layout) == layout)
+            .filter(|retype| retype.backspaced && Some(retype.layout) == layout)
             .map(|retype| retype.original);
         st.remember_retype(config, || layout);
         if st.last_action.is_none() {

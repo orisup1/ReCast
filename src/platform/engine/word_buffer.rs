@@ -208,7 +208,7 @@ pub(super) struct PendingLearning {
 pub(super) struct Retype {
     pub(super) original: String,
     pub(super) layout: Language,
-    pub(super) deleted_letter: bool,
+    pub(super) backspaced: bool,
 }
 
 /// Listener state, shared by every capture thread of a platform.

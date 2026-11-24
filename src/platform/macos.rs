@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 type Typed = engine::Typed<Key>;
 
+const T3_BUNDLE_ID: &str = "com.t3tools.t3code";
+
 pub struct Mac;
 impl Platform for Mac {
     const VERIFIED_REPLACEMENT: bool = true;
@@ -117,7 +119,11 @@ impl Platform for Mac {
         unsafe { AXUIElementGetPid(focus.0, &mut pid) == 0 && pid == std::process::id() as i32 }
     }
     fn focus() -> Option<Focus> {
-        focused_target()
+        editor_focus(
+            focused_target,
+            || system_focus_attribute("AXFocusedApplication"),
+            enable_t3_accessibility,
+        )
     }
     fn app_id(focus: &Focus) -> Option<String> {
         use cocoa::base::{id, nil};
@@ -1363,8 +1369,13 @@ extern "C" {
     fn AXIsProcessTrustedWithOptions(
         options: core_foundation_sys::dictionary::CFDictionaryRef,
     ) -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
     fn AXUIElementCreateSystemWide() -> *const c_void;
     fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
+    fn AXUIElementCopyAttributeNames(
+        element: *const c_void,
+        names: *mut core_foundation_sys::array::CFArrayRef,
+    ) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: *const c_void,
         attribute: core_foundation_sys::string::CFStringRef,
@@ -1513,7 +1524,95 @@ fn replace_selected_text(
     }
 }
 
+// Electron may expose only a window, or no element, before its renderer tree
+// is enabled. Use the application only to negotiate access, never as the editor.
+fn editor_focus<T>(
+    mut field: impl FnMut() -> Option<T>,
+    application: impl FnOnce() -> Option<T>,
+    enable: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let initial = field();
+    let app = if initial.is_none() {
+        application()
+    } else {
+        None
+    };
+    if enable(initial.as_ref().or(app.as_ref())?) {
+        return field();
+    }
+    initial
+}
+
+#[test]
+fn electron_focus_is_requeried_and_never_falls_back_to_the_application() {
+    for initial in [None, Some("window")] {
+        for exposed in [None, Some("composer")] {
+            let mut reads = [initial, exposed].into_iter();
+            let field = editor_focus(
+                || reads.next().unwrap(),
+                || Some("app"),
+                |target| {
+                    assert_eq!(*target, initial.unwrap_or("app"));
+                    true
+                },
+            );
+            assert_eq!(field, exposed);
+        }
+    }
+    assert_eq!(editor_focus(|| None, || Some("app"), |_| false), None);
+    assert_eq!(
+        editor_focus(|| Some("editor"), || panic!("already focused"), |_| false),
+        Some("editor")
+    );
+}
+
+fn enable_t3_accessibility(element: &Focus) -> bool {
+    use core_foundation::{base::TCFType, boolean::CFBoolean, string::CFString};
+    use std::time::{Duration, Instant};
+    static CHECKED: Mutex<(i32, Option<Instant>)> = Mutex::new((0, None));
+
+    let mut pid = 0;
+    unsafe {
+        if AXUIElementGetPid(element.0, &mut pid) != 0 || pid <= 0 {
+            return false;
+        }
+        {
+            let mut checked = crate::types::lock_forgiving(&CHECKED);
+            if checked.0 == pid && checked.1.is_none_or(|retry| Instant::now() < retry) {
+                return false;
+            }
+            // A busy renderer must not add an AX timeout to every focus check.
+            *checked = (pid, Some(Instant::now() + Duration::from_secs(1)));
+        }
+        let Some(bundle) = Mac::app_id(element) else {
+            return false;
+        };
+        if bundle != T3_BUNDLE_ID {
+            *crate::types::lock_forgiving(&CHECKED) = (pid, None);
+            return false;
+        }
+        let app = Focus(AXUIElementCreateApplication(pid));
+        if app.0.is_null() {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(app.0, 0.05);
+        let status = AXUIElementSetAttributeValue(
+            app.0,
+            CFString::new("AXManualAccessibility").as_concrete_TypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        );
+        if status == 0 {
+            *crate::types::lock_forgiving(&CHECKED) = (pid, None);
+        }
+        status == 0
+    }
+}
+
 fn focused_target() -> Option<Focus> {
+    system_focus_attribute("AXFocusedUIElement")
+}
+
+fn system_focus_attribute(attribute: &str) -> Option<Focus> {
     use core_foundation::{base::TCFType, string::CFString};
     if secure_input_active() {
         return None;
@@ -1526,7 +1625,7 @@ fn focused_target() -> Option<Focus> {
         // A stalled target must not stall the global keyboard callback.
         AXUIElementSetMessagingTimeout(system.0, 0.05);
         let mut element = std::ptr::null();
-        let attribute = CFString::new("AXFocusedUIElement");
+        let attribute = CFString::new(attribute);
         let result =
             AXUIElementCopyAttributeValue(system.0, attribute.as_concrete_TypeRef(), &mut element);
         if result == 0 && !element.is_null() {

@@ -242,6 +242,39 @@ fn typo_discount(typed: &str, corrected: &str, counts: [u64; 3]) -> f32 {
     class_discount(typo_class(typed, corrected), counts)
 }
 
+// A single letter slip in a known negative contraction can otherwise leave
+// only the corpus fragment ("wouldn") within reach of the ordinary search.
+fn negative_contraction_with_slip(word: &str) -> Option<(&'static str, u32)> {
+    if !word.ends_with("nt") && !word.ends_with("tn") {
+        return None;
+    }
+    let mut repairs = lexicon::CONTRACTIONS
+        .iter()
+        .filter_map(|&(folded, target)| {
+            if !target.ends_with("n't") {
+                return None;
+            }
+            let cost = match typo_class(word, folded) {
+                Some(0) => COST_TRANSPOSE,
+                Some(2) if word.ends_with("nt") => {
+                    let before_vowel = word
+                        .bytes()
+                        .zip(folded.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    if before_vowel < 2 || !b"aeiou".contains(&folded.as_bytes()[before_vowel]) {
+                        return None;
+                    }
+                    COST_EDIT
+                }
+                _ => return None,
+            };
+            Some((folded, cost))
+        });
+    let repair = repairs.next()?;
+    repairs.next().is_none().then_some(repair)
+}
+
 fn class_discount(class: Option<usize>, counts: [u64; 3]) -> f32 {
     class.map_or(0.0, |class| {
         if counts[class] < 2 {
@@ -368,10 +401,24 @@ pub(crate) fn correction_suggestions(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| a.2.cmp(&b.2))
     });
-    lexicon::missing_apostrophe(word, dict, freq)
-        .map(|(target, _)| target.to_owned())
+    let preferred = lexicon::missing_apostrophe(word, dict, freq)
+        .or_else(|| {
+            let (folded, _) = negative_contraction_with_slip(word)?;
+            lexicon::missing_apostrophe(folded, dict, freq)
+        })
+        .map(|(target, _)| target);
+    preferred
         .into_iter()
-        .chain(offers.into_iter().map(|(_, _, word)| word))
+        .map(str::to_owned)
+        .chain(
+            offers
+                .into_iter()
+                .map(|(_, _, word)| {
+                    lexicon::missing_apostrophe(&word, dict, freq)
+                        .map_or(word, |(target, _)| target.to_owned())
+                })
+                .filter(|word| preferred != Some(word.as_str())),
+        )
         .collect()
 }
 
@@ -666,9 +713,6 @@ fn assess_with_visible_context(
         }
         lexicon::Trust::Unknown => {}
     }
-    if word.len() < DIST3_MIN_LEN {
-        max_rank = max_rank.min(20_000);
-    }
     // Not in the dictionary, but common enough in the corpus that people
     // clearly type it on purpose: names and internet spellings ("sami", "ori",
     // "alot"). The bar is the same `max_rank` used to accept a suggestion — a
@@ -685,6 +729,26 @@ fn assess_with_visible_context(
         );
     }
 
+    if let Some((folded, cost)) = negative_contraction_with_slip(word) {
+        if let Some((target, rank)) = lexicon::missing_apostrophe(folded, en_dict, en_freq) {
+            if max_dist < 2 || cost > budget || rank > max_rank {
+                return Assessment::unchanged(
+                    "The contraction repair exceeds the configured spelling limits.",
+                );
+            }
+            return Assessment {
+                correction: Some(target.to_owned()),
+                details: format!("Repaired a letter slip and restored its apostrophe: {target} (frequency rank {rank})."),
+                best: Some(Candidate { text: target.to_owned(), score: score(cost, rank, target), cost, rank }),
+                lead: 16.0,
+                abstain: None,
+            };
+        }
+    }
+
+    if word.len() < DIST3_MIN_LEN {
+        max_rank = max_rank.min(20_000);
+    }
     let mut search = Search::new(word, budget, max_rank);
     search.context = context;
     search.run(word, en_dict, en_freq);
@@ -754,15 +818,26 @@ fn assess_with_visible_context(
     details.push_str(&format!(
         "\nKeep original: score {keep_score:.2} ({keep_reason}); replacement lead {:.2}; required minimum: {minimum_gap:.2}.", keep_score - best_score
     ));
+    // The spelling search ranks the letters. Restoring punctuation in a
+    // reviewed contraction is a separate change to that winning spelling.
+    let contraction = lexicon::missing_apostrophe(&fixed, en_dict, en_freq);
+    let fits_contraction = contraction.is_none() || (max_dist >= 2 && cost <= COST_EDIT);
     details.push_str(if confident {
-        "\nAccepted the best spelling candidate."
+        if !fits_contraction {
+            "\nThe spelling plus missing apostrophe exceeds the contraction edit limit."
+        } else if contraction.is_some() {
+            "\nAccepted the best spelling candidate and restored its apostrophe."
+        } else {
+            "\nAccepted the best spelling candidate."
+        }
     } else if !clear_gap {
         "\nLeft unchanged: the leading candidates are too close in score."
     } else {
         "\nLeft unchanged: the spelling candidate did not overcome keeping the original token."
     });
+    let fixed = contraction.map_or(fixed, |(target, _)| target.to_owned());
     Assessment {
-        correction: confident.then(|| fixed.clone()),
+        correction: (confident && fits_contraction).then(|| fixed.clone()),
         details,
         best: Some(Candidate {
             text: fixed,
@@ -946,6 +1021,14 @@ impl<'a> Search<'a> {
             return;
         }
         let candidate = score(cost, rank, cand) - self.discount(cand);
+        if lexicon::contraction_fragment(cand) {
+            // A strong fragment can expose an ambiguous typo without being a
+            // valid replacement or an option shown to the user.
+            if self.offers.is_none() && en_dict.contains(cand) {
+                self.consider_runner_up((candidate, cost, rank, cand.to_owned()));
+            }
+            return;
+        }
         if lexicon::reviewed_repair(cand, en_dict).is_some() {
             return;
         }
@@ -1867,6 +1950,59 @@ mod tests {
             None,
             "a rare valid word is not a reviewed nonword"
         );
+    }
+
+    #[test]
+    fn spelling_a_contraction_preserves_its_apostrophe_and_edit_limit() {
+        let dict = Dict::of(&["did", "didnt"]);
+        let freq = Freq::of(&[("did", 100), ("didnt", 1_000)]);
+        assert_eq!(
+            correct_with("dindt", dict, freq, 4, 50_000, 2).as_deref(),
+            Some("didn't")
+        );
+        assert_eq!(correct_with("dindt", dict, freq, 4, 50_000, 1), None);
+        assert_eq!(
+            correct_with("didnt", dict, freq, 4, 50_000, 1).as_deref(),
+            Some("didn't")
+        );
+        let offers = correction_suggestions("dindt", dict, freq, None);
+        assert!(offers.iter().any(|offer| offer == "didn't"));
+        assert!(!offers.iter().any(|offer| offer == "didnt"));
+    }
+
+    #[test]
+    fn negative_contractions_use_reviewed_forms_instead_of_corpus_fragments() {
+        let dict = Dict::of(&["did", "didn", "have", "haven", "haunt", "would", "wouldn"]);
+        let freq = Freq::of(&[
+            ("didn", 104),
+            ("wouldn", 275),
+            ("haven", 304),
+            ("haunt", 8_652),
+            ("havent", 29_535),
+            ("wouldnt", 35_707),
+        ]);
+        for (typed, target) in [
+            ("didtn", "didn't"),
+            ("havnt", "haven't"),
+            ("wuoldnt", "wouldn't"),
+        ] {
+            assert_eq!(
+                correct_with(typed, dict, freq, 4, 50_000, 2).as_deref(),
+                Some(target)
+            );
+            assert_eq!(correct_with(typed, dict, freq, 4, 50_000, 1), None);
+            let offers = correction_suggestions(typed, dict, freq, None);
+            assert_eq!(offers.first().map(String::as_str), Some(target));
+            assert_eq!(
+                offers.iter().filter(|word| word.as_str() == target).count(),
+                1
+            );
+            assert!(!offers
+                .iter()
+                .any(|word| lexicon::contraction_fragment(word)));
+        }
+        assert_eq!(correct_with("wuoldnt", dict, freq, 4, 20_000, 2), None);
+        assert_eq!(correct_with("haven", dict, freq, 4, 50_000, 2), None);
     }
 
     #[test]
@@ -3021,6 +3157,8 @@ mod real_data {
     fn repairs_reviewed_misses_inflections_and_unranked_derivatives() {
         for (typed, intended) in [
             ("hte", "the"),
+            ("excercise", "exercise"),
+            ("conciousness", "consciousness"),
             ("cemetary", "cemetery"),
             ("committment", "commitment"),
             ("happend", "happened"),

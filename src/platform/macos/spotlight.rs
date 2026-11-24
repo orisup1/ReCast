@@ -357,6 +357,39 @@ fn select_range(
     select_with_keys()
 }
 
+fn post_key_pairs<T>(
+    events: &[T],
+    mut valid: impl FnMut() -> bool,
+    mut post: impl FnMut(&[T]),
+) -> Option<()> {
+    for pair in events.chunks_exact(2) {
+        if !valid() {
+            return None;
+        }
+        post(pair);
+    }
+    Some(())
+}
+
+// DOM-backed fields can expose a writable AX value while the page keeps a
+// separate draft in an input event handler. Inspect metadata, never DOM values.
+fn exposes_dom_attributes(focus: &Focus) -> bool {
+    use core_foundation::array::CFArray;
+    let mut names = std::ptr::null();
+    unsafe {
+        if AXUIElementCopyAttributeNames(focus.0, &mut names) != 0 || names.is_null() {
+            return false;
+        }
+        let names = CFArray::<CFString>::wrap_under_create_rule(names);
+        names.iter().any(|name| {
+            matches!(
+                name.to_string().as_str(),
+                "AXDOMIdentifier" | "AXDOMClassList"
+            )
+        })
+    }
+}
+
 /// Confirm the exact selection before writing through accessibility or keyboard input.
 pub(super) fn replace_expected_suffix(
     engine: &Engine<Mac>,
@@ -376,10 +409,10 @@ pub(super) fn replace_expected_suffix(
     // These composers maintain draft state through keyboard input. An AX text
     // assignment can update the visible field without updating the draft.
     let composer_keys = !replacement.is_empty()
-        && matches!(
+        && (matches!(
             Mac::app_id(focus).as_deref(),
-            Some("com.t3tools.t3code" | "net.whatsapp.WhatsApp")
-        );
+            Some(T3_BUNDLE_ID | "net.whatsapp.WhatsApp")
+        ) || exposes_dom_attributes(focus));
     let native_text = !composer_keys && native_range && settable(&text_attribute);
     let replacement_value = CFString::new(replacement);
     let events = if native_text {
@@ -488,7 +521,7 @@ pub(super) fn replace_expected_suffix(
             {
                 return None;
             }
-            if native_text {
+            let events = if native_text {
                 let status = unsafe {
                     AXUIElementSetAttributeValue(
                         focus.0,
@@ -506,22 +539,19 @@ pub(super) fn replace_expected_suffix(
                         if value != original || !same_range(selection, range) {
                             return None;
                         }
-                        post_events(&fallback);
+                        fallback
                     }
                     // Timeouts and other uncertain results may have applied.
                     _ => return None,
                 }
             } else {
-                for pair in events.chunks_exact(2) {
-                    if !engine.replacement_valid(generation)
-                        || focused_target().as_ref() != Some(focus)
-                    {
-                        return None;
-                    }
-                    post_events(pair);
-                }
-            }
-            Some(())
+                events
+            };
+            post_key_pairs(
+                &events,
+                || engine.replacement_valid(generation) && focused_target().as_ref() == Some(focus),
+                post_events,
+            )
         },
     )
 }
@@ -545,6 +575,32 @@ fn query_replacement(
     let prefix = String::from_utf16(units.get(..end)?).ok()?;
     let untouched = prefix.strip_suffix(expected)?;
     Some(format!("{untouched}{replacement}"))
+}
+
+fn confirm_spotlight_query(
+    query: &str,
+    mut snapshot: impl FnMut() -> Option<(String, CFRange)>,
+    move_caret: impl FnOnce() -> Option<()>,
+) -> Option<()> {
+    let matches = |value: &str, range| {
+        query_replacement(value, range, query, query).as_deref() == Some(query)
+    };
+    let (value, range) = wait_for_edit(&mut snapshot, |value, range| {
+        value == query || matches(value, range)
+    })?;
+    if matches(&value, range) {
+        return Some(());
+    }
+    let (current, selection) = snapshot()?;
+    if matches(&current, selection) {
+        // Spotlight may have selected an autocomplete suffix in the meantime.
+        return Some(());
+    }
+    if current != query || !same_range(range, selection) {
+        return None;
+    }
+    move_caret()?;
+    wait_for_edit(&mut snapshot, matches).map(|_| ())
 }
 
 pub(super) fn replace_spotlight_query(
@@ -613,33 +669,103 @@ pub(super) fn replace_spotlight_query(
         {
             return None;
         }
-        // Preserve any newly selected autocomplete suffix, rather than collapsing
-        // its selection and leaving extra text after the insertion point.
-        if !engine.replacement_valid(generation) {
-            return None;
-        }
-        let after = ax_attribute(focus, "AXValue")?.downcast::<CFString>()?;
-        if after == replacement
-            && AXUIElementSetAttributeValue(
-                focus.0,
-                range_attribute.as_concrete_TypeRef(),
-                caret_value.as_CFTypeRef(),
-            ) != 0
-        {
-            return None;
-        }
-        let after = ax_attribute(focus, "AXValue")?
-            .downcast::<CFString>()?
-            .to_string();
-        (query_replacement(&after, selected_range(focus)?, &query, &query).as_deref()
-            == Some(query.as_str()))
-        .then_some(())
+        confirm_spotlight_query(
+            &query,
+            || text_snapshot(engine, focus, generation),
+            || {
+                if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus)
+                {
+                    return None;
+                }
+                (AXUIElementSetAttributeValue(
+                    focus.0,
+                    range_attribute.as_concrete_TypeRef(),
+                    caret_value.as_CFTypeRef(),
+                ) == 0)
+                    .then_some(())
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn spotlight_waits_for_a_delayed_query_and_keeps_its_inline_completion() {
+        let snapshots = Cell::new(0);
+        assert_eq!(
+            confirm_spotlight_query(
+                "through",
+                || {
+                    let read = snapshots.get();
+                    snapshots.set(read + 1);
+                    let (value, location, length) = if read < 2 {
+                        ("thermal", 4, 3)
+                    } else if read == 2 {
+                        ("through", 4, 3)
+                    } else {
+                        ("throughout", 7, 3)
+                    };
+                    Some((value.to_owned(), CFRange { location, length }))
+                },
+                || panic!("must preserve the selected completion suffix"),
+            ),
+            Some(())
+        );
+        assert_eq!(snapshots.get(), 4);
+    }
+
+    #[test]
+    fn spotlight_moves_the_caret_only_after_the_exact_query_is_read_back() {
+        let moved = Cell::new(false);
+        assert_eq!(
+            confirm_spotlight_query(
+                "through",
+                || {
+                    let (location, length) = if moved.get() { (7, 0) } else { (4, 3) };
+                    Some(("through".to_owned(), CFRange { location, length }))
+                },
+                || {
+                    assert!(!moved.replace(true));
+                    Some(())
+                },
+            ),
+            Some(())
+        );
+        assert!(moved.get());
+
+        let mut snapshots = [
+            (
+                "through",
+                CFRange {
+                    location: 4,
+                    length: 3,
+                },
+            ),
+            (
+                "different",
+                CFRange {
+                    location: 9,
+                    length: 0,
+                },
+            ),
+        ]
+        .into_iter();
+        assert_eq!(
+            confirm_spotlight_query(
+                "through",
+                || snapshots
+                    .next()
+                    .map(|(value, range)| (value.to_owned(), range)),
+                || panic!("the value changed before the caret move"),
+            ),
+            None
+        );
+    }
+
     #[test]
     fn acceptance_key_reaches_spotlight_only_after_replacing_its_inline_completion() {
         for key in [' ', 'x'] {
@@ -919,6 +1045,22 @@ mod suffix_edit_tests {
                 assert!(called.get());
             }
         }
+    }
+
+    #[test]
+    fn keyboard_fallback_stops_between_complete_pairs() {
+        let valid = Cell::new(true);
+        let mut posted = Vec::new();
+        let result = post_key_pairs(
+            &[1, 2, 3, 4],
+            || valid.get(),
+            |pair| {
+                posted.extend_from_slice(pair);
+                valid.set(false);
+            },
+        );
+        assert_eq!(result, None);
+        assert_eq!(posted, [1, 2]);
     }
 
     #[test]

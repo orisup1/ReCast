@@ -22,8 +22,10 @@ const MISSPELLINGS: &[(&str, &str)] = &[
     ("becuase", "because"),
     ("cemetary", "cemetery"),
     ("committment", "commitment"),
+    ("concious", "conscious"),
     ("definately", "definitely"),
     ("enviroment", "environment"),
+    ("excercise", "exercise"),
     ("existance", "existence"),
     ("freind", "friend"),
     ("goverment", "government"),
@@ -64,41 +66,45 @@ const MISSPELLINGS: &[(&str, &str)] = &[
 ];
 
 /// Folded contractions that have no competing ordinary English spelling.
+pub(super) const CONTRACTIONS: &[(&str, &str)] = &[
+    ("arent", "aren't"),
+    ("couldnt", "couldn't"),
+    ("couldve", "could've"),
+    ("didnt", "didn't"),
+    ("doesnt", "doesn't"),
+    ("dont", "don't"),
+    ("hadnt", "hadn't"),
+    ("hasnt", "hasn't"),
+    ("havent", "haven't"),
+    ("isnt", "isn't"),
+    ("itll", "it'll"),
+    ("mightve", "might've"),
+    ("mustve", "must've"),
+    ("shouldnt", "shouldn't"),
+    ("shouldve", "should've"),
+    ("thatll", "that'll"),
+    ("theyll", "they'll"),
+    ("theyre", "they're"),
+    ("theyve", "they've"),
+    ("wasnt", "wasn't"),
+    ("werent", "weren't"),
+    ("weve", "we've"),
+    ("wouldnt", "wouldn't"),
+    ("wouldve", "would've"),
+    ("youll", "you'll"),
+    ("youre", "you're"),
+    ("youve", "you've"),
+];
+
 pub(super) fn missing_apostrophe(
     word: &str,
     dict: Dict,
     freq: Freq,
 ) -> Option<(&'static str, u32)> {
-    let target = match word {
-        "arent" => "aren't",
-        "couldnt" => "couldn't",
-        "couldve" => "could've",
-        "didnt" => "didn't",
-        "doesnt" => "doesn't",
-        "dont" => "don't",
-        "hadnt" => "hadn't",
-        "hasnt" => "hasn't",
-        "havent" => "haven't",
-        "isnt" => "isn't",
-        "itll" => "it'll",
-        "mightve" => "might've",
-        "mustve" => "must've",
-        "shouldnt" => "shouldn't",
-        "shouldve" => "should've",
-        "thatll" => "that'll",
-        "theyll" => "they'll",
-        "theyre" => "they're",
-        "theyve" => "they've",
-        "wasnt" => "wasn't",
-        "werent" => "weren't",
-        "weve" => "we've",
-        "wouldnt" => "wouldn't",
-        "wouldve" => "would've",
-        "youll" => "you'll",
-        "youre" => "you're",
-        "youve" => "you've",
-        _ => return None,
-    };
+    let index = CONTRACTIONS
+        .binary_search_by_key(&word, |&(folded, _)| folded)
+        .ok()?;
+    let (_, target) = CONTRACTIONS[index];
     // The corpus also tokenizes contractions at the apostrophe ("weren", "t").
     let rank = crate::dictionary::english_form_rank(target, dict, freq).or_else(|| {
         let (fragment, _) = target.split_once('\'')?;
@@ -106,6 +112,14 @@ pub(super) fn missing_apostrophe(
         dict.contains(stem).then(|| freq.rank(fragment)).flatten()
     })?;
     Some((target, rank))
+}
+
+/// The corpus left these fragments when splitting negative contractions.
+pub(super) fn contraction_fragment(word: &str) -> bool {
+    matches!(
+        word,
+        "couldn" | "didn" | "doesn" | "hadn" | "hasn" | "isn" | "shouldn" | "wasn" | "wouldn"
+    )
 }
 
 pub(super) fn reviewed_misspelling(word: &str) -> Option<&'static str> {
@@ -121,7 +135,7 @@ pub(crate) fn reviewed_repair(word: &str, dict: Dict) -> Option<String> {
     if let Some(target) = reviewed_misspelling(word) {
         return Some(target.into());
     }
-    for suffix in ["s", "es", "d", "ed", "ing", "ly"] {
+    for suffix in ["s", "es", "d", "ed", "ing", "ly", "ness"] {
         let Some(stem) = word.strip_suffix(suffix).filter(|stem| stem.len() >= 4) else {
             continue;
         };

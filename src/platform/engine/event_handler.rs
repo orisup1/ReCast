@@ -424,7 +424,7 @@ impl<P: Platform> Engine<P> {
                 st.remember_retype(&config, P::current_layout);
                 st.keys.pop();
                 if let Some(retype) = &mut st.retype {
-                    retype.deleted_letter = true;
+                    retype.backspaced = true;
                 }
                 if st.keys.is_empty() && !st.no_fix {
                     st.deletion_tail.get_or_insert_with(Vec::new);
@@ -446,6 +446,11 @@ impl<P: Platform> Engine<P> {
                         .rposition(|typed| P::is_terminator(typed.key))
                         .map_or(0, |index| index + 1);
                     st.keys.replace_with(tail.drain(start..));
+                    // Removing the separator can be the entire deletion when
+                    // the repair consists of adding missing final letters.
+                    if let Some(retype) = &mut st.retype {
+                        retype.backspaced = true;
+                    }
                     st.deletion_tail = None;
                 } else {
                     st.deletion_tail = Some(tail);

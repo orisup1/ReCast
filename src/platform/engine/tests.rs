@@ -3707,6 +3707,26 @@ fn ordinary_backspace_repairs_teach_repeated_typos() {
         assert_eq!(session.text(), format!("{target} "));
     }
 
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    for learned in [None, Some("place")] {
+        let session = Session::new();
+        session.type_text("plac  ");
+        session.backspace();
+        session.backspace();
+        session.type_text("e ");
+        assert_eq!(session.text(), "place ");
+        assert_eq!(
+            crate::personal::personal_correction("plac").as_deref(),
+            learned
+        );
+    }
+
+    let session = Session::new();
+    session.type_text("plac ");
+    session.pending();
+    session.finish();
+    assert_eq!(session.text(), "place ");
+
     // Ordinary revisions and edits interrupted by a focus change are not votes.
     SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
     for _ in 0..2 {
