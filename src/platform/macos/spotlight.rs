@@ -3,6 +3,9 @@ use super::*;
 use core_foundation::{base::TCFType, string::CFString};
 use core_foundation_sys::base::CFRange;
 
+const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
+const AX_ERROR_NOT_IMPLEMENTED: i32 = -25208;
+
 pub(super) fn selected_range(focus: &Focus) -> Option<CFRange> {
     let value = ax_attribute(focus, "AXSelectedTextRange")?;
     let mut range = CFRange {
@@ -337,6 +340,23 @@ fn replace_suffix(
     result
 }
 
+// An editor can advertise a writable range but explicitly refuse to set it.
+fn select_range(
+    native: &mut bool,
+    set_range: impl FnOnce() -> Option<i32>,
+    select_with_keys: impl FnOnce() -> Option<()>,
+) -> Option<()> {
+    if *native {
+        match set_range()? {
+            0 => return Some(()),
+            AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED => *native = false,
+            // An uncertain result may have moved the selection.
+            _ => return None,
+        }
+    }
+    select_with_keys()
+}
+
 /// Confirm the exact selection before writing through accessibility or keyboard input.
 pub(super) fn replace_expected_suffix(
     engine: &Engine<Mac>,
@@ -352,7 +372,7 @@ pub(super) fn replace_expected_suffix(
         AXUIElementIsAttributeSettable(focus.0, attribute.as_concrete_TypeRef(), &mut writable) == 0
             && writable != 0
     };
-    let native_range = settable(&range_attribute);
+    let mut native_range = settable(&range_attribute);
     // These composers maintain draft state through keyboard input. An AX text
     // assignment can update the visible field without updating the draft.
     let composer_keys = !replacement.is_empty()
@@ -390,57 +410,61 @@ pub(super) fn replace_expected_suffix(
         Some(())
     };
     let mut selection_direction = None;
+    let set_native_range = |range: CFRange| {
+        if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus) {
+            return None;
+        }
+        unsafe {
+            let value = AXValueCreate(4, (&range as *const CFRange).cast());
+            if value.is_null() {
+                return None;
+            }
+            let value = core_foundation::base::CFType::wrap_under_create_rule(value);
+            engine.injector.store(true, Ordering::Relaxed);
+            Some(AXUIElementSetAttributeValue(
+                focus.0,
+                range_attribute.as_concrete_TypeRef(),
+                value.as_CFTypeRef(),
+            ))
+        }
+    };
+    let mut select_with_keys = |range: CFRange| {
+        let (value, caret) = snapshot()?;
+        if range.length == 0 {
+            if caret.length == 0 || caret.location.checked_add(caret.length)? != range.location {
+                return None;
+            }
+            return arrow(!selection_direction.take()?, false);
+        }
+        if !same_range(suffix_range(&value, caret, expected)?, range) {
+            return None;
+        }
+        // A Hebrew run typically ends at its visual left edge.
+        let prefer_right = expected
+            .chars()
+            .rev()
+            .find(|ch| ch.is_alphabetic())
+            .is_some_and(|ch| ('א'..='ת').contains(&ch));
+        selection_direction = Some(select_with_arrows(
+            &value,
+            caret,
+            range,
+            prefer_right,
+            snapshot,
+            arrow,
+        )?);
+        Some(())
+    };
     replace_suffix(
         expected,
         replacement,
         snapshot,
         |range| {
-            if !native_range {
-                let (value, caret) = snapshot()?;
-                if range.length == 0 {
-                    if caret.length == 0
-                        || caret.location.checked_add(caret.length)? != range.location
-                    {
-                        return None;
-                    }
-                    return arrow(!selection_direction.take()?, false);
-                }
-                if !same_range(suffix_range(&value, caret, expected)?, range) {
-                    return None;
-                }
-                // A Hebrew run typically ends at its visual left edge.
-                let prefer_right = expected
-                    .chars()
-                    .rev()
-                    .find(|ch| ch.is_alphabetic())
-                    .is_some_and(|ch| ('א'..='ת').contains(&ch));
-                selection_direction = Some(select_with_arrows(
-                    &value,
-                    caret,
-                    range,
-                    prefer_right,
-                    snapshot,
-                    arrow,
-                )?);
-                return Some(());
-            }
-            if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus) {
-                return None;
-            }
-            unsafe {
-                let value = AXValueCreate(4, (&range as *const CFRange).cast());
-                if value.is_null() {
-                    return None;
-                }
-                let value = core_foundation::base::CFType::wrap_under_create_rule(value);
-                engine.injector.store(true, Ordering::Relaxed);
-                (AXUIElementSetAttributeValue(
-                    focus.0,
-                    range_attribute.as_concrete_TypeRef(),
-                    value.as_CFTypeRef(),
-                ) == 0)
-                    .then_some(())
-            }
+            select_range(
+                &mut native_range,
+                || set_native_range(range),
+                || select_with_keys(range),
+            )
         },
         |original, range| {
             // Some controls expose only a value and selection range. Use selected
@@ -474,9 +498,9 @@ pub(super) fn replace_expected_suffix(
                 };
                 match status {
                     0 => return Some(()),
-                    // AXErrorAttributeUnsupported / AXErrorNotImplemented. Some
-                    // controls advertise a setter they do not implement.
-                    -25205 | -25208 if !replacement.is_empty() => {
+                    AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED
+                        if !replacement.is_empty() =>
+                    {
                         let fallback = text_events(replacement, false)?;
                         let (value, selection) = snapshot()?;
                         if value != original || !same_range(selection, range) {
@@ -858,6 +882,42 @@ mod suffix_edit_tests {
                 "recieve "
             )
             .is_none());
+        }
+    }
+
+    #[test]
+    fn selection_falls_back_only_if_the_native_setter_explicitly_refuses() {
+        for (status, result, used_keys) in [
+            (Some(0), Some(()), false),
+            (Some(AX_ERROR_ATTRIBUTE_UNSUPPORTED), Some(()), true),
+            (Some(AX_ERROR_NOT_IMPLEMENTED), Some(()), true),
+            (Some(-25204), None, false), // kAXErrorCannotComplete
+            (None, None, false),
+        ] {
+            let mut native = true;
+            let called = Cell::new(false);
+            let select_with_keys = || {
+                called.set(true);
+                Some(())
+            };
+            assert_eq!(
+                select_range(&mut native, || status, select_with_keys),
+                result
+            );
+            assert_eq!(called.get(), used_keys);
+            assert_eq!(native, !used_keys);
+            if used_keys {
+                called.set(false);
+                assert_eq!(
+                    select_range(
+                        &mut native,
+                        || panic!("retrying rejected setter"),
+                        select_with_keys
+                    ),
+                    Some(())
+                );
+                assert!(called.get());
+            }
         }
     }
 

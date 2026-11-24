@@ -449,7 +449,10 @@ split = true       # Merged-token last-word correction (default: true)
 personal = false   # Persistent personalization (default: false)
 ```
 
-When two words run together, ReCast can recognize a common prefix of at least
+ReCast restores missing spaces in a small list of common English phrases, such
+as `alot`, `eachother`, and `couldnot`. Spelling and `split` must both be enabled.
+
+When two words run together, ReCast can also recognize a common prefix of at least
 three letters and replace the entire merged token with its corrected final word.
 For example, `hellorecieve` becomes `receive`, and `helloakuo` becomes `שלום`.
 Trailing punctuation and the final word's capitalization are preserved. Undo
@@ -696,11 +699,12 @@ pairs only after subsequent typing retains the result; undo, deletion, and detec
 focus changes cancel pending learning. Completion offers do not train replacement
 pairs merely by being displayed: only a retained choice, finished with Space or
 Enter, can train word frequency or a manual spelling repair.
-When ReCast misses an English or Hebrew typo, you can Backspace into the finished
-word, fix it, and press Space again. With personalization enabled, each such
-repair contributes one vote when the original is unrecognized and the new word
-is a ranked dictionary word one edit away. At least two votes are required for
-an automatic learned replacement.
+When ReCast misses an English or Hebrew typo, use Backspace to fix it, then
+press Space. With personalization enabled, ReCast learns the word even when
+it has surrounding brackets or trailing sentence punctuation. Each repair
+contributes one vote when the original is unrecognized and the replacement is
+a ranked dictionary word within the edit limit. At least two votes are required
+for an automatic learned replacement.
 Completion ranks exact and edited prefix matches together, penalizing each edit
 tenfold (a hundredfold for two-error recovery) and accounting for the taps needed
 to reach each choice. Frequency and context

@@ -3639,6 +3639,19 @@ fn ordinary_backspace_repairs_teach_repeated_typos() {
     }
     crate::config::Config::update_live(|config| config.personal_enabled = true);
     let keys = crate::keymap::convert_selection;
+
+    // A path separator must not become part of a spelling repair.
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    for _ in 0..2 {
+        let session = Session::new();
+        session.type_text("plce/");
+        for _ in 0..5 {
+            session.backspace();
+        }
+        session.type_text("place/ ");
+    }
+    assert_eq!(crate::personal::personal_correction("plce"), None);
+
     for (layout, typo, target) in [
         (0, "plce", "place"),
         (1, "הצלחח", "הצלחה"),
@@ -3656,12 +3669,18 @@ fn ordinary_backspace_repairs_teach_repeated_typos() {
             let session = Session::new();
             // Catch the same mistake both before Space and after finishing the word.
             let spaces = if learned.is_none() { "  " } else { "" };
-            session.type_text(&format!("{}{spaces}", physical(typo)));
+            let (head, tail) = match (typo, learned) {
+                ("plce", None) => ("(", "!)"),
+                ("plce", Some(_)) => ("", ","),
+                _ => ("", ""),
+            };
+            let typed = format!("{head}{typo}{tail}");
+            session.type_text(&format!("{}{spaces}", physical(&typed)));
             assert!(
                 !session.engine.lock().is_replacing,
                 "test typo {typo} must initially be missed"
             );
-            assert_eq!(session.text(), format!("{typo}{spaces}"));
+            assert_eq!(session.text(), format!("{typed}{spaces}"));
             // Exercise both complete retyping and editing only the changed suffix.
             let (kept, rest) = if learned.is_none() || typo == "zorkspacf" {
                 (0, target)
@@ -3670,11 +3689,11 @@ fn ordinary_backspace_repairs_teach_repeated_typos() {
             } else {
                 (2, "ace")
             };
-            for _ in kept..typo.chars().count() + spaces.len() {
+            for _ in kept..typed.chars().count() + spaces.len() {
                 session.backspace();
             }
-            session.type_text(&format!("{} ", physical(rest)));
-            assert_eq!(session.text(), format!("{target} "));
+            session.type_text(&format!("{} ", physical(&format!("{head}{rest}{tail}"))));
+            assert_eq!(session.text(), format!("{head}{target}{tail} "));
             assert_eq!(
                 crate::personal::personal_correction(typo).as_deref(),
                 learned
@@ -4015,7 +4034,11 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
         );
         return;
     }
-    for (layout, typo, corrected) in [(0, "recieve", "receive"), (1, "תודדה", "תודה")] {
+    for (layout, typo, corrected) in [
+        (0, "recieve", "receive"),
+        (0, "couldnot", "could not"),
+        (1, "תודדה", "תודה"),
+    ] {
         SIMULATED_LAYOUT.store(layout, Ordering::SeqCst);
         let physical = |text: &str| {
             if layout == 1 {
@@ -4085,7 +4108,7 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                     s.type_text(" ");
                     s.pending();
                     s.finish();
-                    assert_eq!(s.text(), "receive keyboard ");
+                    assert_eq!(s.text(), format!("{corrected} keyboard "));
                 } else {
                     s.undo();
                     s.pending();

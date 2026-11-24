@@ -351,6 +351,15 @@ fn explain_previews_both_layouts_and_rejects_invalid_arguments() {
     };
     for (word, layout, expected, reason) in [
         ("recieve", "en", "receive", "English spelling"),
+        ("(Alot!)", "en", "(A lot!)", "Restored a missing space"),
+        ("couldnot", "en", "could not", "Restored a missing space"),
+        ("ofcourse", "en", "of course", "Restored a missing space"),
+        ("justalot", "en", "justalot", "Protected word"),
+        ("CouldNot", "en", "CouldNot", "Protected word"),
+        ("DOESNOT", "en", "DOESNOT", "Protected word"),
+        ("doesnot/", "en", "doesnot/", "Protected word"),
+        ("cannot", "en", "cannot", "Protected word"),
+        ("maybe", "en", "maybe", "Protected word"),
         ("(THanks!)", "en", "(Thanks!)", "English spelling"),
         ("THe", "en", "The", "English spelling"),
         ("TEh", "en", "The", "English spelling"),

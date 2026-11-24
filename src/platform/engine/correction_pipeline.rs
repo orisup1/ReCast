@@ -106,14 +106,20 @@ impl<P: Platform> AppState<P> {
 
 fn retype_reading<P: Platform>(keys: &[Typed<P::Key>], layout: Language) -> Option<String> {
     let text = reading::<P>(keys, layout);
+    if text.chars().count() != keys.len() {
+        return None;
+    }
+    let (start, end) = crate::dictionary::frame_bounds_for_layout(&text, layout);
+    let body: String = text.chars().skip(start).take(end - start).collect();
+    let word = crate::dictionary::trim_sentence_punctuation(&body, layout);
     let plain = match layout {
         Language::English => {
-            text.bytes().all(|c| c.is_ascii_alphabetic())
-                && text.bytes().any(|c| c.is_ascii_lowercase())
+            word.bytes().all(|c| c.is_ascii_alphabetic())
+                && word.bytes().any(|c| c.is_ascii_lowercase())
         }
-        Language::Hebrew => text.chars().all(|c| ('א'..='ת').contains(&c)),
+        Language::Hebrew => word.chars().all(|c| ('א'..='ת').contains(&c)),
     };
-    (plain && text.chars().count() == keys.len()).then(|| text.to_ascii_lowercase())
+    (plain && !word.is_empty()).then(|| word.to_ascii_lowercase())
 }
 
 /// Undo exceptions use the same word boundaries as automatic correction.

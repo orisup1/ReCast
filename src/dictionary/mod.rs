@@ -708,7 +708,7 @@ const DOUBLE_INITIAL_WORDS: &[&str] = &[
 /// would quietly hand back a lowercase `hello`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Case {
-    /// No shift anywhere, or a mix too irregular to reproduce.
+    /// No shift anywhere.
     Lower,
     /// First letter shifted, the rest not: a sentence opener or a name.
     Title,
@@ -716,6 +716,8 @@ pub enum Case {
     DoubleInitial,
     /// Every letter shifted: an acronym, or someone shouting.
     Upper,
+    /// Irregular capitalization, such as a camelCase identifier.
+    Mixed,
 }
 
 impl Case {
@@ -724,14 +726,14 @@ impl Case {
     fn of(shifted: &[bool]) -> Case {
         match shifted.split_first() {
             None => Case::Lower,
-            Some((false, _)) => Case::Lower,
+            Some((false, rest)) if rest.iter().all(|&s| !s) => Case::Lower,
             // A single shifted letter reads as a capital, not as an acronym.
             Some((true, [])) => Case::Title,
             Some((true, rest)) if rest.iter().all(|&s| s) => Case::Upper,
             Some((true, rest)) if rest.iter().all(|&s| !s) => Case::Title,
             Some((true, [true, tail @ ..])) if tail.iter().all(|&s| !s) => Case::DoubleInitial,
             // Anything else (sHiFtY) is not a pattern worth reproducing.
-            Some((true, _)) => Case::Lower,
+            Some(_) => Case::Mixed,
         }
     }
 
@@ -740,7 +742,7 @@ impl Case {
     /// unchanged, as does an expansion's punctuation.
     fn apply(self, text: &str) -> String {
         match self {
-            Case::Lower => text.to_string(),
+            Case::Lower | Case::Mixed => text.to_string(),
             Case::Upper => text.to_uppercase(),
             Case::Title | Case::DoubleInitial => {
                 let mut out = String::with_capacity(text.len());
@@ -1298,6 +1300,34 @@ fn plan_candidate(
             details.push_str("\nLayout preserved: the current reading is a recognized form; no alternate reading overcame its protection.");
         }
     }
+    let prose_tail = en.tail.bytes().all(|c| b".,!?:;)]}\"'".contains(&c));
+    if current == Some(Language::English) && whole.is_none() && !layout_only {
+        if let Some(phrase) = reviewed_missing_space(word_en) {
+            let config = Config::global();
+            if prose_tail
+                && config.split_enabled
+                && config.spell_enabled
+                && config.spell_max_dist > 0
+                && word_en.len() >= config.spell_min_len
+                && matches!(case, Case::Lower | Case::Title)
+                && !crate::complete::ignored(word_en)
+                && !crate::complete::learned(word_en)
+                && phrase.split_ascii_whitespace().all(|word| {
+                    en_dict.contains(word)
+                        && en_freq
+                            .rank(word)
+                            .is_some_and(|rank| rank <= config.spell_max_rank)
+                })
+            {
+                details.push_str("\nRestored a missing space in a reviewed English phrase.");
+                return PlanningResult::accepted(Plan::Spell {
+                    text: phrase.to_owned(),
+                });
+            }
+            details.push_str("\nThe reviewed phrase was kept as typed under these settings.");
+            return PlanningResult::silent(None);
+        }
+    }
     // Restrict case-only rewrites to ordinary prose. The same Shift pattern
     // occurs intentionally in names such as IPv6 and identifiers such as DBus.
     if case == Case::DoubleInitial
@@ -1305,7 +1335,7 @@ fn plan_candidate(
         && whole.is_none()
         && !layout_only
         && DOUBLE_INITIAL_WORDS.contains(&word_en)
-        && en.tail.bytes().all(|c| b".,!?:;)]}\"'".contains(&c))
+        && prose_tail
     {
         let config = Config::global();
         let min_len = if config.spell_min_len == crate::config::DEFAULT_SPELL_MIN_LEN {
@@ -1411,6 +1441,28 @@ fn plan_candidate(
         details,
         spelling_abstain,
     )
+}
+
+/// Reviewed run-ons whose separated form has a clear meaning in ordinary prose.
+fn reviewed_missing_space(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "alot" => "a lot",
+        "atleast" => "at least",
+        "couldnot" => "could not",
+        "didnot" => "did not",
+        "doesnot" => "does not",
+        "eachother" => "each other",
+        "hadnot" => "had not",
+        "infact" => "in fact",
+        "infront" => "in front",
+        "inthe" => "in the",
+        "kindof" => "kind of",
+        "ofcourse" => "of course",
+        "onthe" => "on the",
+        "sortof" => "sort of",
+        "wouldnot" => "would not",
+        _ => return None,
+    })
 }
 
 /// Rank inferred actions together with leaving the visible token alone.
@@ -2194,13 +2246,13 @@ pub(crate) fn completion_matches_prefix(prefix: &str, offer: &str) -> bool {
             Language::English
         }
     };
-    let prefix = quotes::canonical(completion_word(&prefix, language(&prefix)));
-    let offer = quotes::canonical(completion_word(&offer, language(&offer)));
+    let prefix = quotes::canonical(trim_sentence_punctuation(&prefix, language(&prefix)));
+    let offer = quotes::canonical(trim_sentence_punctuation(&offer, language(&offer)));
     !prefix.is_empty() && offer.starts_with(prefix.as_ref())
 }
 
 /// Keep contraction prefixes and Hebrew abbreviation quotes inside the word.
-fn completion_word(body: &str, language: Language) -> &str {
+pub(crate) fn trim_sentence_punctuation(body: &str, language: Language) -> &str {
     body.trim_end_matches(|c| {
         matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '}')
             || (c == '"' && language == Language::English)
@@ -2578,6 +2630,11 @@ fn check_merged_suffix<K: Copy>(
             continue;
         }
         let suffix = &visible.word[offsets[start]..];
+        // A missing-space repair preserves the complete phrase. Applying it
+        // as a last-word correction would erase the preceding word.
+        if current == Language::English && reviewed_missing_space(suffix).is_some() {
+            return None;
+        }
         if valid_loose(suffix, current, en_dict, he_dict)
             || crate::complete::suppressed(suffix)
             || crate::complete::ignored(suffix)
@@ -2771,7 +2828,7 @@ fn completion_offers<K: Copy>(
     let mut word = body.as_str();
     let mut words = complete(word);
     if words.is_empty() {
-        let trimmed = completion_word(&body, current.unwrap());
+        let trimmed = trim_sentence_punctuation(&body, current.unwrap());
         if trimmed != word {
             word = trimmed;
             words = complete(word);
@@ -5794,7 +5851,8 @@ mod tests {
         assert_eq!(Case::of(&[true, false, false]), Case::Title);
         assert_eq!(Case::of(&[true, true, true]), Case::Upper);
         assert_eq!(Case::of(&[true]), Case::Title, "one letter is a capital");
-        assert_eq!(Case::of(&[true, false, true]), Case::Lower, "no pattern");
+        assert_eq!(Case::of(&[true, false, true]), Case::Mixed);
+        assert_eq!(Case::of(&[false, true, false]), Case::Mixed);
         assert_eq!(Case::of(&[]), Case::Lower);
     }
 
