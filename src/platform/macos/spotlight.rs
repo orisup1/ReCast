@@ -3,11 +3,16 @@ use super::*;
 use core_foundation::{base::TCFType, string::CFString};
 use core_foundation_sys::base::CFRange;
 
+const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
 const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
 const AX_ERROR_NOT_IMPLEMENTED: i32 = -25208;
 
 pub(super) fn selected_range(focus: &Focus) -> Option<CFRange> {
-    let value = ax_attribute(focus, "AXSelectedTextRange")?;
+    read_selected_range(focus).ok()
+}
+
+fn read_selected_range(focus: &Focus) -> Result<CFRange, i32> {
+    let value = read_ax_attribute(focus, "AXSelectedTextRange")?;
     let mut range = CFRange {
         location: 0,
         length: 0,
@@ -18,10 +23,10 @@ pub(super) fn selected_range(focus: &Focus) -> Option<CFRange> {
             || range.location < 0
             || range.length < 0
         {
-            return None;
+            return Err(AX_ERROR_FAILURE);
         }
     }
-    Some(range)
+    Ok(range)
 }
 
 // Accept rich editors' spacing and in-word English apostrophe substitutions.
@@ -179,14 +184,32 @@ fn text_snapshot(
     focus: &Focus,
     generation: u64,
 ) -> Option<(String, CFRange)> {
-    if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus) {
-        return None;
+    retry_text_snapshot(|| {
+        if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus) {
+            return Err(AX_ERROR_FAILURE);
+        }
+        let value = read_ax_attribute(focus, "AXValue")?
+            .downcast::<CFString>()
+            .ok_or(AX_ERROR_FAILURE)?;
+        if value.char_len() > engine::MAX_SELECTION_BYTES as isize {
+            return Err(AX_ERROR_FAILURE);
+        }
+        Ok((value.to_string(), read_selected_range(focus)?))
+    })
+}
+
+fn retry_text_snapshot(
+    mut read: impl FnMut() -> Result<(String, CFRange), i32>,
+) -> Option<(String, CFRange)> {
+    match read() {
+        // A busy editor can time out between publishing text and its selection.
+        // Recheck focus and read both again. A setter may already have applied.
+        Err(AX_ERROR_CANNOT_COMPLETE) => {
+            crate::timing::pause(crate::timing::injection().held_poll);
+            read().ok()
+        }
+        result => result.ok(),
     }
-    let value = ax_attribute(focus, "AXValue")?.downcast::<CFString>()?;
-    if value.char_len() > engine::MAX_SELECTION_BYTES as isize {
-        return None;
-    }
-    Some((value.to_string(), selected_range(focus)?))
 }
 
 // Walk only through confirmed selections anchored at the original caret.
@@ -827,6 +850,55 @@ mod suffix_edit_tests {
     use std::cell::{Cell, RefCell};
 
     #[test]
+    fn busy_editor_snapshot_is_retried_without_repeating_the_edit() {
+        let caret = CFRange {
+            location: 8,
+            length: 0,
+        };
+        let control = RefCell::new(("recieve ".to_owned(), caret));
+        let timeout = Cell::new(true);
+        let writes = Cell::new(0);
+        replace_suffix(
+            "recieve ",
+            "receive ",
+            || {
+                retry_text_snapshot(|| {
+                    if timeout.replace(false) {
+                        return Err(AX_ERROR_CANNOT_COMPLETE);
+                    }
+                    Ok(control.borrow().clone())
+                })
+            },
+            |range| {
+                control.borrow_mut().1 = range;
+                Some(())
+            },
+            |_, _| {
+                writes.set(writes.get() + 1);
+                control.borrow_mut().0 = "receive ".to_owned();
+                timeout.set(true);
+                Some(())
+            },
+        )
+        .unwrap();
+        assert_eq!(writes.get(), 1);
+        assert!(same_range(control.borrow().1, caret));
+
+        for (status, expected_reads) in [
+            (AX_ERROR_CANNOT_COMPLETE, 2),
+            (AX_ERROR_ATTRIBUTE_UNSUPPORTED, 1),
+        ] {
+            let reads = Cell::new(0);
+            assert!(retry_text_snapshot(|| {
+                reads.set(reads.get() + 1);
+                Err(status)
+            })
+            .is_none());
+            assert_eq!(reads.get(), expected_reads);
+        }
+    }
+
+    #[test]
     fn correction_waits_for_space_to_reach_the_editor() {
         let typed = "Keep this sentence. akuo";
         let control = RefCell::new((
@@ -1027,7 +1099,7 @@ mod suffix_edit_tests {
             (Some(0), Some(()), false),
             (Some(AX_ERROR_ATTRIBUTE_UNSUPPORTED), Some(()), true),
             (Some(AX_ERROR_NOT_IMPLEMENTED), Some(()), true),
-            (Some(-25204), None, false), // kAXErrorCannotComplete
+            (Some(AX_ERROR_CANNOT_COMPLETE), None, false),
             (None, None, false),
         ] {
             let mut native = true;

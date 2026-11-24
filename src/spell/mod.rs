@@ -302,7 +302,7 @@ pub(crate) fn suggestions(
         return suggestions(stem, dict, freq, context)
             .into_iter()
             .map(|stem| format!("{stem}{suffix}"))
-            .filter(|form| crate::dictionary::english_form_rank(form, dict, freq).is_some())
+            .filter(|form| lexicon::apostrophe_form_rank(form, dict, freq).is_some())
             .collect();
     }
     let Some(budget) = budget_for(word, cfg.spell_min_len, cfg.spell_max_dist) else {
@@ -341,7 +341,7 @@ pub(crate) fn correction_suggestions(
             .map(|stem| format!("{stem}{suffix}"))
             .filter(|form| {
                 form.len() <= crate::types::MAX_WORD_KEYS
-                    && (crate::dictionary::english_form_rank(form, dict, freq).is_some()
+                    && (lexicon::apostrophe_form_rank(form, dict, freq).is_some()
                         || (suffix == "'s"
                             && form
                                 .strip_suffix(suffix)
@@ -620,13 +620,13 @@ fn assess_with_visible_context(
         );
         assessment.correction = assessment.correction.and_then(|corrected| {
             let form = format!("{corrected}{suffix}");
-            crate::dictionary::english_form_rank(&form, en_dict, en_freq)
+            lexicon::apostrophe_form_rank(&form, en_dict, en_freq)
                 .filter(|rank| *rank <= max_rank)
                 .map(|_| form)
         });
         assessment.best = assessment.best.and_then(|mut best| {
             let form = format!("{}{suffix}", best.text);
-            crate::dictionary::english_form_rank(&form, en_dict, en_freq)
+            lexicon::apostrophe_form_rank(&form, en_dict, en_freq)
                 .filter(|rank| *rank <= max_rank)
                 .map(|_| {
                     best.text = form;
@@ -2242,6 +2242,25 @@ mod tests {
         ] {
             assert_eq!(fix(word, d, f), None, "{word}");
         }
+    }
+
+    #[test]
+    fn ranked_contraction_stem_can_repair_an_existing_apostrophe_form() {
+        let d = dict(&["could", "might", "should", "will", "would"]);
+        let f = freq(&[("could", 200), ("should", 100), ("would", 300)]);
+        let typed = "shuold've";
+        assert_eq!(
+            correct_with(typed, d, f, 4, 100, 1).as_deref(),
+            Some("should've")
+        );
+        assert!(correction_suggestions(typed, d, f, None)
+            .iter()
+            .any(|word| word == "should've"));
+        for (minimum, rank, edits) in [(7, 100, 1), (4, 99, 1), (4, 100, 0)] {
+            assert_eq!(correct_with(typed, d, f, minimum, rank, edits), None);
+        }
+        assert_eq!(fix("shuold'll", d, f), None);
+        assert_eq!(fix("should've", d, f), None);
     }
 
     #[test]

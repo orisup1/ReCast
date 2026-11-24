@@ -105,13 +105,19 @@ pub(super) fn missing_apostrophe(
         .binary_search_by_key(&word, |&(folded, _)| folded)
         .ok()?;
     let (_, target) = CONTRACTIONS[index];
-    // The corpus also tokenizes contractions at the apostrophe ("weren", "t").
-    let rank = crate::dictionary::english_form_rank(target, dict, freq).or_else(|| {
-        let (fragment, _) = target.split_once('\'')?;
-        let (stem, _) = crate::dictionary::english_form(target)?;
+    Some((target, apostrophe_form_rank(target, dict, freq)?))
+}
+
+pub(super) fn apostrophe_form_rank(word: &str, dict: Dict, freq: Freq) -> Option<u32> {
+    crate::dictionary::english_form_rank(word, dict, freq).or_else(|| {
+        // The corpus can split a reviewed contraction at the apostrophe.
+        if !CONTRACTIONS.iter().any(|&(_, target)| target == word) {
+            return None;
+        }
+        let (fragment, _) = word.split_once('\'')?;
+        let (stem, _) = crate::dictionary::english_form(word)?;
         dict.contains(stem).then(|| freq.rank(fragment)).flatten()
-    })?;
-    Some((target, rank))
+    })
 }
 
 /// An existing apostrophe one key early or late distinguishes a contraction

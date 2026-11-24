@@ -1398,8 +1398,13 @@ extern "C" {
 
 }
 
-/// Keep AX ownership local. Never fetch the full document or the clipboard.
 fn ax_attribute(focus: &Focus, name: &str) -> Option<core_foundation::base::CFType> {
+    read_ax_attribute(focus, name).ok()
+}
+
+const AX_ERROR_FAILURE: i32 = -25200;
+
+fn read_ax_attribute(focus: &Focus, name: &str) -> Result<core_foundation::base::CFType, i32> {
     use core_foundation::{
         base::{CFType, TCFType},
         string::CFString,
@@ -1408,9 +1413,12 @@ fn ax_attribute(focus: &Focus, name: &str) -> Option<core_foundation::base::CFTy
     let mut value = std::ptr::null();
     unsafe {
         AXUIElementSetMessagingTimeout(focus.0, 0.05);
-        (AXUIElementCopyAttributeValue(focus.0, name.as_concrete_TypeRef(), &mut value) == 0
-            && !value.is_null())
-        .then(|| CFType::wrap_under_create_rule(value))
+        let status = AXUIElementCopyAttributeValue(focus.0, name.as_concrete_TypeRef(), &mut value);
+        match status {
+            0 if !value.is_null() => Ok(CFType::wrap_under_create_rule(value)),
+            0 => Err(AX_ERROR_FAILURE),
+            status => Err(status),
+        }
     }
 }
 
