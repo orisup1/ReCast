@@ -7,13 +7,7 @@
 # and assets/recast.icns. This script builds it and puts the result where macOS
 # expects to find it.
 #
-# The tccutil reset at the end is the part that is easy to leave out and then
-# spend an afternoon on. macOS keys Input Monitoring and Accessibility grants to
-# the bundle's code signature, not to its path: replace the executable inside a
-# bundle that already has them and TCC keeps saying yes while quietly handing
-# the app nothing. No keystrokes arrive, nothing is logged, and the permission
-# checkbox is still ticked. Resetting forces the prompt to come back, which is
-# the only way to re-grant against the new signature.
+# The tccutil reset lets users grant Accessibility to the newly signed bundle.
 #
 # Run it from anywhere; paths are resolved from the script's own location.
 
@@ -35,7 +29,7 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC_BUNDLE="$REPO_ROOT/target/bundle/$APP_NAME"
-BINARY="$REPO_ROOT/target/release/recast"
+DEST_BUNDLE="$INSTALL_DIR/$APP_NAME"
 
 # ─── 2. Build the bundle ─────────────────────────────────────────────────────
 # `make bundle` builds the release binary and assembles the whole .app around
@@ -43,11 +37,6 @@ BINARY="$REPO_ROOT/target/release/recast"
 # anything, because since the binaries were untracked it usually does not.
 echo "==> Building (release) and assembling the bundle"
 make -C "$REPO_ROOT" bundle
-
-if [[ ! -x "$BINARY" ]]; then
-    echo "Build reported success but $BINARY is not there." >&2
-    exit 1
-fi
 
 # ─── 3. Install the bundle ───────────────────────────────────────────────────
 # /Applications is group-writable by admins on most machines but not all, so
@@ -58,6 +47,32 @@ if [[ ! -w "$INSTALL_DIR" ]]; then
     echo "==> $INSTALL_DIR is not writable; using sudo"
     SUDO="sudo"
 fi
+
+# Stage on the destination volume so copy or signature failures leave the
+# installed app intact. Keep the previous bundle until the move succeeds.
+STAGING="$($SUDO mktemp -d "$INSTALL_DIR/.recast-install.XXXXXXXX")"
+STAGED_BUNDLE="$STAGING/$APP_NAME"
+PREVIOUS_BUNDLE="$STAGING/previous.app"
+cleanup() {
+    if $SUDO test -e "$PREVIOUS_BUNDLE" || $SUDO test -L "$PREVIOUS_BUNDLE"; then
+        if [[ ! -e "$DEST_BUNDLE" && ! -L "$DEST_BUNDLE" ]]; then
+            if ! $SUDO mv "$PREVIOUS_BUNDLE" "$DEST_BUNDLE"; then
+                echo "Could not restore the previous bundle from $PREVIOUS_BUNDLE." >&2
+                return
+            fi
+        fi
+    fi
+    $SUDO rm -rf "$STAGING"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+$SUDO ditto "$SRC_BUNDLE" "$STAGED_BUNDLE"
+# A source archive can carry quarantine onto the locally built bundle.
+$SUDO xattr -dr com.apple.quarantine "$STAGED_BUNDLE" 2>/dev/null || true
+$SUDO test -x "$STAGED_BUNDLE/Contents/MacOS/recast"
+$SUDO codesign --verify --deep --strict "$STAGED_BUNDLE"
 
 # A running copy holds its own executable open, and TCC keeps bookkeeping for a
 # live process. Stop it before the files move under it. `quit` first because
@@ -70,40 +85,21 @@ if pgrep -f "$INSTALL_DIR/$APP_NAME" >/dev/null 2>&1; then
     pkill -f "$INSTALL_DIR/$APP_NAME" >/dev/null 2>&1 || true
 fi
 
-# Remove before copying rather than copying over the top: ditto merges, so a
-# file dropped from the bundle between versions would live on in the installed
-# copy forever.
-echo "==> Installing to $INSTALL_DIR/$APP_NAME"
-$SUDO rm -rf "${INSTALL_DIR:?}/$APP_NAME"
-$SUDO ditto "$SRC_BUNDLE" "$INSTALL_DIR/$APP_NAME"
-
-# ─── 3a. Clear quarantine, confirm the signature ─────────────────────────────
-# A locally built bundle is not normally quarantined, but the ingredients can
-# be: unpack the repository from a downloaded .zip and every file in it —
-# assets/recast.icns included — carries com.apple.quarantine, which then rides
-# into the bundle on the copy. Gatekeeper judges the bundle by the flag, and an
-# app it will not vouch for is reported as "damaged", not as unsigned. Stripping
-# the flag from a bundle we just built ourselves costs nothing and removes the
-# whole class of failure.
-$SUDO xattr -dr com.apple.quarantine "$INSTALL_DIR/$APP_NAME" 2>/dev/null || true
-
-# The signature is what makes this bundle survive a trip to another machine, so
-# a broken one is worth hearing about here rather than over there.
-if ! codesign --verify --strict "$INSTALL_DIR/$APP_NAME" 2>/dev/null; then
-    echo "    warning: the installed bundle has no valid signature." >&2
-    echo "    It will run here but report itself damaged if you copy it elsewhere." >&2
-    echo "    Re-run 'make bundle' to sign it." >&2
+echo "==> Installing to $DEST_BUNDLE"
+if [[ -e "$DEST_BUNDLE" || -L "$DEST_BUNDLE" ]]; then
+    $SUDO mv "$DEST_BUNDLE" "$PREVIOUS_BUNDLE"
 fi
+$SUDO mv "$STAGED_BUNDLE" "$DEST_BUNDLE"
 
 # ─── 4. Reset the privacy grants ─────────────────────────────────────────────
 # Non-fatal: tccutil exits non-zero when the bundle id has no records yet, which
 # is exactly the state a first install is in and is not a problem.
 echo "==> Resetting privacy permissions for $BUNDLE_ID"
-if ! tccutil reset All "$BUNDLE_ID"; then
+if ! tccutil reset Accessibility "$BUNDLE_ID"; then
     echo "    (nothing to reset — first install, or the id was never registered)"
 fi
 
 echo
-echo "Installed: $INSTALL_DIR/$APP_NAME"
+echo "Installed: $DEST_BUNDLE"
 echo "Launch ReCast and follow setup to grant Accessibility access and enable"
 echo "English and Hebrew keyboards. Quit and reopen if permission changes require it."

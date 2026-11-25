@@ -49,6 +49,13 @@ KDE keeps its existing D-Bus layout backend. GNOME Wayland also needs this Shell
 extension (GNOME on X11 keeps using live XKB):
 
 ```sh
+gnome-extensions install --force ./recast@orisupino.shell-extension.zip
+```
+
+The archive is attached to the ReCast release. To install from source, pack it
+first:
+
+```sh
 mkdir -p /tmp/recast-extension
 cd integrations/gnome/recast@orisupino
 gnome-extensions pack --force --out-dir=/tmp/recast-extension

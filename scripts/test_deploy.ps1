@@ -9,6 +9,10 @@ try {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot '../deploy.ps1') -Destination $script
     function cargo {
         if ((Get-Location).Path -ne $project) { throw "Cargo ran outside ReCast" }
+        $index = [array]::IndexOf($args, '--target-dir')
+        if ($index -lt 0 -or $args[$index + 1] -ne 'target') {
+            throw "Installer must build, clean and run from its staging directory"
+        }
         if ($args[0] -eq 'build') {
             New-Item -Force -ItemType Directory -Path 'target/release' | Out-Null
             Set-Content -LiteralPath 'target/release/recast.exe' -Value 'fixture'
@@ -18,6 +22,7 @@ try {
     Push-Location -LiteralPath $caller
     try {
         & $script -Target deploy -Prefix 'relative prefix'
+        & $script -Target run -Prefix 'relative prefix'
         if ((Get-Location).Path -ne $caller) { throw "Installer changed caller location" }
         if ((Get-Content -LiteralPath 'relative prefix/recast.exe') -ne 'fixture') {
             throw "Installer did not preserve caller-relative prefix"

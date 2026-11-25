@@ -298,6 +298,7 @@ impl FixKind {
 pub struct Correction {
     /// What was on screen before.
     pub from: String,
+    spelling_word: Option<String>,
     /// What replaced it.
     pub to: String,
     pub kind: FixKind,
@@ -312,6 +313,15 @@ pub struct Correction {
 }
 
 impl Correction {
+    /// Existing rules may use the displayed token, including its punctuation.
+    pub fn ignore_status(&self) -> Option<(&str, bool)> {
+        if crate::complete::ignored(&self.from) {
+            return Some((&self.from, true));
+        }
+        let word = self.spelling_word.as_deref()?;
+        Some((word, crate::complete::ignored(word)))
+    }
+
     pub fn inspection(&self) -> String {
         format!(
             "Original: \u{2068}{:?}\u{2069}\nReplacement: \u{2068}{:?}\u{2069}\nOperation: {}\nStatus: {}\n\n{}\n\nEvidence was captured when this replacement was applied. It stays in memory with Recent corrections.",
@@ -631,10 +641,17 @@ impl AppControl {
 
     #[cfg(test)]
     pub fn record_fix(&self, from: &str, to: &str, kind: FixKind) {
-        self.record_fix_with_details(from, to, kind, String::new());
+        self.record_fix_with_details(from, to, kind, String::new(), None);
     }
 
-    pub fn record_fix_with_details(&self, from: &str, to: &str, kind: FixKind, details: String) {
+    pub fn record_fix_with_details(
+        &self,
+        from: &str,
+        to: &str,
+        kind: FixKind,
+        details: String,
+        spelling_word: Option<&str>,
+    ) {
         self.fixed_count.fetch_add(1, Ordering::Relaxed);
         self.live_log.correction(from, to, kind);
         if let Ok(mut log) = self.history.lock() {
@@ -643,6 +660,7 @@ impl AppControl {
             }
             log.push_front(Correction {
                 from: from.to_string(),
+                spelling_word: spelling_word.map(str::to_owned),
                 to: to.to_string(),
                 kind,
                 details,

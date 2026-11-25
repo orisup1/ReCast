@@ -65,19 +65,14 @@ impl Window {
                         self.corrections.get(self.page * self.page_size + slot)
                     {
                         match action % 10 {
-                            3 => {
-                                self.details = format!(
-                                    "Original: {}\nReplacement: {}\n\n{}",
-                                    correction.from,
-                                    correction.to,
-                                    correction.inspection()
-                                )
-                            }
+                            3 => self.details = correction.inspection(),
                             4 => {
-                                let ignored = !crate::complete::ignored(&correction.from);
+                                let Some((word, ignored)) = correction.ignore_status() else {
+                                    continue;
+                                };
+                                let ignored = !ignored;
                                 self.details = match crate::complete::set_word_ignored(
-                                    &correction.from,
-                                    ignored,
+                                    word, ignored,
                                 ) {
                                     Ok(()) => format!(
                                         "{}: {}\n\n{} This does not change text already typed.{}",
@@ -86,18 +81,15 @@ impl Window {
                                         } else {
                                             "Removed from ignored words"
                                         },
-                                        correction.from,
+                                        word,
                                         if ignored {
-                                            "Future automatic corrections will leave this word alone."
+                                            "Spelling fixes will skip this word. Keyboard layout corrections can still apply."
                                         } else {
                                             "Normal correction rules apply again."
                                         },
                                         if !ignored
-                                            && (crate::complete::learned(
-                                                &correction.from.to_lowercase()
-                                            ) || crate::complete::suppressed(
-                                                &correction.from.to_lowercase()
-                                            ))
+                                            && (crate::complete::learned(word)
+                                                || crate::complete::suppressed(word))
                                         {
                                             " A separate undo exception still protects this word; review Settings > Word rules > Learned exceptions."
                                         } else {
@@ -134,7 +126,7 @@ impl Window {
             E::new(
                 2,
                 K::Label,
-                format!("Undo while typing: {}. Ignore word prevents future automatic changes. Refresh for newer corrections.", crate::config::Config::global().undo_gesture()),
+                format!("Undo while typing: {}. Ignore word skips future spelling fixes. Refresh for newer corrections.", crate::config::Config::global().undo_gesture()),
                 [24.0, 58.0, width - 48.0, 44.0],
             ),
             E::new(10, K::Button, "Refresh", [width - 132.0, 20.0, 108.0, 32.0]),
@@ -163,7 +155,6 @@ impl Window {
         {
             let y = 130.0 + slot as f64 * 60.0;
             let id = 100 + slot as u16 * 10;
-            let ignored = crate::complete::ignored(&correction.from);
             scene.extend([
                 E::new(id, K::Label, &correction.from, [24.0, y, column, 25.0]).directional(),
                 E::new(
@@ -189,7 +180,9 @@ impl Window {
                     [24.0, y + 28.0, width - 248.0, 24.0],
                 ),
                 E::new(id + 3, K::Button, "Details", [width - 208.0, y, 80.0, 32.0]),
-                E::new(
+            ]);
+            if let Some((_, ignored)) = correction.ignore_status() {
+                scene.push(E::new(
                     id + 4,
                     K::Button,
                     if ignored {
@@ -198,8 +191,8 @@ impl Window {
                         "Ignore word"
                     },
                     [width - 116.0, y, 92.0, 32.0],
-                ),
-            ]);
+                ));
+            }
         }
         scene.extend([
             E::new(

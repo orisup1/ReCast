@@ -6,7 +6,6 @@ authors = ["Ori Supino <ori@supino.org>"]
 description = "Automatic English/Hebrew keyboard-layout correction that lives in your tray/menubar and retypes words you typed in the wrong layout."
 readme = "README.md"
 repository = "https://github.com/orisup1/recast"
-homepage = "https://github.com/orisup1/recast"
 license = "Apache-2.0"
 keywords = ["keyboard", "layout", "hebrew", "typing", "productivity"]
 categories = ["command-line-utilities", "text-processing"]
@@ -40,12 +39,16 @@ winresource = "0.1"
 [dependencies]
 getrandom = "0.3" # already in the graph; authenticate local status queries
 dirs = "4.0"
+chrono = "0.4"
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+crossterm = "0.28"
+ratatui = { version = "0.26", features = ["crossterm"] }
+
+[target.'cfg(unix)'.dependencies]
 # `inotify` powers the list watcher on Linux (complete::watch_forever) and
 # `signal` lets --stop send SIGTERM directly instead of forking /bin/kill.
 nix = { version = "0.27", features = ["process", "fs", "inotify", "signal"] }
-crossterm = "0.28"
-ratatui = { version = "0.26", features = ["crossterm"] }
-chrono = "0.4"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch = "0.2" # already in the dependency graph; Carbon input sources require the main queue
@@ -84,7 +87,7 @@ evdev = "0.13.2"
 wayland-client = "0.31.14"
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }
 serde_json = "1" # parse compositor focus replies using the existing dependency graph
-eframe = { version = "0.27", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.28", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 xkbcommon-dl = "0.4.2" # validate generated compositor maps without a desktop

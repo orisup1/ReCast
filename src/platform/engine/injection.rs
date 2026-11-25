@@ -442,8 +442,15 @@ impl<P: Platform> Engine<P> {
                     crate::practice::fixed(&self.control, &from, &to, kind);
                 }
                 if !practice {
+                    let spelling_word = if kind == FixKind::Spelling
+                        && matches!(rule, Some("spelling" | "split"))
+                    {
+                        undo.as_ref().and_then(|fix| fix.suppress.as_deref())
+                    } else {
+                        None
+                    };
                     self.control
-                        .record_fix_with_details(&from, &to, kind, details);
+                        .record_fix_with_details(&from, &to, kind, details, spelling_word);
                     if let Some(rule) = rule {
                         crate::personal::record_rule(rule, false);
                     }

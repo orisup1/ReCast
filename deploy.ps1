@@ -48,14 +48,14 @@ $RunValueName = 'ReCast'
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
 function Invoke-Build {
-    Write-Step 'cargo build --release'
-    & cargo build --release
+    Write-Step 'cargo build --release --target-dir target'
+    & cargo build --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 }
 
 function Invoke-Clean {
-    Write-Step 'cargo clean'
-    & cargo clean
+    Write-Step 'cargo clean --target-dir target'
+    & cargo clean --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo clean failed (exit $LASTEXITCODE)" }
 }
 
@@ -164,8 +164,8 @@ function Invoke-ServiceUninstall {
 
 function Invoke-Run {
     Invoke-Build
-    Write-Step 'cargo run --release'
-    & cargo run --release
+    Write-Step 'cargo run --release --target-dir target'
+    & cargo run --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo run failed (exit $LASTEXITCODE)" }
 }
 

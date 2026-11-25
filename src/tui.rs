@@ -433,7 +433,7 @@ fn render_help(f: &mut Frame, area: ratatui::layout::Rect, normal: &Style) {
         Line::from(""),
         Line::from("Your files (edits are picked up within ~2s, no restart):"),
         Line::from("  abbrev.txt : `btw = by the way`, one per line"),
-        Line::from("  ignore.txt : one word per line, never corrected"),
+        Line::from("  ignore.txt : skip spelling fixes for these words, one per line"),
     ];
     let paragraph = Paragraph::new(text)
         .block(block)

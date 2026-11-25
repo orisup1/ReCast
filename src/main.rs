@@ -171,7 +171,7 @@ Undo or convert (Ctrl tapped twice within half a second):
 Your files (<config dir>/recast/):
   config.toml `key = value` per line, everything under Settings above
   abbrev.txt  `abbr = expansion` per line
-  ignore.txt  one word per line, never corrected
+  ignore.txt  skip spelling fixes for these words, one per line
   personal/   created with RECAST_PERSONAL=1 or RECAST_RULE_STATS=1;
               word files exist only with RECAST_PERSONAL=1
   The two lists are re-read within a couple of seconds of being edited;

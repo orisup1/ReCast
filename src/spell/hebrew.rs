@@ -1,5 +1,6 @@
 //! Conservative Hebrew spelling with stricter confidence for automatic rewrites.
 
+use super::morphology::possessive_plural;
 use crate::complete::{PhraseContext, MAX_CANDIDATES};
 use crate::config::Config;
 use crate::dictionary::{hebrew_stem, ranked_hebrew_stem, Dict, Freq};
@@ -15,7 +16,7 @@ enum Request {
 }
 
 const MIN_SCORE_GAP: f32 = 20.0;
-const PREFIX_INFERENCE_COST: u32 = 12;
+const STEM_INFERENCE_COST: u32 = 12;
 const FINAL_FORM_COST: u32 = 30;
 const TWO_EDIT_MIN_LEN: usize = 6;
 const TWO_EDIT_BUDGET: u32 = 180;
@@ -157,12 +158,12 @@ fn assess_with_visible(
     for candidate in result.candidates.iter().take(2) {
         let evidence = &candidate.evidence;
         details.push_str(&format!(
-            "\n  {}: score {:.2}, edit cost {}, frequency rank {}; context discount {:.2}; learned edit discount {:.2}.",
-            evidence.text, evidence.score, evidence.cost, evidence.rank, candidate.context_discount, candidate.learned_discount
+            "\n  {}: score {:.2}, edit cost {}, {} rank {}; context discount {:.2}; learned edit discount {:.2}.",
+            evidence.text, evidence.score, evidence.cost, if candidate.stem.is_some() { "inferred" } else { "frequency" }, evidence.rank, candidate.context_discount, candidate.learned_discount
         ));
         if let Some(stem) = &candidate.stem {
             details.push_str(&format!(
-                "\n  Prefix inference reused ranked dictionary stem {stem:?}; cost surcharge {PREFIX_INFERENCE_COST}."
+                "\n  Inflection inference reused ranked dictionary stem {stem:?}; cost surcharge {STEM_INFERENCE_COST}."
             ));
         }
     }
@@ -179,7 +180,7 @@ fn assess_with_visible(
     }
     // An unranked but valid word beneath a repeated key is another plausible
     // original. Do not let a frequent neighbor substitute for that uncertainty.
-    let keep_cost = if unranked_repeat_base(word, dict, freq) {
+    let keep_cost = if unranked_repeat_base(word, &best.evidence.text, dict, freq) {
         super::COST_DOUBLE
     } else if best.edits == 2 && word.chars().count() >= TWO_EDIT_MIN_LEN {
         TWO_EDIT_BUDGET
@@ -223,7 +224,7 @@ fn assess_with_visible(
     }
 }
 
-fn unranked_repeat_base(word: &str, dict: Dict, freq: Freq) -> bool {
+fn unranked_repeat_base(word: &str, proposed: &str, dict: Dict, freq: Freq) -> bool {
     let letters: Vec<_> = word.chars().collect();
     letters.windows(2).enumerate().any(|(index, pair)| {
         if pair[0] != pair[1] {
@@ -236,6 +237,7 @@ fn unranked_repeat_base(word: &str, dict: Dict, freq: Freq) -> bool {
         (dict.contains(&base) || hebrew_stem(&base, dict).is_some())
             && freq.rank(&base).is_none()
             && ranked_hebrew_stem(&base, dict, freq, 1).is_none()
+            && (base != proposed || possessive_plural(&base, dict, freq).is_none())
     })
 }
 
@@ -323,9 +325,17 @@ fn search(
             None
         } else {
             ranked_hebrew_stem(&text, dict, freq, 1)
+                .map(|(stem, rank)| (stem.to_owned(), rank))
+                .or_else(|| {
+                    if edits == 1 && cost <= super::COST_TRANSPOSE {
+                        possessive_plural(&text, dict, freq)
+                    } else {
+                        None
+                    }
+                })
         };
         let Some(rank) = direct_rank
-            .or_else(|| stem.map(|(_, rank)| rank))
+            .or_else(|| stem.as_ref().map(|(_, rank)| *rank))
             .or_else(|| (explicit && dict.contains(&text)).then_some(100_000))
         else {
             return;
@@ -356,7 +366,7 @@ fn search(
         });
         let cost = cost
             + if stem.is_some() {
-                PREFIX_INFERENCE_COST
+                STEM_INFERENCE_COST
             } else {
                 0
             };
@@ -373,7 +383,7 @@ fn search(
                 cost,
                 rank,
             },
-            stem: stem.map(|(stem, _)| stem.to_owned()),
+            stem: stem.map(|(stem, _)| stem),
             context_discount: discount,
             learned_discount,
             edits,
@@ -906,7 +916,7 @@ mod tests {
                     suggestions.iter().any(|word| word == "וכשמקלדת"),
                     "{suggestions:?}"
                 );
-                assert!(!unranked_repeat_base("וכשמקלדתת", d, f));
+                assert!(!unranked_repeat_base("וכשמקלדתת", "וכשמקלדת", d, f));
                 let mut config = Config::global().as_ref().clone();
                 config.spell_enabled = true;
                 config.spell_max_dist = 1;

@@ -73,6 +73,7 @@
 
 pub(crate) mod hebrew;
 mod lexicon;
+mod morphology;
 pub(crate) use lexicon::reviewed_repair;
 mod rules;
 
@@ -944,7 +945,7 @@ impl<'a> Search<'a> {
         }
         let mut consider = |bytes: &[u8]| {
             let candidate = std::str::from_utf8(bytes).expect("ASCII spelling candidate");
-            if let Some(rank) = lexicon::derived_rank(candidate, dict, freq) {
+            if let Some(rank) = morphology::english_derived_rank(candidate, dict, freq) {
                 self.consider(candidate, rank, dict);
             }
         };

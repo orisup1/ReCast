@@ -22,7 +22,7 @@ class BuildOrderingTests(unittest.TestCase):
             binary.write_text("test binary")
             for tool in ("systemctl", "launchctl"):
                 stub = root / tool
-                stub.write_text("#!/bin/sh\nexit 0\n")
+                stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {tool}.log\n")
                 stub.chmod(0o755)
             prefix = root / "Tools & <Games> 100%"
             for target in ("service-macos", "service-linux"):
@@ -37,6 +37,10 @@ class BuildOrderingTests(unittest.TestCase):
             self.assertEqual(plistlib.loads(plist.read_bytes())["ProgramArguments"], [installed])
             unit = root / "settings dir/systemd/user/recast.service"
             self.assertIn(f'ExecStart="{installed.replace("%", "%%")}"', unit.read_text().splitlines())
+            self.assertEqual(
+                (root / "systemctl.log").read_text().splitlines(),
+                ["--user daemon-reload", "--user enable recast.service", "--user restart recast.service"],
+            )
 
     def test_parallel_rebuild_and_deploy_use_a_fresh_binary(self):
         makefile = Path(__file__).resolve().parents[1] / "Makefile"

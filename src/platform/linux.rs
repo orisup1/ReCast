@@ -652,6 +652,8 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
                         } else {
                             0
                         };
+                        // `try_update` is unavailable on older Rust toolchains.
+                        #[allow(deprecated)]
                         let _ = engine.injector.locked_mods.fetch_update(
                             Ordering::AcqRel,
                             Ordering::Acquire,

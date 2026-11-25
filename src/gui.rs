@@ -232,13 +232,14 @@ impl eframe::App for App {
                 let history = self.control.history();
                 ui.collapsing(format!("Recent corrections ({})", history.len()), |ui| {
                     ui.label("Expand a correction to inspect why it changed.");
-                    ui.small(format!("Undo while typing: {}. Ignoring a word prevents future automatic changes; it does not undo existing text.", crate::config::Config::global().undo_gesture()));
+                    ui.small(format!("Undo while typing: {}. Ignore this word skips future spelling fixes. Keyboard layout corrections can still apply.", crate::config::Config::global().undo_gesture()));
                     if let Some(error) = &self.history_error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
                     if history.is_empty() {
                         ui.label("No corrections yet.");
                     }
                     for correction in history {
-                        let ignored = crate::complete::ignored(&correction.from);
+                        let ignore_status = correction.ignore_status();
+                        let ignored = ignore_status.is_some_and(|(_, ignored)| ignored);
                         let label = format!("\u{2068}{}\u{2069} → \u{2068}{}\u{2069} · {} · {}{}", correction.from, correction.to, correction.at.format("%H:%M:%S"), if correction.undone { "Undone" } else { "Applied" }, if ignored { " · ignored" } else { "" });
                         ui.push_id(correction.at, |ui| { ui.collapsing(label, |ui| {
                             for (label, word) in [("Original", &correction.from), ("Replacement", &correction.to)] {
@@ -247,10 +248,12 @@ impl eframe::App for App {
                                 ui.with_layout(if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) }, |ui| { ui.label(word); });
                             }
                             ui.label(correction.inspection());
-                            if ui.button(if ignored { "Allow again" } else { "Ignore this word" }).on_hover_text(if ignored { "Remove this ignored word. Separate learned exceptions still apply." } else { "Leave this word alone in future automatic corrections. You can allow it again here." }).clicked() {
-                                self.history_error = crate::complete::set_word_ignored(&correction.from, !ignored).err();
+                            if let Some((word, ignored)) = ignore_status {
+                                if ui.button(if ignored { "Allow again" } else { "Ignore this word" }).on_hover_text(if ignored { "Remove this ignored word. Separate learned exceptions still apply." } else { "Skip future spelling fixes for this word. You can allow it again here." }).clicked() {
+                                    self.history_error = crate::complete::set_word_ignored(word, !ignored).err();
+                                }
+                                if ignored { ui.small("Ignored for spelling fixes. Allow again removes it from ignored words."); }
                             }
-                            if ignored { ui.small("Protected from future automatic corrections. Allow again removes it from ignored words."); }
                         }); });
                     }
                 });
@@ -427,7 +430,7 @@ pub fn run(control: Arc<AppControl>) -> Result<(), eframe::Error> {
         "ReCast",
         opts,
         Box::new(|_cc| {
-            Box::new(App {
+            Ok(Box::new(App {
                 control,
                 last_app: None,
                 last_app_check: std::time::Instant::now(),
@@ -443,7 +446,7 @@ pub fn run(control: Arc<AppControl>) -> Result<(), eframe::Error> {
                 example: 0,
                 preview_hebrew: false,
                 preview: String::new(),
-            })
+            }))
         }),
     )
 }

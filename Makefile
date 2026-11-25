@@ -168,7 +168,8 @@ service-linux: install setup-input-group
 	  'WantedBy=graphical-session.target' \
 	  > "$$SYSTEMD_UNIT"
 	systemctl --user daemon-reload
-	systemctl --user enable --now recast.service
+	systemctl --user enable recast.service
+	systemctl --user restart recast.service
 	@echo
 	@echo "systemd --user service installed and started."
 	@echo "  status: systemctl --user status recast"

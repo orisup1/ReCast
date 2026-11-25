@@ -6,7 +6,9 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import subprocess
+import tempfile
 import unicodedata
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,13 +74,16 @@ def verified_source(directory, name, download=False):
     path = directory / name
     if not path.exists() and download:
         directory.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(path.suffix + ".download")
-        subprocess.run(["curl", "--fail", "--location", "--silent", "--show-error",
-                        "--max-time", "120", "--output", str(temporary), url], check=True)
-        if hashlib.sha256(temporary.read_bytes()).hexdigest() != checksum:
-            temporary.unlink()
-            raise ValueError(f"{name}: checksum mismatch; review a new source snapshot before importing")
-        temporary.replace(path)
+        with tempfile.NamedTemporaryFile(dir=directory, prefix=name + ".", delete=False) as staging:
+            temporary = Path(staging.name)
+        try:
+            subprocess.run(["curl", "--fail", "--location", "--silent", "--show-error",
+                            "--max-time", "120", "--output", str(temporary), url], check=True)
+            if hashlib.sha256(temporary.read_bytes()).hexdigest() != checksum:
+                raise ValueError(f"{name}: checksum mismatch; review a new source snapshot before importing")
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
     if hashlib.sha256(path.read_bytes()).hexdigest() != checksum:
         raise ValueError(f"{name}: checksum mismatch")
     return path
@@ -91,8 +96,35 @@ def append_words(path, words, check=False):
     if additions and not check:
         newline = b"\r\n" if b"\r\n" in original else b"\n"
         separator = b"" if not original or original.endswith(b"\n") else newline
-        path.write_bytes(original + separator + newline.join(word.encode() for word in additions) + newline)
+        replace_contents(path, original + separator + newline.join(word.encode() for word in additions) + newline)
     return additions
+
+
+def replace_contents(path, contents):
+    staging = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
+    temporary = Path(staging.name)
+    try:
+        with staging:
+            staging.write(contents)
+        if path.exists():
+            temporary.chmod(stat.S_IMODE(path.stat().st_mode))
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def import_words(root, english, hebrew, check=False):
+    en_added = append_words(root / "en_dict.txt", english, check)
+    he_dictionary = root / "he_dict.txt"
+    he_added = append_words(he_dictionary, hebrew, check=True)
+    if he_added and not check:
+        # Record credit first so a failed import can be retried without losing it.
+        attribution = root / "licenses/hebrew-wiktionary-entries.tsv"
+        rows = set(attribution.read_text(encoding="utf-8").splitlines()) if attribution.exists() else set()
+        rows.update(f"{word}\t{hebrew[word]}" for word in he_added)
+        replace_contents(attribution, ("\n".join(sorted(rows)) + "\n").encode())
+        append_words(he_dictionary, he_added)
+    return en_added, he_added
 
 
 def main():
@@ -107,14 +139,7 @@ def main():
                             for name in ("en_US-large.txt", "en_GB-large.txt")))
     with paths["he-wiktionary.jsonl"].open(encoding="utf-8") as source:
         hebrew = hebrew_words(source)
-    en_added = append_words(ROOT / "en_dict.txt", english, args.check)
-    he_added = append_words(ROOT / "he_dict.txt", hebrew, args.check)
-    # Preserve existing attribution on repeated additive imports.
-    attribution = ROOT / "licenses/hebrew-wiktionary-entries.tsv"
-    rows = set(attribution.read_text(encoding="utf-8").splitlines()) if attribution.exists() else set()
-    rows.update(f"{word}\t{hebrew[word]}" for word in he_added)
-    if not args.check:
-        attribution.write_text("\n".join(sorted(rows)) + "\n", encoding="utf-8")
+    en_added, he_added = import_words(ROOT, english, hebrew, args.check)
     print(f"English: {len(en_added)} additions; Hebrew: {len(he_added)} additions")
     if args.check:
         return bool(en_added or he_added)

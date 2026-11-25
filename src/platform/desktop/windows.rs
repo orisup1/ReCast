@@ -516,7 +516,7 @@ impl Native {
                 {
                     let text = match element.kind {
                         Kind::Button | Kind::Check(_) => element.text.replace('&', "&&"),
-                        _ => element.text.replace('\n', "\r\n"),
+                        _ => super::windows_lines(&element.text),
                     };
                     SetWindowTextW(*control, wide(&text).as_ptr());
                 }
@@ -598,7 +598,8 @@ impl Native {
     pub fn scroll_to_end(&self, id: u16, _: usize) {
         if let Some((_, control)) = self.controls.iter().find(|(element, _)| element.id == id) {
             unsafe {
-                SendMessageW(*control, EM_SETSEL.into(), usize::MAX, -1);
+                let end = GetWindowTextLengthW(*control);
+                SendMessageW(*control, EM_SETSEL.into(), end as usize, end as isize);
                 SendMessageW(*control, EM_SCROLLCARET.into(), 0, 0);
             }
         }

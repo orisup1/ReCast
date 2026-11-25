@@ -1290,12 +1290,13 @@ pub fn set_word_ignored(word: &str, ignored: bool) -> Result<(), String> {
 /// clicking a menu item about a different word.
 ///
 fn appended_line(existing: &str, word: &str) -> String {
+    let newline = crate::settings::line_ending(existing);
     let lead = if existing.is_empty() || existing.ends_with('\n') {
         ""
     } else {
-        "\n"
+        newline
     };
-    format!("{lead}{word}\n")
+    format!("{lead}{word}{newline}")
 }
 
 /// How many abbreviations and ignored words are loaded — what `--status`
@@ -1457,13 +1458,13 @@ fn poll_watch() {
     }
 }
 
-type FileStamps = [Option<std::time::SystemTime>; WATCHED.len()];
+type FileStamps = [Option<(std::time::SystemTime, u64)>; WATCHED.len()];
 
 fn poll_once(last: Option<FileStamps>) -> FileStamps {
     let now = WATCHED.map(|name| {
         user_path(name)
             .and_then(|path| std::fs::metadata(path).ok())
-            .and_then(|metadata| metadata.modified().ok())
+            .and_then(|metadata| Some((metadata.modified().ok()?, metadata.len())))
     });
     // Capture the baseline before reloading, so an edit during that reload
     // remains visible on the next poll. Always reload when taking over a lost
@@ -2883,6 +2884,7 @@ mod tests {
 
     #[test]
     fn listing_a_word_never_joins_it_to_the_line_before() {
+        assert_eq!(appended_line("one\r\ntwo", "hostname"), "\r\nhostname\r\n");
         assert_eq!(appended_line("", "hostname"), "hostname\n");
         assert_eq!(appended_line("kubectl\n", "hostname"), "hostname\n");
         // A last line with no newline of its own gets one first, or both
@@ -3243,7 +3245,7 @@ impl RuleKind {
     }
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Ignored => "One word per line. Add words to protect them; remove words to allow correction.",
+            Self::Ignored => "One word per line. Add a word to skip spelling fixes for it. Remove it to allow spelling fixes again.",
             Self::Learned => "Saved exceptions, one word per line. Undo no longer adds exceptions. Remove a word to allow correction, or add one to protect it.",
             Self::Abbreviations => "One shortcut = expansion per line. Example: btw = by the way",
         }
@@ -3281,6 +3283,9 @@ impl RuleEditor {
     pub fn open(kind: RuleKind) -> Result<Self, String> {
         let path = user_path(kind.file()).ok_or("No configuration directory")?;
         let original = read_rules(&path)?;
+        if original.contains('\0') {
+            return Err("Word rules contain a NUL character. Remove it in a text editor before editing these rules here.".into());
+        }
         let text = if kind == RuleKind::Learned {
             let mut words: Vec<_> = parse_learned(&original)
                 .into_iter()
@@ -3303,6 +3308,9 @@ impl RuleEditor {
         // Validate before touching either disk or the live tables. Existing
         // file parsers remain forgiving of hand-written files.
         for (index, line) in self.text.lines().enumerate() {
+            if line.contains('\0') {
+                return Err(format!("Line {}: remove the NUL character", index + 1));
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
@@ -3404,6 +3412,18 @@ mod rule_editor_tests {
         reload_user_files();
         assert!(ignored("recieve"));
         assert_eq!(expand("btw").as_deref(), Some("by the way"));
+
+        let stamps = poll_once(None);
+        let modified = std::fs::metadata(&ignore).unwrap().modified().unwrap();
+        std::fs::write(&ignore, "recieve\nadditional\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&ignore)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        poll_once(Some(stamps));
+        assert!(ignored("additional"));
 
         for path in [&ignore, &abbrev] {
             std::fs::write(path, [0xff]).unwrap();
@@ -3516,7 +3536,14 @@ mod rule_editor_tests {
         assert!(editor.save().unwrap_err().contains("Line 1"));
         assert!(ignored("שלום"));
 
+        let path = user_path("abbrev.txt").unwrap();
+        std::fs::write(&path, "# broken\0comment\nkeep = this rule\n").unwrap();
+        assert!(RuleEditor::open(RuleKind::Abbreviations).is_err());
+        std::fs::remove_file(&path).unwrap();
         let mut editor = RuleEditor::open(RuleKind::Abbreviations).unwrap();
+        editor.text = "# broken\0comment".into();
+        assert!(editor.save().is_err());
+        assert!(!path.exists());
         editor.text = "btw = by the way\nshalom = שלום עולם\nsig\tname = title\n".into();
         editor.save().unwrap();
         assert_eq!(abbreviation("btw").as_deref(), Some("by the way"));

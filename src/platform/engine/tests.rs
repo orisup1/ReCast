@@ -6563,6 +6563,16 @@ fn typing_correction_undo_and_interrupted_replacements() {
         s.type_text(&format!("{token} "));
         s.pending();
         s.finish();
+        let history = s.engine.control.history();
+        assert_eq!(history[0].from, token);
+        assert_eq!(history[0].ignore_status(), Some(("recieve", false)));
+        crate::complete::set_word_ignored("recieve", true).unwrap();
+        let repeated = Session::new();
+        repeated.type_text(&format!("{token} "));
+        assert!(!repeated.engine.lock().is_replacing);
+        assert_eq!(repeated.text(), format!("{token} "));
+        assert_eq!(history[0].ignore_status(), Some(("recieve", true)));
+        crate::complete::set_word_ignored("recieve", false).unwrap();
         s.undo();
         s.pending();
         s.finish();
@@ -6588,6 +6598,11 @@ fn typing_correction_undo_and_interrupted_replacements() {
     s.pending();
     s.finish();
     assert_eq!(s.text(), "hello world ");
+    let history = s.engine.control.history();
+    assert_eq!(history[0].ignore_status(), None);
+    crate::complete::set_word_ignored("zzconvert", true).unwrap();
+    assert_eq!(history[0].ignore_status(), Some(("zzconvert", true)));
+    crate::complete::set_word_ignored("zzconvert", false).unwrap();
     s.tap(Simulated::CTRL_LEFT);
     s.tap(Simulated::CTRL_LEFT);
     s.pending();

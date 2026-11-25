@@ -190,22 +190,6 @@ pub(crate) fn reviewed_repair(word: &str, dict: Dict) -> Option<String> {
     None
 }
 
-/// An unranked derivative needs an attested dictionary stem. Discount its
-/// frequency evidence instead of borrowing the stem's full rank.
-pub(super) fn derived_rank(word: &str, dict: Dict, freq: Freq) -> Option<u32> {
-    if word.len() < 8 || !dict.contains(word) || freq.rank(word).is_some() {
-        return None;
-    }
-    ["mis", "un", "re", "dis", "non", "over", "under"]
-        .iter()
-        .filter_map(|prefix| word.strip_prefix(prefix))
-        .filter(|stem| stem.len() >= 4 && dict.contains(stem))
-        .filter(|stem| reviewed_repair(stem, dict).is_none())
-        .filter_map(|stem| freq.rank(stem).filter(|rank| *rank <= 10_000))
-        .map(|rank| rank.saturating_mul(4).max(10_000))
-        .min()
-}
-
 fn technical() -> Dict {
     Dict::new(include_str!(concat!(env!("OUT_DIR"), "/en_tech.blob")))
 }

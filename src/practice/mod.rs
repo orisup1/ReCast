@@ -64,7 +64,7 @@ pub fn feedback(control: &AppControl) -> String {
         completion_instruction(&config)
     );
     let step = match stage {
-        0 if crate::complete::ignored("akuo") || crate::complete::learned("akuo") || crate::complete::suppressed("akuo") => "The practice word akuo is ignored. Allow it in your word lists before trying this exercise; practice will not change your exceptions.",
+        0 if crate::complete::suppressed("akuo") => "An earlier undo paused corrections for akuo in this session. Reopen ReCast to try this exercise.",
         0 => "Try step 1. If nothing changes, check the status below and enable both keyboards.",
         1 if config.action_shortcut == "none" && config.undo_shortcut == "none" => "Enable a shortcut in Settings to practice conversion.",
         1 => &undo_step,

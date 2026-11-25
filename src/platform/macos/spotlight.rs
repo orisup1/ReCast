@@ -393,7 +393,7 @@ fn post_key_pairs<T>(
     mut valid: impl FnMut() -> bool,
     mut post: impl FnMut(&[T]),
 ) -> Option<()> {
-    for pair in events.chunks_exact(2) {
+    for pair in events.as_chunks::<2>().0 {
         if !valid() {
             return None;
         }

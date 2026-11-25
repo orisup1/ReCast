@@ -33,7 +33,17 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+
+// Settings windows and the tray share one file and one live configuration.
+static SETTINGS_EDIT: Mutex<()> = Mutex::new(());
+
+pub(crate) fn line_ending(text: &str) -> &'static str {
+    match text.split_once('\n') {
+        Some((first, _)) if first.ends_with('\r') => "\r\n",
+        _ => "\n",
+    }
+}
 
 /// Where the file lives. `None` when the OS has no config directory at all,
 /// which is also how "there is no file" is spelled — neither is an error.
@@ -67,6 +77,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         "correction_shortcut" if crate::config::valid_completion_shortcut(value) => (),
         _ => return Err("Invalid setting value".into()),
     }
+    let _edit = crate::types::lock_forgiving(&SETTINGS_EDIT);
     let mut candidate = crate::config::Config::global().as_ref().clone();
     match key {
         "undo_shortcut" => candidate.undo_shortcut = value.into(),
@@ -127,21 +138,44 @@ fn save_values(path: &std::path::Path, values: &[(&str, &str)]) -> std::io::Resu
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e),
     };
+    let newline = line_ending(&previous);
+    let mut written = vec![false; values.len()];
     let mut text = String::new();
     for line in previous.split_inclusive('\n') {
-        if !line.split_once('=').is_some_and(|(k, _)| {
+        let matching = line.split_once('=').and_then(|(key, rhs)| {
             values
                 .iter()
-                .any(|(key, _)| k.trim().eq_ignore_ascii_case(key))
-        }) {
+                .position(|(name, _)| key.trim().eq_ignore_ascii_case(name))
+                .map(|index| (index, rhs))
+        });
+        let Some((index, rhs)) = matching else {
             text.push_str(line);
+            continue;
+        };
+        let old_value = without_inline_comment(rhs);
+        let comment = rhs[old_value.len()..].trim_end_matches(['\r', '\n']);
+        if !written[index] {
+            let (key, value) = values[index];
+            text.push_str(&format!("{key} = \"{value}\""));
+            if !comment.is_empty() {
+                text.push(' ');
+            }
+            written[index] = true;
+        } else if comment.is_empty() {
+            continue;
+        }
+        text.push_str(comment);
+        if line.ends_with('\n') {
+            text.push_str(line_ending(line));
         }
     }
-    if !text.is_empty() && !text.ends_with('\n') {
-        text.push('\n');
-    }
-    for (key, value) in values {
-        text.push_str(&format!("{key} = \"{value}\"\n"));
+    for ((key, value), written) in values.iter().zip(written) {
+        if !written {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push_str(newline);
+            }
+            text.push_str(&format!("{key} = \"{value}\"{newline}"));
+        }
     }
     write_atomic(path, &text)
 }
@@ -197,6 +231,7 @@ pub fn set_app_mode(
             return Err(format!("{key} controls application modes. Remove the override and relaunch to change them here."));
         }
     }
+    let _edit = crate::types::lock_forgiving(&SETTINGS_EDIT);
     let id = id.trim().to_lowercase();
     let mut excluded = crate::types::lock_forgiving(&control.excluded_apps).clone();
     let mut layout = crate::types::lock_forgiving(&control.layout_only_apps).clone();
@@ -696,6 +731,24 @@ mod tests {
         );
         assert_eq!(load_file(&path).settings["spell"], "false");
         assert!(crate::config::Config::global().spell_enabled);
+        let barrier = &std::sync::Barrier::new(2);
+        std::thread::scope(|writers| {
+            for id in ["Reader", "Writer"] {
+                let control = &control;
+                writers.spawn(move || {
+                    barrier.wait();
+                    set_app_mode(control, id, AppMode::Off).unwrap();
+                });
+            }
+        });
+        let saved = load_file(&path);
+        for id in ["reader", "writer"] {
+            assert_eq!(control.app_mode(Some(id)), Some(AppMode::Off));
+            assert!(
+                crate::config::parse_excluded_apps(&saved.settings["exclude_apps"])
+                    .contains(&id.to_string())
+            );
+        }
         std::fs::remove_file(path).unwrap();
     }
 
@@ -974,6 +1027,9 @@ mod tests {
                 .count(),
             1
         );
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .starts_with("spell = \"true\"\r\n"));
         assert_eq!(load_file(&path).settings["complete"], "true");
         std::fs::remove_file(path).unwrap();
     }
@@ -985,14 +1041,14 @@ mod tests {
         let path = dir.join("config.toml");
         std::fs::write(
             &path,
-            "# My settings\nspell = true\nSPELL = true\nexclude_apps = \"Code.exe\"",
+            "# My settings\nspell = true # keep this note\nSPELL = true # second note\nexclude_apps = \"Code.exe\"",
         )
         .unwrap();
         save_value(&path, "spell", "false").unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
             text,
-            "# My settings\nexclude_apps = \"Code.exe\"\nspell = \"false\"\n"
+            "# My settings\nspell = \"false\" # keep this note\n# second note\nexclude_apps = \"Code.exe\""
         );
         save_value(&path, "exclude_apps", "Code.exe, Terminal.exe").unwrap();
         assert_eq!(

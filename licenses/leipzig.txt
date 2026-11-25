@@ -1,0 +1,27 @@
+Phrase and intent statistics from the Leipzig Corpora Collection
+
+Publisher: Wortschatz Leipzig, a project of Leipzig University, the Saxon
+Academy of Sciences and Humanities in Leipzig (SAW Leipzig), and the Institute
+for Applied Informatics (InfAI).
+https://wortschatz-leipzig.de/en
+
+Source archives:
+English News 2020, 10,000 sentences (eng_news_2020_10K)
+https://downloads.wortschatz-leipzig.de/corpora/eng_news_2020_10K.tar.gz
+Hebrew News 2020, 10,000 sentences (heb_news_2020_10K)
+https://downloads.wortschatz-leipzig.de/corpora/heb_news_2020_10K.tar.gz
+
+ReCast tokenizes and filters these samples, then derives phrase counts,
+phrase weights, and n-gram counts. ReCast distributes the resulting statistics
+in src/phrase_counts.tsv and src/intent_counts.tsv.
+
+The collection's authors identify downloadable textual data as Creative
+Commons Attribution (CC BY) in their CMLC 2014 presentation (slide 16).
+https://corpora.ids-mannheim.de/CMLC2-slides/CMLC-2014_Goldhahn_etal.pdf
+Publisher terms of usage: https://wortschatz-leipzig.de/en/usage
+
+Reference: Dirk Goldhahn, Thomas Eckart, and Uwe Quasthoff (2012). Building
+Large Monolingual Dictionaries at the Leipzig Corpora Collection: From 100
+to 200 Languages. Proceedings of the Eighth International Conference on
+Language Resources and Evaluation (LREC 2012), pages 759–765.
+https://aclanthology.org/L12-1154/

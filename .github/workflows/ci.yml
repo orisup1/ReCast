@@ -8,6 +8,12 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      skip_release:
+        description: "Release artifacts will be built and tested by the caller"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -28,7 +34,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: ubuntu-latest, name: Linux }
+          - { os: ubuntu-24.04, name: Linux }
           - { os: macos-latest, name: macOS }
           - { os: windows-latest, name: Windows }
 
@@ -80,7 +86,9 @@ jobs:
 
       # Also check code compiled only in the release profile.
       - name: Build (release)
+        if: '!inputs.skip_release'
         run: cargo build --locked --release
 
       - name: Release CLI smoke test
+        if: '!inputs.skip_release'
         run: cargo test --locked --release --test cli

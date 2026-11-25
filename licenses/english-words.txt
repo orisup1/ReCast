@@ -1,0 +1,13 @@
+English dictionary base from dwyl/english-words
+
+Source: words_alpha.txt in dwyl/english-words. The source project credits
+Infochimps for the underlying list and includes additional provenance in its
+README and Moby credits file.
+https://github.com/dwyl/english-words/tree/8179fe68775df3f553ef19520db065228e65d1d3
+
+The source project distributes words_alpha.txt under the Unlicense.
+https://github.com/dwyl/english-words/blob/8179fe68775df3f553ef19520db065228e65d1d3/LICENSE.md
+https://unlicense.org/
+
+ReCast incorporated this list into en_dict.txt. Later changes include entry
+removals and separate additions credited in the SCOWL and ESDB notices.
