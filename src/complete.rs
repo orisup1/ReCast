@@ -3676,6 +3676,29 @@ mod rule_editor_tests {
         assert!(editor.save().unwrap_err().contains("changed since opening"));
         assert!(learned("keyboad"));
 
+        // Protect the text seen by the user from spelling in either layout.
+        let preview = |word| {
+            crate::explain::preview(word, Language::Hebrew, None)
+                .unwrap()
+                .0
+        };
+        let typo = "רקבןקהק";
+        let exact = "רקבקןהק";
+        assert_eq!(preview(typo), "receive");
+        set_word_ignored(typo, true).unwrap();
+        assert_eq!(preview(typo), typo);
+        set_word_ignored(typo, false).unwrap();
+        set_word_ignored(exact, true).unwrap();
+        assert_eq!(
+            preview(exact),
+            "receive",
+            "plain layout correction remains eligible"
+        );
+        let mut editor = RuleEditor::open(RuleKind::Learned).unwrap();
+        editor.text.push_str(&format!("\n{typo}"));
+        editor.save().unwrap();
+        assert_eq!(preview(typo), typo);
+
         // A failed write must leave the live table unchanged.
         let mut editor = RuleEditor::open(RuleKind::Ignored).unwrap();
         let temp = user_path("ignore.txt")

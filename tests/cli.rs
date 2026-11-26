@@ -251,7 +251,9 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
     )
     .unwrap();
     let mut held = HeldChild(
-        Command::new(&binary)
+        Command::new("sh")
+            .args(["-c", "trap '' TERM; exec \"$@\"", "recast-test"])
+            .arg(&binary)
             .arg("--status")
             .env("HOME", &dir)
             .env("XDG_CONFIG_HOME", &dir)
@@ -296,6 +298,29 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
         std::fs::read_to_string(&frequency).unwrap(),
         "retainedprivateword\t7\n"
     );
+    assert!(held.0.try_wait().unwrap().is_none());
+    let cache = if cfg!(target_os = "macos") {
+        dir.join("Library/Caches/recast")
+    } else {
+        dir.join("recast")
+    };
+    std::fs::create_dir_all(&cache).unwrap();
+    let pidfile = cache.join("pid");
+    let pid_record = format!("{}\n", held.0.id());
+    std::fs::write(&pidfile, &pid_record).unwrap();
+    let stop = Command::new(&binary)
+        .arg("--stop")
+        .env("HOME", &dir)
+        .env("XDG_CACHE_HOME", &dir)
+        .output()
+        .unwrap();
+    assert!(
+        !stop.status.success(),
+        "a stop request must not report success while its peer is still running"
+    );
+    let error = String::from_utf8_lossy(&stop.stderr);
+    assert!(error.contains("is still running"), "{error}");
+    assert_eq!(std::fs::read_to_string(&pidfile).unwrap(), pid_record);
     assert!(held.0.try_wait().unwrap().is_none());
     drop(held);
     drop(writer);

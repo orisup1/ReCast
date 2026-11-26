@@ -12,6 +12,29 @@ import unittest
 
 @unittest.skipUnless(shutil.which("make"), "make is not installed")
 class BuildOrderingTests(unittest.TestCase):
+    def test_install_keeps_previous_binary_if_copy_fails(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            binary = root / "target/release/recast"
+            binary.parent.mkdir(parents=True)
+            binary.write_text("candidate binary\n")
+            installed = root / "installed/bin/recast"
+            installed.parent.mkdir(parents=True)
+            installed.write_text("working binary\n")
+            fail_copy = root / "fail-copy"
+            fail_copy.write_text('#!/bin/sh\nprintf "partial" > "$4"\nexit 1\n')
+            fail_copy.chmod(0o755)
+
+            result = subprocess.run(
+                ["make", "-f", str(makefile), "install", "SRC=", "PREFIX=installed", "INSTALL=./fail-copy"],
+                cwd=root, capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(installed.read_text(), "working binary\n")
+            self.assertEqual(list(installed.parent.iterdir()), [installed])
+
     def test_service_paths_survive_spaces_and_special_characters(self):
         makefile = Path(__file__).resolve().parents[1] / "Makefile"
         with tempfile.TemporaryDirectory() as directory:

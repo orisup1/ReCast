@@ -1691,6 +1691,12 @@ fn plan_spelling(
     } else {
         he.word
     };
+    if crate::complete::ignored(visible) || crate::complete::learned(visible) {
+        details.push_str(
+            "\nSpelling skipped: the visible word is an ignored word or a learned undo exception.",
+        );
+        return SpellingDecision::silent(None);
+    }
     let assess_english = |context| {
         if case == Case::Upper {
             crate::spell::Assessment::unchanged(
@@ -1700,7 +1706,9 @@ fn plan_spelling(
             crate::spell::Assessment::unchanged(
                 "Internal capitals suggest a name or identifier; skipped whole-word English spelling.",
             )
-        } else if crate::complete::ignored(en.word) || crate::complete::learned(en.word) {
+        } else if current == Language::Hebrew
+            && (crate::complete::ignored(en.word) || crate::complete::learned(en.word))
+        {
             crate::spell::Assessment::unchanged(
                 "Spelling skipped: the English reading is an ignored word or a learned undo exception.",
             )
@@ -1717,8 +1725,6 @@ fn plan_spelling(
         || (case != Case::Upper
             && !valid_loose(en.word, Language::English, en_dict, he_dict)
             && en_freq.rank(en.word).is_none_or(|rank| rank > 20_000)
-            && !crate::complete::ignored(en.word)
-            && !crate::complete::learned(en.word)
             && en.full.chars().count() == he.full.chars().count());
     // Preserve punctuation that was actually typed in English. A period key can
     // represent the Hebrew letter ץ; it must not silently become part of a repair.

@@ -419,7 +419,7 @@ fn key_from_code(code: u16) -> Key {
         33 => Key::LeftBracket,
         34 => Key::KeyI,
         35 => Key::KeyP,
-        36 => Key::Return,
+        36 | 76 => Key::Return,
         37 => Key::KeyL,
         38 => Key::KeyJ,
         39 => Key::Quote,
@@ -478,6 +478,16 @@ static CTX: OnceLock<Arc<Engine<Mac>>> = OnceLock::new();
 fn navigation_keycodes_reset_text() {
     for code in [114, 115, 116, 117, 119, 121, 123, 124, 125, 126] {
         assert!(textkeys::is_reset(key_from_code(code)), "keycode {code}");
+    }
+}
+
+#[test]
+fn return_and_keypad_enter_share_submission_semantics() {
+    for code in [36, 76] {
+        let key = key_from_code(code);
+        assert!(Mac::is_terminator(key), "keycode {code}");
+        assert!(Mac::is_line_break(key), "keycode {code}");
+        assert!(!preview_acceptance_key(key, 0), "keycode {code}");
     }
 }
 

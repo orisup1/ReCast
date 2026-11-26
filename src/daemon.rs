@@ -229,7 +229,7 @@ pub fn forget_pidfile(pid: u32) {
 #[derive(Debug, PartialEq)]
 #[allow(dead_code)]
 pub enum Stopped {
-    /// A live daemon was asked to stop, directly or through its supervisor.
+    /// The listener exited after a stop request.
     Signalled(u32),
     /// The pidfile named a process that is gone; the stale file was removed.
     Stale,
@@ -324,8 +324,7 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
     }
     #[cfg(target_os = "macos")]
     if stop_launch_agent(pid)? {
-        forget_pidfile(pid);
-        return Ok(Stopped::Signalled(pid));
+        return confirm_stopped(pid);
     }
     // SIGTERM directly. This used to fork and exec `/bin/kill` — a whole
     // process, a PATH lookup and a wait, to make one syscall we can make here.
@@ -333,10 +332,7 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
     // shell was in use, and reported success whether or not the signal landed,
     // because it never looked at the exit status.
     match signal::kill(Pid::from_raw(pid as i32), Signal::SIGTERM) {
-        Ok(()) => {
-            forget_pidfile(pid);
-            Ok(Stopped::Signalled(pid))
-        }
+        Ok(()) => confirm_stopped(pid),
         // The identity check above passed, so the process was ours a moment
         // ago; ESRCH here means it exited in between. Nothing to stop, and the
         // pidfile is now stale.
@@ -348,6 +344,18 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
             "could not signal pid {pid}: {e}"
         ))),
     }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn confirm_stopped(pid: u32) -> std::io::Result<Stopped> {
+    if !crate::instance::wait_until_stopped(pid) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("ReCast (pid {pid}) is still running after the stop request"),
+        ));
+    }
+    forget_pidfile(pid);
+    Ok(Stopped::Signalled(pid))
 }
 
 /// Windows runs ReCast in the foreground under the per-user `Run` key and

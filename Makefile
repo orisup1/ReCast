@@ -119,7 +119,15 @@ rebuild: clean
 # what cwd it is launched from.
 install: $(BIN_SRC)
 	@mkdir -p "$$BINDIR"
-	$(INSTALL) -m 755 "$(BIN_SRC)" "$$BIN_DST"
+	@set -e; \
+	  if [ -d "$$BIN_DST" ]; then \
+	    echo "Cannot replace directory $$BIN_DST with the executable." >&2; exit 1; \
+	  fi; \
+	  staged=$$(mktemp "$$BINDIR/.recast-install.XXXXXXXX"); \
+	  trap 'rm -f "$$staged"' EXIT; \
+	  trap 'exit 1' HUP INT TERM; \
+	  $(INSTALL) -m 755 "$(BIN_SRC)" "$$staged"; \
+	  mv -f "$$staged" "$$BIN_DST"
 	@echo
 	@echo "Installed for $(OS_NAME):"
 	@echo "  $$BIN_DST"

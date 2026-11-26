@@ -56,6 +56,11 @@ pub fn running_pids() -> Vec<u32> {
     imp::peers()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn wait_until_stopped(pid: u32) -> bool {
+    wait_for_exit(&[pid], GRACE).is_empty()
+}
+
 /// What happened to one previously-running instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
