@@ -20,7 +20,7 @@
 //!   run of it (see `Freq::for_each_with_prefix`) and ranking them is a short
 //!   walk using a small embedded prefix index, with no allocation per rejected
 //!   candidate.
-//! * [`expand`] — abbreviations the user wrote down themselves in
+//! * [`longest_abbreviation`] — abbreviations the user wrote down themselves in
 //!   `<config>/recast/abbrev.txt`, expanded when the word is finished — or
 //!   offered as the first completion, since a rule the user wrote by hand
 //!   beats anything inferred from a corpus.
@@ -181,11 +181,11 @@ fn phrase_boost(previous: &str, word: &str) -> f64 {
 }
 
 #[derive(Default)]
-struct Ranking<'a> {
-    context: Option<&'a PhraseContext>,
-    offset: usize,
-    exclude: Option<&'a str>,
-    all: bool,
+pub(crate) struct Ranking<'a> {
+    pub context: Option<&'a PhraseContext>,
+    pub offset: usize,
+    pub exclude: Option<&'a str>,
+    pub all: bool,
 }
 
 /// Frequency and retained personal evidence estimate likelihood. Each prefix edit
@@ -216,6 +216,7 @@ pub fn completions(prefix: &str, dict: Dict, freq: Freq) -> Vec<String> {
     completions_in_context(prefix, dict, freq, None)
 }
 
+#[cfg(test)]
 pub(crate) fn completions_in_context(
     prefix: &str,
     dict: Dict,
@@ -227,6 +228,7 @@ pub(crate) fn completions_in_context(
 
 /// Every eligible offer, for a caller that pages through choices on repeated requests.
 /// The first page uses exactly the same ranking as the bounded completion API.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn all_completions_in_context(
     prefix: &str,
     dict: Dict,
@@ -236,6 +238,7 @@ pub(crate) fn all_completions_in_context(
     completions_for_request(prefix, dict, freq, context, true)
 }
 
+#[cfg(test)]
 fn completions_for_request(
     prefix: &str,
     dict: Dict,
@@ -243,33 +246,40 @@ fn completions_for_request(
     context: Option<&PhraseContext>,
     all: bool,
 ) -> Vec<String> {
+    let expansion = expand(prefix);
+    let words = completion_words_for_request(
+        prefix,
+        dict,
+        freq,
+        Ranking {
+            context,
+            offset: usize::from(expansion.is_some()),
+            exclude: expansion.as_deref(),
+            all,
+        },
+    );
+    expansion.into_iter().chain(words).collect()
+}
+
+pub(crate) fn completion_words_for_request(
+    prefix: &str,
+    dict: Dict,
+    freq: Freq,
+    ranking: Ranking<'_>,
+) -> Vec<String> {
     let cfg = Config::global();
     if !cfg.complete_enabled {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(MAX_CANDIDATES + 1);
-    // An abbreviation is a rule the user wrote by hand — it outranks every
-    // guess, exactly as it does when the word is finished (see `plan`).
-    if let Some(text) = abbreviation(prefix) {
-        out.push(text);
-    }
-    for word in completions_from(
+    completions_from(
         prefix,
         dict,
         freq,
         cfg.complete_min_len,
         cfg.complete_max_rank,
         &saved_words(),
-        Ranking {
-            context,
-            offset: out.len(),
-            exclude: out.first().map(String::as_str),
-            all,
-        },
-    ) {
-        out.push(word);
-    }
-    out
+        ranking,
+    )
 }
 
 /// Core of [`completions`] with the tuning knobs passed in, so tests don't
@@ -881,6 +891,7 @@ fn edited_prefixes(prefix: &str, english: bool) -> HashSet<String> {
 ///
 /// Matching is case-insensitive on the key; the expansion is reproduced exactly
 /// as written, and the caller re-applies the capitalization the user typed.
+#[cfg(test)]
 pub fn expand(word: &str) -> Option<String> {
     if !Config::global().complete_enabled || word.is_empty() {
         return None;
@@ -888,7 +899,27 @@ pub fn expand(word: &str) -> Option<String> {
     abbreviation(word)
 }
 
+/// Match the longest configured key before the token's trailing punctuation.
+pub(crate) fn longest_abbreviation(text: &str, minimum_end: usize) -> Option<(usize, String)> {
+    if !Config::global().complete_enabled {
+        return None;
+    }
+    let table = abbreviations().lock().ok()?;
+    if table.is_empty() {
+        return None;
+    }
+    std::iter::once(text.len())
+        .chain(text.char_indices().rev().map(|(index, _)| index))
+        .take_while(|&end| end >= minimum_end)
+        .find_map(|end| {
+            table
+                .get(&text[..end].to_lowercase())
+                .map(|expansion| (end, expansion.clone()))
+        })
+}
+
 /// The expansion the user defined for `key`, if any.
+#[cfg(test)]
 fn abbreviation(key: &str) -> Option<String> {
     abbreviations()
         .lock()
@@ -1229,7 +1260,7 @@ fn read_user_file(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Re-read `abbrev.txt` and `ignore.txt` from disk.
+/// Re-read abbreviations, ignored words, and saved exceptions from disk.
 ///
 /// The session's undo list is deliberately left alone: those are words the user
 /// took back with a gesture minutes ago, and a reload is a statement about the
@@ -1253,6 +1284,11 @@ pub fn reload_user_files() {
     if let Ok(mut list) = ignore_list().lock() {
         if let Some(text) = read("ignore.txt") {
             *list = parse_ignore_list(&text);
+        }
+    }
+    if let Ok(mut words) = learned_words().lock() {
+        if let Some(text) = read(LEARNED_FILE) {
+            *words = parse_learned(&text);
         }
     }
 }
@@ -1316,14 +1352,14 @@ pub fn list_counts() -> (usize, usize, usize) {
 }
 
 /// How often the user's list files are checked for edits, where they have to be
-/// checked at all. Slow enough to be cheap (two `stat`s), fast enough that
+/// checked at all. Slow enough to be cheap, fast enough that
 /// adding an abbreviation and typing it feels like the same action.
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The files this watches, and the only ones the user is meant to edit.
-const WATCHED: [&str; 2] = ["abbrev.txt", "ignore.txt"];
+const WATCHED: [&str; 3] = ["abbrev.txt", "ignore.txt", LEARNED_FILE];
 
-/// Watch `abbrev.txt` and `ignore.txt` for edits and reload them in place.
+/// Watch user word rule files and reload them in place.
 ///
 /// Reading these once at startup made the files a restart away from taking
 /// effect, which for `abbrev.txt` is most of the cost of using it at all: an
@@ -1342,7 +1378,9 @@ pub fn spawn_watcher() {
     // lists still load once at startup and the tray's "Reload lists" still
     // works. Only the automatic pickup is lost.
     if spawned.is_err() {
-        eprintln!("Could not start the list watcher — edits to abbrev.txt and ignore.txt will need a reload.");
+        eprintln!(
+            "Could not start the list watcher. Reload lists to apply changes to word rule files."
+        );
     }
 }
 
@@ -1441,7 +1479,7 @@ fn watch_once(inotify: &nix::sys::inotify::Inotify) -> nix::Result<WatchEvent> {
 ///
 /// macOS and Windows both have an equivalent — FSEvents and
 /// `ReadDirectoryChangesW` — but each is a chunk of FFI, and the thing being
-/// saved is two `stat`s every couple of seconds on files that are almost always
+/// saved is three `stat`s every couple of seconds on files that are almost always
 /// absent. That is not the same trade as on Linux, where the daemon is expected
 /// to run for weeks and this was the only thing keeping it from being fully
 /// idle.
@@ -3407,10 +3445,13 @@ mod rule_editor_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let ignore = dir.join("ignore.txt");
         let abbrev = dir.join("abbrev.txt");
+        let learned_path = dir.join(LEARNED_FILE);
         std::fs::write(&ignore, "\u{feff}recieve\r\n").unwrap();
         std::fs::write(&abbrev, "\u{feff}btw = by the way\r\n").unwrap();
+        std::fs::write(&learned_path, "\u{feff}recieve\t2\r\n").unwrap();
         reload_user_files();
         assert!(ignored("recieve"));
+        assert!(learned("recieve"));
         assert_eq!(expand("btw").as_deref(), Some("by the way"));
 
         let stamps = poll_once(None);
@@ -3425,7 +3466,13 @@ mod rule_editor_tests {
         poll_once(Some(stamps));
         assert!(ignored("additional"));
 
-        for path in [&ignore, &abbrev] {
+        let stamps = poll_once(None);
+        std::fs::write(&learned_path, "recieve\t2\nhostname\t3\n").unwrap();
+        poll_once(Some(stamps));
+        assert!(learned("hostname"));
+        suppress("recieve");
+
+        for path in [&ignore, &abbrev, &learned_path] {
             std::fs::write(path, [0xff]).unwrap();
         }
         reload_user_files();
@@ -3434,11 +3481,15 @@ mod rule_editor_tests {
             "an unreadable file must retain word protections"
         );
         assert_eq!(expand("btw").as_deref(), Some("by the way"));
+        assert!(learned("recieve"));
 
         std::fs::write(&ignore, "keybord\n").unwrap();
         std::fs::write(&abbrev, "btw = back to work\n").unwrap();
+        std::fs::write(&learned_path, "keybord\t3\noldword\t1\n").unwrap();
         reload_user_files();
         assert!(!ignored("recieve") && ignored("keybord"));
+        assert!(!learned("recieve") && learned("keybord") && !learned("oldword"));
+        assert!(suppressed("recieve"));
         assert_eq!(expand("btw").as_deref(), Some("back to work"));
         #[cfg(unix)]
         {
@@ -3453,8 +3504,10 @@ mod rule_editor_tests {
         }
         std::fs::remove_file(ignore).unwrap();
         std::fs::remove_file(abbrev).unwrap();
+        std::fs::remove_file(learned_path).unwrap();
         reload_user_files();
         assert!(!ignored("keybord"));
+        assert!(!learned("keybord"));
         assert_eq!(expand("btw"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -3549,6 +3602,45 @@ mod rule_editor_tests {
         assert_eq!(abbreviation("btw").as_deref(), Some("by the way"));
         assert_eq!(abbreviation("shalom").as_deref(), Some("שלום עולם"));
         assert_eq!(abbreviation("sig").as_deref(), Some("name = title"));
+        editor.text.push_str(
+            "zzpunct = fallback\nzzpunct. = exact\n++ = plus\n(++) = pair\nnode = node.js\n",
+        );
+        editor.save().unwrap();
+        use crate::dictionary::{all_completion_candidates, Dict};
+        use crate::types::Language;
+        for (typed, expected) in [
+            ("zzpunct.!", "exact!"),
+            ("(++)", "pair"),
+            ("[zzpunct.!]", "[exact!]"),
+            ("'zzpunct.'!", "'exact'!"),
+            ("('zzpunct.')?!", "('exact')?!"),
+        ] {
+            let keys: Vec<_> = typed.chars().collect();
+            assert_eq!(
+                all_completion_candidates(
+                    &keys,
+                    Some,
+                    |_| false,
+                    Dict::new(""),
+                    Some(Language::English),
+                    None
+                ),
+                [expected],
+                "{typed}"
+            );
+        }
+        set_word_ignored("node.js", true).unwrap();
+        assert_eq!(
+            all_completion_candidates(
+                &['n', 'o', 'd', 'e', '.'],
+                Some,
+                |_| false,
+                Dict::new(""),
+                Some(Language::English),
+                None,
+            ),
+            ["node.js.", "node.js"],
+        );
         editor.text = "broken line".into();
         assert!(editor.save().is_err());
         assert_eq!(abbreviation("btw").as_deref(), Some("by the way"));

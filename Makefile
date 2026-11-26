@@ -109,7 +109,7 @@ $(BIN_SRC): $(SRC)
 	$(CARGO) build --release --target-dir target
 
 clean:
-	$(CARGO) clean --target-dir target
+	$(CARGO) clean --release --target-dir target
 
 rebuild: clean
 	$(MAKE) build
@@ -304,7 +304,7 @@ help:
 	@echo
 	@echo "Targets:"
 	@echo "  build              cargo build --release (default)"
-	@echo "  clean              cargo clean"
+	@echo "  clean              remove Cargo release build output"
 	@echo "  rebuild            clean + build"
 	@echo "  install            build + copy bin to \$$BINDIR"
 	@echo "  uninstall          remove installed bin"

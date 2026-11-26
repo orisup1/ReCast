@@ -62,7 +62,8 @@ pub(crate) fn read_user_text(path: &std::path::Path) -> std::io::Result<String> 
 
 /// Save a menu setting before applying it, so a failed save cannot look successful.
 pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> Result<(), String> {
-    if std::env::var_os(format!("RECAST_{}", key.to_uppercase())).is_some() {
+    let env_key = format!("RECAST_{}", key.to_uppercase());
+    if std::env::var_os(&env_key).is_some() {
         return Err(format!("{key} is controlled by an environment variable. Remove that override and relaunch to change it here."));
     }
     match key {
@@ -78,35 +79,57 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         _ => return Err("Invalid setting value".into()),
     }
     let _edit = crate::types::lock_forgiving(&SETTINGS_EDIT);
-    let mut candidate = crate::config::Config::global().as_ref().clone();
+    let live = crate::config::Config::global();
+    let mut candidate = live.as_ref().clone();
     match key {
+        "spell" => candidate.spell_enabled = parse_flag(value).unwrap(),
+        "complete" => candidate.complete_enabled = parse_flag(value).unwrap(),
+        "spell_dist" => candidate.spell_max_dist = value.trim().parse().unwrap(),
+        "prefer" => {
+            candidate.language_preference = crate::config::LanguagePreference::parse(value).unwrap()
+        }
+        "exclude_apps" => candidate.excluded_apps = crate::config::parse_excluded_apps(value),
+        "layout_only_apps" => {
+            candidate.layout_only_apps = crate::config::parse_excluded_apps(value)
+        }
+        "manual_only_apps" => {
+            candidate.manual_only_apps = crate::config::parse_excluded_apps(value)
+        }
         "undo_shortcut" => candidate.undo_shortcut = value.into(),
         "action_shortcut" => candidate.action_shortcut = value.into(),
         "completion_shortcut" => candidate.completion_shortcut = value.into(),
         "correction_shortcut" => candidate.correction_shortcut = value.into(),
-        _ => (),
+        _ => unreachable!(),
     }
     if candidate.shortcut_conflict() {
         return Err("Completion and correction must use different keys from each other, double-tap actions, and extra undo. Disable or move the conflicting shortcut first.".into());
     }
     let path = file_path().ok_or("No config directory available")?;
-    save_value(&path, key, value).map_err(|e| format!("Could not save settings: {e}"))?;
-    crate::config::Config::update_live(|cfg| match key {
-        "spell" => cfg.spell_enabled = parse_flag(value).unwrap(),
-        "complete" => cfg.complete_enabled = parse_flag(value).unwrap(),
-        "spell_dist" => cfg.spell_max_dist = value.trim().parse().unwrap(),
-        "prefer" => {
-            cfg.language_preference = crate::config::LanguagePreference::parse(value).unwrap()
+    if key.ends_with("_shortcut") {
+        let saved = load_file(&path);
+        if let Some(error) = saved.read_error {
+            return Err(format!("Could not read shortcuts: {error}"));
         }
-        "exclude_apps" => cfg.excluded_apps = crate::config::parse_excluded_apps(value),
-        "layout_only_apps" => cfg.layout_only_apps = crate::config::parse_excluded_apps(value),
-        "manual_only_apps" => cfg.manual_only_apps = crate::config::parse_excluded_apps(value),
-        "undo_shortcut" => cfg.undo_shortcut = value.into(),
-        "action_shortcut" => cfg.action_shortcut = value.into(),
-        "completion_shortcut" => cfg.completion_shortcut = value.into(),
-        "correction_shortcut" => cfg.correction_shortcut = value.into(),
-        _ => unreachable!(),
-    });
+        let get = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .or_else(|| saved.settings.get(&file_key(name)).cloned())
+        };
+        candidate.load_shortcuts(get);
+        if candidate.shortcuts() != live.shortcuts() {
+            return Err("Shortcuts changed in config.toml. Relaunch ReCast to load those changes before saving here.".into());
+        }
+        // Reload dependent shortcuts with the same conflict rules as startup.
+        candidate.load_shortcuts(|name| {
+            if name == env_key {
+                Some(value.into())
+            } else {
+                get(name)
+            }
+        });
+    }
+    save_value(&path, key, value).map_err(|e| format!("Could not save settings: {e}"))?;
+    crate::config::Config::update_live(|cfg| *cfg = candidate);
     if key == "exclude_apps" {
         *crate::types::lock_forgiving(&control.excluded_apps) =
             crate::config::parse_excluded_apps(value);
@@ -679,6 +702,55 @@ fn parse_flag(value: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_edits_apply_startup_conflict_resolution() {
+        const CHILD: &str = "RECAST_SHORTCUT_RELOAD_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings::tests::shortcut_edits_apply_startup_conflict_resolution",
+                ])
+                .env(CHILD, "1")
+                .env_remove("RECAST_UNDO_SHORTCUT")
+                .env_remove("RECAST_ACTION_SHORTCUT")
+                .env_remove("RECAST_COMPLETION_SHORTCUT")
+                .env_remove("RECAST_CORRECTION_SHORTCUT")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+
+        let path = file_path().unwrap();
+        save_value(&path, "completion_shortcut", "left_shift").unwrap();
+        let control = crate::types::AppControl::new_with_config(crate::config::Config::from_env());
+        assert_eq!(
+            crate::config::Config::global().correction_shortcut,
+            "right_shift"
+        );
+
+        set_live(&control, "completion_shortcut", "none").unwrap();
+        assert_eq!(crate::config::Config::global().completion_shortcut, "none");
+        assert_eq!(
+            crate::config::Config::global().correction_shortcut,
+            "left_shift"
+        );
+
+        save_value(&path, "correction_shortcut", "right_shift").unwrap();
+        assert!(set_live(&control, "action_shortcut", "left_ctrl").is_err());
+        assert_eq!(crate::config::Config::global().action_shortcut, "ctrl");
+        assert_eq!(
+            load_file(&path).settings["correction_shortcut"],
+            "right_shift"
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
 
     #[test]
     fn application_mode_changes_preserve_pending_external_edits() {

@@ -54,8 +54,8 @@ function Invoke-Build {
 }
 
 function Invoke-Clean {
-    Write-Step 'cargo clean --target-dir target'
-    & cargo clean --target-dir target
+    Write-Step 'cargo clean --release --target-dir target'
+    & cargo clean --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo clean failed (exit $LASTEXITCODE)" }
 }
 
@@ -70,7 +70,26 @@ function Invoke-Install {
     if (-not (Test-Path -LiteralPath $BinDir)) { New-Item -ItemType Directory -Path $BinDir | Out-Null }
 
     Write-Step "Installing to $BinDst"
-    Copy-Item -Force -LiteralPath $BinSrc -Destination $BinDst
+    $staged = Join-Path $BinDir ([IO.Path]::GetRandomFileName())
+    $backup = "$staged.previous"
+    try {
+        Copy-Item -LiteralPath $BinSrc -Destination $staged
+        if ([IO.File]::Exists($BinDst)) {
+            [IO.File]::Replace($staged, $BinDst, $backup)
+        } else {
+            [IO.File]::Move($staged, $BinDst)
+        }
+    } catch {
+        # Windows may move the old executable to the backup before replacement fails.
+        if ([IO.File]::Exists($backup)) {
+            try { [IO.File]::Move($backup, $BinDst) }
+            catch { throw "The previous executable remains at $backup. $($_.Exception.Message)" }
+        }
+        throw
+    } finally {
+        Remove-Item -Force -LiteralPath $staged -ErrorAction SilentlyContinue
+    }
+    Remove-Item -Force -LiteralPath $backup -ErrorAction SilentlyContinue
 
     Write-Host ""
     Write-Host "Installed:"
@@ -175,7 +194,7 @@ recast deploy.ps1 (Windows)
 
 Targets:
   build              cargo build --release
-  clean              cargo clean
+  clean              remove Cargo release build output
   rebuild            clean + build
   install            build + copy binary to -Prefix
   uninstall          remove installed bin

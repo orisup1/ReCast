@@ -289,13 +289,16 @@ jobs:
           source_archive="recast-$TAG-source.tar.gz"
           git archive --format=tar.gz --prefix="recast-$TAG/" \
             --output="dist/$source_archive" "$GITHUB_SHA"
+          hspell_archive=hspell-1.4-source-materials.tar.gz
+          bash scripts/package_hspell_sources.sh "dist/$hspell_archive"
           unzip -t dist/recast@orisupino.shell-extension.zip
           unzip -t dist/ReCast.app.zip
           test "$(dist/recastLinux --version)" = "recast ${TAG#v}"
           file dist/recastLinux dist/recastMac dist/ReCast.exe
           ls -lh dist
           (cd dist && sha256sum recastLinux recastMac ReCast.exe ReCast.app.zip \
-            recast@orisupino.shell-extension.zip LICENSES.txt "$source_archive" > SHA256SUMS)
+            recast@orisupino.shell-extension.zip LICENSES.txt "$source_archive" \
+            "$hspell_archive" > SHA256SUMS)
 
       - uses: actions/upload-artifact@v4
         with:

@@ -53,6 +53,25 @@ and fully offscreen controls without taking focus:
 cargo test native_form_erases_stale_pixels_and_moves_offscreen_controls
 ```
 
+## Upgrade and startup acceptance
+
+On each platform, start with v0.8.0 and disposable settings. Save a nondefault
+shortcut, an ignored word, and an abbreviation. Quit, replace the installed
+copy with the release candidate, and confirm those settings still work.
+Enable start at login, sign out and back in, and confirm one running listener.
+Disable start at login and confirm it stays off at the next login.
+
+On Linux and macOS, run `--status` from the portable download while the installed
+copy is running. Verify that it reports the installed process. On Linux,
+disconnect the last keyboard while leaving a mouse connected. Status should
+show keyboard capture unavailable and recover after reconnecting a keyboard.
+Start Linux ReCast separately with `--window` and `--gui`. From another terminal,
+run `recast --stop` and verify the interface closes and the listener exits.
+Check that the dashboard restores normal terminal input and display.
+With ReCast already running on Linux or Windows, run `recast --gui` with output
+redirected to a file. Verify that it reports the terminal requirement and that
+the original listener keeps running.
+
 ## Editing and replay acceptance
 
 Use disposable documents and default US/Hebrew layouts. Record the commit/build,

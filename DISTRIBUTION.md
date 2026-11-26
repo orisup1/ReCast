@@ -14,12 +14,15 @@ dictionary files.
 2. In GitHub, open **Actions > Binaries > Run workflow**. Select the candidate
    branch, leave **tag** empty to use `v<Cargo.toml version>`, and keep
    **Build only** enabled. An explicit tag must match the crate version.
-3. Download the `recast-<tag>-downloads` workflow artifact. Verify the checksums
-   and run the [native acceptance checks](tests/native-ui.md) on clean accounts
-   or machines. Cover first launch, correction, undo, completion, and start at
-   login on every platform. Record which OS versions and editors you tested.
+3. Download and extract the `recast-<tag>-downloads` workflow artifact. Verify
+   the checksums. GitHub's artifact ZIP strips executable permissions. Use
+   `chmod u+x recastLinux` on Linux or `chmod u+x recastMac` to test the macOS
+   command-line download. `ReCast.app.zip` preserves its own executable permissions.
+   Run the [native acceptance checks](tests/native-ui.md) on clean accounts or
+   machines. Cover first launch, correction, undo, completion, and start at login
+   on every platform. Record which OS versions and editors you tested.
 4. Configure the signing credentials below. Run Binaries from the candidate
-   commit with **Build only** disabled and **Publish as a draft** enabled.
+   commit with `build_only` disabled and `draft` enabled.
    An existing tag must point to that same commit. Review the draft notes,
    verify the final signed downloads on clean systems, and publish the draft.
    GitHub documents
@@ -28,13 +31,13 @@ dictionary files.
 An authenticated GitHub CLI can start a build-only run:
 
 ```sh
-gh workflow run binaries.yml --ref main
+gh workflow run binaries.yml --ref main -F build_only=true
 ```
 
-Use the candidate branch if it differs from `main`. Add
-`-F build_only=false -F draft=true` to create the draft. A same-commit draft
-rerun refreshes its downloads and preserves edited release notes. Published
-releases are locked against replacement by this workflow.
+Use the candidate branch if it differs from `main`. To create the draft, use
+`-F build_only=false -F draft=true` in place of `-F build_only=true`. A
+same-commit draft rerun refreshes its downloads and preserves edited release
+notes. Published releases are locked against replacement by this workflow.
 
 ## Bundled data
 
@@ -53,9 +56,11 @@ GPLv3 provision separately. [GNU AGPL v3](https://www.gnu.org/licenses/agpl-3.0.
 and [Creative Commons compatible licenses](https://creativecommons.org/compatible-licenses/).
 
 Keep the release's exact ReCast source archive available beside its binaries.
-Preserve the upstream Hspell generator sources and Debian packaging inputs
-identified in the Hspell notice. The source archive, dictionary notices, and
-recorded build inputs support review of the combined distribution.
+The workflow also packages the checksum-verified Hspell generator sources,
+Debian packaging inputs, and pinned LibreOffice dictionary files identified in
+the Hspell notice. To stage the same upstream materials locally, run
+`bash scripts/package_hspell_sources.sh target/hspell-1.4-source-materials.tar.gz`
+with a `target` directory present.
 
 ## Downloads and setup
 
@@ -67,6 +72,7 @@ recorded build inputs support review of the combined distribution.
 | `recastLinux` | Linux x86-64; executable download |
 | `recast@orisupino.shell-extension.zip` | GNOME Wayland live keyboard-layout integration |
 | `recast-<tag>-source.tar.gz` | Source archive from the commit used to build the binaries |
+| `hspell-1.4-source-materials.tar.gz` | Pinned Hebrew dictionary and upstream generator sources |
 | `LICENSES.txt` | Application and bundled dictionary notices; also inside the macOS app |
 | `SHA256SUMS` | Checksums for all downloads |
 

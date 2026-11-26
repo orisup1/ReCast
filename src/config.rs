@@ -162,7 +162,6 @@ impl Config {
     ///                   (default: disabled).
     /// RECAST_PREFER – balanced (default), english, or hebrew.
     pub fn from_env() -> Self {
-        let configured_correction = crate::settings::get("RECAST_CORRECTION_SHORTCUT");
         let mut config = Self {
             excluded_apps: parse_excluded_apps(
                 &crate::settings::get("RECAST_EXCLUDE_APPS").unwrap_or_default(),
@@ -173,20 +172,6 @@ impl Config {
             manual_only_apps: parse_excluded_apps(
                 &crate::settings::get("RECAST_MANUAL_ONLY_APPS").unwrap_or_default(),
             ),
-            undo_shortcut: crate::settings::get("RECAST_UNDO_SHORTCUT")
-                .filter(|value| valid_undo_shortcut(value))
-                .unwrap_or_else(|| "none".into()),
-            action_shortcut: crate::settings::get("RECAST_ACTION_SHORTCUT")
-                .filter(|value| valid_action_shortcut(value))
-                .unwrap_or_else(|| "ctrl".into()),
-            completion_shortcut: crate::settings::get("RECAST_COMPLETION_SHORTCUT")
-                .filter(|value| valid_completion_shortcut(value))
-                .unwrap_or_else(|| "right_shift".into()),
-            correction_shortcut: configured_correction
-                .as_deref()
-                .filter(|value| valid_completion_shortcut(value))
-                .unwrap_or("left_shift")
-                .into(),
             personal_enabled: crate::settings::flag("RECAST_PERSONAL", false),
             rule_stats_enabled: crate::settings::flag("RECAST_RULE_STATS", false),
             wayland_input_enabled: crate::settings::flag("RECAST_WAYLAND_INPUT", true),
@@ -203,15 +188,36 @@ impl Config {
             complete_enabled: crate::settings::flag("RECAST_COMPLETE", true),
             complete_min_len: env_num("RECAST_COMPLETE_MIN", DEFAULT_COMPLETE_MIN_LEN),
             complete_max_rank: env_num("RECAST_COMPLETE_RANK", DEFAULT_COMPLETE_MAX_RANK),
+            ..Self::default()
         };
+        config.load_shortcuts(crate::settings::get);
+        config
+    }
+
+    pub(crate) fn load_shortcuts(&mut self, get: impl Fn(&str) -> Option<String>) {
+        self.undo_shortcut = get("RECAST_UNDO_SHORTCUT")
+            .filter(|value| valid_undo_shortcut(value))
+            .unwrap_or_else(|| "none".into());
+        self.action_shortcut = get("RECAST_ACTION_SHORTCUT")
+            .filter(|value| valid_action_shortcut(value))
+            .unwrap_or_else(|| "ctrl".into());
+        self.completion_shortcut = get("RECAST_COMPLETION_SHORTCUT")
+            .filter(|value| valid_completion_shortcut(value))
+            .unwrap_or_else(|| "right_shift".into());
+        let configured_correction = get("RECAST_CORRECTION_SHORTCUT");
+        self.correction_shortcut = configured_correction
+            .as_deref()
+            .filter(|value| valid_completion_shortcut(value))
+            .unwrap_or("left_shift")
+            .into();
         // Keep the explicit action/undo bindings; disable ambiguous completion.
-        if config.completion_conflict() {
-            config.completion_shortcut = "none".into();
+        if self.completion_conflict() {
+            self.completion_shortcut = "none".into();
         }
-        if config.correction_conflict() {
-            config.correction_shortcut = if configured_correction.is_none()
-                && config.completion_shortcut != "right_shift"
-                && !config.tap_conflicts_action("right_shift")
+        if self.correction_conflict() {
+            self.correction_shortcut = if configured_correction.is_none()
+                && self.completion_shortcut != "right_shift"
+                && !self.tap_conflicts_action("right_shift")
             {
                 "right_shift"
             } else {
@@ -219,7 +225,15 @@ impl Config {
             }
             .into();
         }
-        config
+    }
+
+    pub(crate) fn shortcuts(&self) -> [&str; 4] {
+        [
+            &self.undo_shortcut,
+            &self.action_shortcut,
+            &self.completion_shortcut,
+            &self.correction_shortcut,
+        ]
     }
 }
 

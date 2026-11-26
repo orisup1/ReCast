@@ -5121,7 +5121,7 @@ fn automatic_search_cancels_unsafe_suffixes_and_preserves_finished_words() {
             "layout" => SIMULATED_LAYOUT.store(1, Ordering::SeqCst),
             "secure" => INPUT_ALLOWED.store(false, Ordering::SeqCst),
             "disabled" => {
-                s.engine.control.set_enabled(false);
+                let _ = s.engine.control.set_enabled(false);
             }
             _ => *lock_forgiving(&s.engine.control.excluded_apps) = vec!["editor".into()],
         }
@@ -5841,7 +5841,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
         if pause {
             s.engine.control.pause_for(Duration::from_secs(60));
         } else {
-            s.engine.control.set_enabled(false);
+            let _ = s.engine.control.set_enabled(false);
         }
         s.finish();
         assert_eq!(s.text(), "recieve ");
@@ -6615,7 +6615,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
     // A rule owns its punctuation; additional sentence punctuation survives.
     std::fs::write(
         &abbrev,
-        "zzpunct = fallback\nzzpunct. = exact\nc++ = c plus plus\n++ = plus\n() = pair\n(++) = wrapped\n",
+        "zzpunct = fallback\nzzpunct. = exact\nc++ = c plus plus\n++ = plus\n() = pair\n(++) = wrapped\n[aku] = local phrase\n",
     )
     .unwrap();
     crate::complete::reload_user_files();
@@ -6627,6 +6627,8 @@ fn typing_correction_undo_and_interrupted_replacements() {
         ("++", "plus", "++"),
         ("()", "pair", "()"),
         ("(++)", "wrapped", "(++)"),
+        ("'zzpunct.'!", "'exact'!", "zzpunct"),
+        ("[aku],!", "local phrase,!", "aku"),
     ] {
         crate::complete::unlist(protected);
         let s = Session::new();
@@ -6642,6 +6644,25 @@ fn typing_correction_undo_and_interrupted_replacements() {
         s.type_text(&format!("{typed} "));
         assert_eq!(s.text(), format!("{typed} {typed} "));
         assert!(!s.engine.lock().is_replacing);
+        crate::complete::unlist(protected);
+
+        let s = Session::new();
+        s.type_text(typed);
+        s.tap(Simulated::SHIFT_RIGHT);
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), expected);
+        assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), 0);
+        if typed == "[aku],!" {
+            let state = s.engine.lock();
+            let cycle = state.cycle.as_ref().unwrap();
+            assert!(cycle.candidate_langs.contains(&Language::Hebrew));
+        }
+        s.undo();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), typed);
+        assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), 0);
         crate::complete::unlist(protected);
     }
     std::fs::remove_file(&abbrev).unwrap();
@@ -6792,7 +6813,9 @@ fn typing_correction_undo_and_interrupted_replacements() {
             "focus" => {
                 FOCUS.store(2, Ordering::SeqCst);
             }
-            "disabled" => s.engine.control.set_enabled(false),
+            "disabled" => {
+                let _ = s.engine.control.set_enabled(false);
+            }
             "secure" => INPUT_ALLOWED.store(false, Ordering::SeqCst),
             _ => {}
         }
@@ -7717,7 +7740,9 @@ fn failed_preparation_keeps_queued_words_moving() {
             "enter" => s.type_while_checking("\n"),
             "focus" => FOCUS.store(2, Ordering::SeqCst),
             "secure" => INPUT_ALLOWED.store(false, Ordering::SeqCst),
-            "disabled" => s.engine.control.set_enabled(false),
+            "disabled" => {
+                let _ = s.engine.control.set_enabled(false);
+            }
             "excluded" => *lock_forgiving(&s.engine.control.excluded_apps) = vec!["editor".into()],
             _ => {}
         }
@@ -8046,7 +8071,9 @@ fn words_finished_during_replacement_correct_without_pausing() {
             "focus" => FOCUS.store(2, Ordering::SeqCst),
             "layout" => SIMULATED_LAYOUT.store(1, Ordering::SeqCst),
             "secure" => INPUT_ALLOWED.store(false, Ordering::SeqCst),
-            "disabled" => s.engine.control.set_enabled(false),
+            "disabled" => {
+                let _ = s.engine.control.set_enabled(false);
+            }
             _ => *lock_forgiving(&s.engine.control.excluded_apps) = vec!["editor".into()],
         }
         let expected = s.text();
@@ -8394,7 +8421,7 @@ fn rapid_finished_words_each_get_checked() {
             "layout" => SIMULATED_LAYOUT.store(1, Ordering::SeqCst),
             "secure" => INPUT_ALLOWED.store(false, Ordering::SeqCst),
             _ => {
-                s.engine.control.set_enabled(false);
+                let _ = s.engine.control.set_enabled(false);
             }
         }
         let expected = s.text();

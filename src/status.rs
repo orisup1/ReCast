@@ -437,7 +437,7 @@ mod tests {
                 report(&control, "Paused", Some("editor.exe"))
             })
             .unwrap();
-            control.set_enabled(false);
+            control.set_enabled(false).unwrap();
             control.listener_ready.store(false, Ordering::Relaxed);
             let (stream, _) = listener.accept().unwrap();
             respond(stream, &token, || {

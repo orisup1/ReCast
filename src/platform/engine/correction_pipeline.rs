@@ -124,23 +124,7 @@ fn retype_reading<P: Platform>(keys: &[Typed<P::Key>], layout: Language) -> Opti
 
 /// Undo exceptions use the same word boundaries as automatic correction.
 fn undo_word(text: &str, language: Language) -> Option<String> {
-    let (start, end) = crate::dictionary::frame_bounds_for_layout(text, language);
-    let mut word: String = text.chars().skip(start).take(end - start).collect();
-    let word_end = word
-        .char_indices()
-        .filter(|(_, c)| {
-            c.is_alphanumeric()
-                || (language == Language::Hebrew && crate::spell::hebrew::is_mark(*c))
-        })
-        .map(|(index, c)| index + c.len_utf8())
-        .next_back()
-        .unwrap_or(0);
-    // Punctuation-only rules may own their brackets, so protect their full key.
-    if word_end == 0 {
-        return non_empty(text.to_owned());
-    }
-    word.truncate(word_end);
-    non_empty(word)
+    non_empty(crate::dictionary::undo_word(text, language).to_owned())
 }
 
 impl<P: Platform> Engine<P> {
@@ -1011,8 +995,16 @@ impl<P: Platform> Engine<P> {
                     self.he_dict
                 };
                 let strong = dict.contains(&prefix)
-                    || crate::complete::expand(&prefix)
-                        .is_some_and(|word| P::retype_completion(&word, lang).is_some())
+                    || crate::dictionary::completion_abbreviation(&prefix, lang).is_some_and(
+                        |(key, expansion)| {
+                            let text = format!(
+                                "{}{expansion}{}",
+                                &prefix[..key.start],
+                                &prefix[key.end..]
+                            );
+                            P::retype_completion(&text, lang).is_some()
+                        },
+                    )
                     || candidates.iter().any(|word| {
                         crate::dictionary::completion_matches_prefix(&prefix, &word.to_lowercase())
                     });

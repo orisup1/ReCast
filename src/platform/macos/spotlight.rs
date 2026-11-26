@@ -150,19 +150,24 @@ fn same_range(a: CFRange, b: CFRange) -> bool {
     a.location == b.location && a.length == b.length
 }
 
+enum EditObservationError {
+    Unavailable,
+    TimedOut,
+}
+
 fn wait_for_edit(
     snapshot: &mut impl FnMut() -> Option<(String, CFRange)>,
     matches: impl Fn(&str, CFRange) -> bool,
-) -> Option<(String, CFRange)> {
+) -> Result<(String, CFRange), EditObservationError> {
     let start = std::time::Instant::now();
     let timing = crate::timing::injection();
     loop {
-        let (current, selection) = snapshot()?;
+        let (current, selection) = snapshot().ok_or(EditObservationError::Unavailable)?;
         if matches(&current, selection) {
-            return Some((current, selection));
+            return Ok((current, selection));
         }
         if start.elapsed() >= timing.held_release_timeout {
-            return None;
+            return Err(EditObservationError::TimedOut);
         }
         crate::timing::pause(timing.held_poll);
     }
@@ -176,6 +181,7 @@ fn confirm_edit(
     wait_for_edit(snapshot, |current, selection| {
         current == value && range.is_none_or(|range| same_range(selection, range))
     })
+    .ok()
     .map(|_| ())
 }
 
@@ -221,26 +227,28 @@ fn select_with_arrows(
     mut snapshot: impl FnMut() -> Option<(String, CFRange)>,
     mut arrow: impl FnMut(bool, bool) -> Option<()>,
 ) -> Option<bool> {
-    let started = std::time::Instant::now();
     let limit = crate::timing::injection().held_release_timeout;
     for right in [prefer_right, !prefer_right] {
+        let started = std::time::Instant::now();
         let mut current = caret;
         loop {
-            let observed = if started.elapsed() < limit {
-                arrow(right, true).and_then(|()| {
-                    wait_for_edit(&mut snapshot, |text, range| {
-                        text != value || !same_range(range, current)
-                    })
+            let observed = if started.elapsed() < limit && arrow(right, true).is_some() {
+                wait_for_edit(&mut snapshot, |text, range| {
+                    text != value || !same_range(range, current)
                 })
             } else {
-                None
+                Err(EditObservationError::Unavailable)
             };
-            let Some((text, next)) = observed else {
-                // An ignored arrow can leave the previously confirmed selection active.
-                if current.length > 0
+            let Ok((text, next)) = observed else {
+                if (current.length != 0 || matches!(observed, Err(EditObservationError::TimedOut)))
                     && snapshot()
                         .is_some_and(|(text, range)| text == value && same_range(range, current))
                 {
+                    // Retry the opposite direction only after the submitted
+                    // arrow's full observation period showed no movement.
+                    if current.length == 0 {
+                        break;
+                    }
                     arrow(!right, false)?;
                     confirm_edit(&mut snapshot, value, Some(caret))?;
                 }
@@ -315,7 +323,8 @@ fn replace_suffix(
                 && current
                     .get(start..end)
                     .is_some_and(|body| matches_typed(body, &typed))
-        })?;
+        })
+        .ok()?;
         suffix_range(&original, caret, expected)?
     };
     let mut units: Vec<_> = original.encode_utf16().collect();
@@ -351,7 +360,8 @@ fn replace_suffix(
                 && actual[..start] == units[..start]
                 && matches_typed(&actual[start..end], &units[start..end])
                 && actual[end..] == units[end..]
-        })?;
+        })
+        .ok()?;
         if !same_range(after, collapsed) {
             select(collapsed)?;
         }
@@ -616,7 +626,8 @@ fn confirm_spotlight_query(
     };
     let (value, range) = wait_for_edit(&mut snapshot, |value, range| {
         value == query || matches(value, range)
-    })?;
+    })
+    .ok()?;
     if matches(&value, range) {
         return Some(());
     }
@@ -629,7 +640,7 @@ fn confirm_spotlight_query(
         return None;
     }
     move_caret()?;
-    wait_for_edit(&mut snapshot, matches).map(|_| ())
+    wait_for_edit(&mut snapshot, matches).ok().map(|_| ())
 }
 
 pub(super) fn replace_spotlight_query(
@@ -1179,6 +1190,70 @@ mod suffix_edit_tests {
             assert_eq!(direction, Some(backwards_is_right));
             assert!(same_range(selection.get(), target));
         }
+    }
+
+    #[test]
+    fn read_only_range_retries_when_first_arrow_cannot_move_at_text_edge() {
+        let value = "Keep this sentence. שלום ";
+        let caret = CFRange {
+            location: value.encode_utf16().count() as isize,
+            length: 0,
+        };
+        let target = suffix_range(value, caret, "שלום ").unwrap();
+        let selection = Cell::new(caret);
+        let mut arrows = Vec::new();
+        let direction = select_with_arrows(
+            value,
+            caret,
+            target,
+            true,
+            || Some((value.to_owned(), selection.get())),
+            |right, shift| {
+                assert!(shift);
+                arrows.push(right);
+                if !right {
+                    let range = selection.get();
+                    selection.set(CFRange {
+                        location: range.location - 1,
+                        length: range.length + 1,
+                    });
+                }
+                Some(())
+            },
+        );
+        assert_eq!(direction, Some(false));
+        assert!(same_range(selection.get(), target));
+        assert_eq!(arrows, [true, false, false, false, false, false]);
+    }
+
+    #[test]
+    fn read_only_range_stops_after_unreadable_arrow_result() {
+        let value = "שלום ";
+        let caret = CFRange {
+            location: value.encode_utf16().count() as isize,
+            length: 0,
+        };
+        let target = suffix_range(value, caret, value).unwrap();
+        let mut snapshot_unavailable = true;
+        let mut arrows = Vec::new();
+        assert!(select_with_arrows(
+            value,
+            caret,
+            target,
+            true,
+            || {
+                if std::mem::take(&mut snapshot_unavailable) {
+                    return None;
+                }
+                Some((value.to_owned(), caret))
+            },
+            |right, shift| {
+                arrows.push((right, shift));
+                Some(())
+            },
+        )
+        .is_none());
+        assert_eq!(arrows, [(true, true)]);
     }
 
     #[test]

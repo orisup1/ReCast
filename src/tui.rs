@@ -29,6 +29,14 @@ use ratatui::{
 /// offers, so the two UIs mean the same thing by the word.
 const PAUSE_LENGTH: Duration = Duration::from_secs(30 * 60);
 
+#[cfg(target_os = "linux")]
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+extern "C" fn request_stop(_: nix::libc::c_int) {
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Uptime as something readable at a glance. A raw second count is the one
 /// number here nobody can use: "Uptime: 419213 s" answers the question with
 /// arithmetic homework.
@@ -55,6 +63,17 @@ fn correction_line(c: &Correction) -> String {
 }
 
 pub fn run_tui(control: Arc<AppControl>) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal};
+        // Let --stop run terminal cleanup instead of leaving raw mode active.
+        let action = SigAction::new(
+            SigHandler::Handler(request_stop),
+            SaFlags::SA_RESTART,
+            SigSet::empty(),
+        );
+        unsafe { signal::sigaction(Signal::SIGTERM, &action)? };
+    }
     // Setup terminal
     let mut stdout = io::stdout();
     enable_raw_mode()?;
@@ -79,6 +98,10 @@ pub fn run_tui(control: Arc<AppControl>) -> std::io::Result<()> {
 
 fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Result<()> {
     loop {
+        #[cfg(target_os = "linux")]
+        if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         terminal.draw(|f| ui(f, &app))?;
         if crossterm::event::poll(Duration::from_millis(100))? {
             if let Some(key) = command_key(crossterm::event::read()?) {
@@ -98,7 +121,7 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
                     // The one switch: layout, spelling and completion together.
                     KeyCode::Char('e') | KeyCode::Char(' ') => {
                         let enabled = !app.control.is_switched_on();
-                        app.control.set_enabled(enabled);
+                        app.settings_error = app.control.set_enabled(enabled).err();
                     }
                     // Pause for a while, or end a pause already running.
                     KeyCode::Char('p') => {

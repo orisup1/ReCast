@@ -1219,16 +1219,13 @@ fn plan_candidate(
             en
         };
         // Longest configured key wins; only unconsumed sentence punctuation remains.
-        let text = std::iter::once(reading.full.len())
-            .chain(reading.full.char_indices().rev().map(|(index, _)| index))
-            .take_while(|&end| end >= reading.word.len())
-            .find_map(|end| {
-                crate::complete::expand(&reading.full[..end])
-                    .map(|text| format!("{text}{}", &reading.full[end..]))
-            });
-        if let Some(text) = text {
+        if let Some((end, expansion)) =
+            crate::complete::longest_abbreviation(reading.full, reading.word.len())
+        {
             details.push_str("\nApplied the configured abbreviation before inferred corrections.");
-            return PlanningResult::accepted(Plan::Expand { text });
+            return PlanningResult::accepted(Plan::Expand {
+                text: format!("{expansion}{}", &reading.full[end..]),
+            });
         }
     }
     if current == Some(Language::English) {
@@ -2110,18 +2107,24 @@ pub(crate) fn check_and_correct_in_context<K: Copy>(
             })
             .collect()
     });
-    if visible.as_deref().is_some_and(crate::complete::suppressed) {
-        return Outcome {
-            reason: "Protected by an undo exception",
-            details: "The complete visible token was previously restored by undo; wrapper fallback must not reconsider its contents.".into(),
-            rule: None, fix: None, lang: None,
-            abstain: None,
-        };
-    }
     let (start, end) = visible
         .as_deref()
         .map(|text| frame_bounds_for_layout(text, current.unwrap()))
         .unwrap_or((0, keys.len()));
+    if visible.as_deref().is_some_and(|text| {
+        crate::complete::suppressed(text)
+            || (start != 0 && crate::complete::suppressed(undo_word(text, current.unwrap())))
+    }) {
+        return Outcome {
+            reason: "Protected by an undo exception",
+            details: "The visible token or its wrapped word was previously restored by undo."
+                .into(),
+            rule: None,
+            fix: None,
+            lang: None,
+            abstain: None,
+        };
+    }
     if start != 0 {
         // A quote can be a letter in the other layout (Hebrew apostrophe is
         // the English W key). Preserve confident whole-token decisions first.
@@ -2218,8 +2221,12 @@ pub(crate) fn frame_bounds(text: &str) -> (usize, usize) {
         c => c,
     };
     let closing: Vec<_> = chars[..start].iter().rev().map(|&c| close(c)).collect();
-    let end = if chars[start..].ends_with(&closing) {
-        chars.len() - closing.len()
+    let wrapper_end = chars
+        .iter()
+        .rposition(|c| !matches!(c, '.' | ',' | '!' | '?' | ':' | ';'))
+        .map_or(start, |index| index + 1);
+    let end = if chars[start..wrapper_end].ends_with(&closing) {
+        wrapper_end - closing.len()
     } else {
         chars.len()
     };
@@ -2236,6 +2243,17 @@ pub(crate) fn frame_bounds_for_layout(text: &str, lang: Language) -> (usize, usi
     } else {
         (start, end)
     }
+}
+
+/// Undo exceptions use the automatic word boundaries, including wrappers.
+pub(crate) fn undo_word(text: &str, language: Language) -> &str {
+    let (start, end) = frame_bounds_for_layout(text, language);
+    let word = &text[byte_at_char(text, start)..byte_at_char(text, end)];
+    let last_letter = word.char_indices().rfind(|(_, c)| {
+        c.is_alphanumeric() || (language == Language::Hebrew && crate::spell::hebrew::is_mark(*c))
+    });
+    // Punctuation-only rules may own their brackets, so protect their full key.
+    last_letter.map_or(text, |(index, c)| &word[..index + c.len_utf8()])
 }
 
 pub(crate) fn completion_matches_prefix(prefix: &str, offer: &str) -> bool {
@@ -2261,6 +2279,32 @@ pub(crate) fn trim_sentence_punctuation(body: &str, language: Language) -> &str 
         matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '}')
             || (c == '"' && language == Language::English)
     })
+}
+
+/// A completion rule can cover the whole token or the word inside wrappers.
+pub(crate) fn completion_abbreviation(
+    token: &str,
+    language: Language,
+) -> Option<(std::ops::Range<usize>, String)> {
+    let lookup = |text: &str| {
+        crate::complete::longest_abbreviation(text, trim_sentence_punctuation(text, language).len())
+    };
+    if let Some((end, expansion)) = lookup(token) {
+        return Some((0..end, expansion));
+    }
+    let (start, end) = frame_bounds_for_layout(token, language);
+    if start == 0 {
+        return None;
+    }
+    let start = byte_at_char(token, start);
+    let (matched, expansion) = lookup(&token[start..byte_at_char(token, end)])?;
+    Some((start..start + matched, expansion))
+}
+
+fn byte_at_char(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map_or(text.len(), |(byte, _)| byte)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2797,7 +2841,10 @@ fn completion_offers<K: Copy>(
     context: Option<&crate::complete::PhraseContext>,
     all: bool,
 ) -> Vec<String> {
-    if keys.is_empty() || current.is_none() {
+    let Some(current) = current else {
+        return Vec::new();
+    };
+    if keys.is_empty() || !Config::global().complete_enabled {
         return Vec::new();
     }
     let mut prefix = String::with_capacity(keys.len());
@@ -2812,36 +2859,47 @@ fn completion_offers<K: Copy>(
             return Vec::new();
         }
     }
-    let freq = if current == Some(Language::Hebrew) {
+    let freq = if current == Language::Hebrew {
         he_freq()
     } else {
         en_freq()
     };
-    let (start, end) = frame_bounds_for_layout(&prefix, current.unwrap());
-    let head: String = prefix.chars().take(start).collect();
-    let tail: String = prefix.chars().skip(end).collect();
-    let body: String = prefix.chars().skip(start).take(end - start).collect();
+    let abbreviation = completion_abbreviation(&prefix, current);
+    let (start, end) = frame_bounds_for_layout(&prefix, current);
+    let (start, end) = (byte_at_char(&prefix, start), byte_at_char(&prefix, end));
+    let (head, body, tail) = (&prefix[..start], &prefix[start..end], &prefix[end..]);
     let complete = |word: &str| {
-        if all {
-            crate::complete::all_completions_in_context(word, dict, freq, context)
-        } else {
-            crate::complete::completions_in_context(word, dict, freq, context)
-        }
+        // A rule's punctuation belongs to that rule. Dictionary and saved-word
+        // candidates still start from the full literal prefix.
+        let exclude = abbreviation
+            .as_ref()
+            .filter(|(key, _)| key.start == start && key.end == start + word.len())
+            .map(|(_, expansion)| expansion.as_str());
+        crate::complete::completion_words_for_request(
+            word,
+            dict,
+            freq,
+            crate::complete::Ranking {
+                context,
+                offset: usize::from(abbreviation.is_some()),
+                exclude,
+                all,
+            },
+        )
     };
     // A saved identifier such as node.js may own its trailing dot.
-    let mut word = body.as_str();
+    let mut word = body;
     let mut words = complete(word);
     if words.is_empty() {
-        let trimmed = trim_sentence_punctuation(&body, current.unwrap());
+        let trimmed = trim_sentence_punctuation(body, current);
         if trimmed != word {
             word = trimmed;
             words = complete(word);
         }
     }
     let punctuation = &body[word.len()..];
-    if crate::complete::expand(word).is_none() && !words.iter().any(|offer| offer.starts_with(word))
-    {
-        let suggestions = if current == Some(Language::Hebrew) {
+    if abbreviation.is_none() && !words.iter().any(|offer| offer.starts_with(word)) {
+        let suggestions = if current == Language::Hebrew {
             crate::spell::hebrew::suggestions(word, dict, freq, context)
         } else {
             crate::spell::suggestions(word, dict, freq, context)
@@ -2867,15 +2925,24 @@ fn completion_offers<K: Copy>(
             words.join(" | ")
         );
     }
-    let case = if current == Some(Language::Hebrew) {
+    let case = if current == Language::Hebrew {
         Case::Lower
     } else {
         Case::of(&shifted)
     };
-    words
+    let expansion = abbreviation.map(|(key, text)| {
+        format!(
+            "{}{}{}",
+            &prefix[..key.start],
+            case.apply(&text),
+            &prefix[key.end..]
+        )
+    });
+    let offers = words
         .into_iter()
-        .map(|w| format!("{head}{}{punctuation}{tail}", case.apply(&w)))
-        .collect()
+        .map(|word| format!("{head}{}{punctuation}{tail}", case.apply(&word)))
+        .filter(|word| expansion.as_ref() != Some(word));
+    expansion.iter().cloned().chain(offers).collect()
 }
 
 /// Offer spelling alternatives only when the user requests correction. Unlike

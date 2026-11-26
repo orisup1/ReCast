@@ -11,6 +11,7 @@ struct App {
     last_app: Option<(String, String)>,
     last_app_check: std::time::Instant,
     error: Option<String>,
+    toggle_error: Option<String>,
     history_error: Option<String>,
     show_shortcuts: bool,
     rule_editor: Option<crate::complete::RuleEditor>,
@@ -171,12 +172,15 @@ impl eframe::App for App {
                 );
                 let response = ui.add(checkbox);
                 if response.changed() {
-                    self.control.set_enabled(enabled);
+                    self.toggle_error = self.control.set_enabled(enabled).err();
                 }
                 response.on_hover_ui(|ui| {
                     ui.label("Layout switching, spelling and completion — the one switch for all three");
                 });
                 ui.small("Turning this off keeps correction disabled after restarting ReCast.");
+                if let Some(error) = &self.toggle_error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
 
                 ui.group(|ui| {
                 ui.label("Pause correction");
@@ -435,6 +439,7 @@ pub fn run(control: Arc<AppControl>) -> Result<(), eframe::Error> {
                 last_app: None,
                 last_app_check: std::time::Instant::now(),
                 error: None,
+                toggle_error: None,
                 history_error: None,
                 show_shortcuts: false,
                 rule_editor: None,

@@ -2,6 +2,65 @@ use std::process::Command;
 
 #[cfg(unix)]
 #[test]
+fn cli_rejects_non_unicode_arguments_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let result = Command::new(env!("CARGO_BIN_EXE_recast"))
+        .arg("--explain")
+        .arg(OsStr::from_bytes(&[0xff]))
+        .args(["--layout", "en"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must be valid Unicode"));
+}
+
+#[cfg(unix)]
+#[test]
+fn file_commands_reject_extra_options_before_changing_files() {
+    let binary = isolated_binary("file-options");
+    let dir = binary.parent().unwrap();
+    let config_dir = if cfg!(target_os = "macos") {
+        dir.join("Library/Application Support/recast")
+    } else {
+        dir.join("recast")
+    };
+    let personal = config_dir.join("personal/profile.txt");
+    std::fs::create_dir_all(personal.parent().unwrap()).unwrap();
+    std::fs::write(&personal, "keep this fixture\n").unwrap();
+
+    for command in ["--write-config", "--clear-personal-data"] {
+        let result = Command::new(&binary)
+            .args([command, "--unknown-check"])
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("without other options"));
+    }
+    assert!(!config_dir.join("config.toml").exists());
+    assert_eq!(
+        std::fs::read_to_string(&personal).unwrap(),
+        "keep this fixture\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn dashboard_rejects_redirected_output_before_starting() {
+    let binary = isolated_binary("dashboard-terminal");
+    let dir = binary.parent().unwrap();
+    let result = Command::new(&binary).arg("--gui").output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("requires an interactive terminal"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn stop_reports_pidfile_read_errors() {
     let binary = isolated_binary("stop-errors");
     let dir = std::env::temp_dir().join(format!("recast-stop-errors-{}", std::process::id()));

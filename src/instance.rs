@@ -76,12 +76,8 @@ pub enum Outcome {
 ///
 /// An empty result is the ordinary case — nothing else was running.
 ///
-/// Called before the platform's startup rather than after, so the old instance
-/// has already released its devices by the time the new one goes looking for
-/// them. The cost is that a startup which then fails its own preflight leaves
-/// nothing running at all; the alternative — checking first, killing second —
-/// costs a full device enumeration while a duplicate is still injecting, which
-/// is the failure this module exists to prevent.
+/// Called after startup preflight and before opening a second listener, so
+/// only the existing copy can correct text during the checks.
 pub fn replace_running() -> Vec<(u32, Outcome)> {
     let others = imp::peers();
     if others.is_empty() {
@@ -150,12 +146,7 @@ fn wait_for_exit(pids: &[u32], grace: Duration) -> Vec<u32> {
     }
 }
 
-/// Drop the daemon pidfile if it named the instance just stopped.
-///
-/// Only Linux and macOS write one, and a new instance that goes on to run a TUI
-/// or a control window never overwrites it, so without this the file would
-/// outlive its process and `--status` would keep reporting an instance that is
-/// not there.
+/// Drop the Linux or macOS pidfile if it named the instance just stopped.
 fn forget_pidfile(pid: u32) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     crate::daemon::forget_pidfile(pid);
@@ -174,9 +165,8 @@ mod imp {
 
     /// Every other live process that is this program, run by this user.
     ///
-    /// `/proc` rather than the pidfile, because the pidfile only ever describes
-    /// the daemon — an instance running a TUI or a control window writes none,
-    /// and those are exactly the duplicates a user creates by accident.
+    /// Scan `/proc` to find every copy, including releases that recorded no PID
+    /// when launched with a control window or terminal dashboard.
     ///
     pub fn peers() -> Vec<u32> {
         let me = std::process::id();

@@ -365,7 +365,9 @@ pub fn run(control: Arc<AppControl>) {
                     crate::notify::notify("Settings unchanged", &error);
                 }
             } else if event.id == *toggle_item.id() {
-                control.set_enabled(!control.is_switched_on());
+                if let Err(error) = control.set_enabled(!control.is_switched_on()) {
+                    crate::notify::notify("Correction switch not saved", &error);
+                }
             } else if event.id == *app_pause_item.id() {
                 if control.paused_app().is_some() {
                     control.resume_app();
@@ -379,7 +381,9 @@ pub fn run(control: Arc<AppControl>) {
                     control.pause_for(PAUSE_LENGTH);
                 }
             } else if event.id == *recovery_item.id() && !control.is_switched_on() {
-                control.set_enabled(true);
+                if let Err(error) = control.set_enabled(true) {
+                    crate::notify::notify("Correction switch not saved", &error);
+                }
             } else if event.id == *recovery_item.id()
                 && (control.pause_remaining().is_some() || control.paused_app().is_some())
             {

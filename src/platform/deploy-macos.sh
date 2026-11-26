@@ -74,15 +74,29 @@ $SUDO xattr -dr com.apple.quarantine "$STAGED_BUNDLE" 2>/dev/null || true
 $SUDO test -x "$STAGED_BUNDLE/Contents/MacOS/recast"
 $SUDO codesign --verify --deep --strict "$STAGED_BUNDLE"
 
-# A running copy holds its own executable open, and TCC keeps bookkeeping for a
-# live process. Stop it before the files move under it. `quit` first because
-# ReCast is an LSUIElement with no window to close politely otherwise; the
-# pkill is for the case where it is wedged or was never registered.
-if pgrep -f "$INSTALL_DIR/$APP_NAME" >/dev/null 2>&1; then
+# TCC tracks the live process, so confirm the installed copy has exited before
+# replacing its bundle. Match the executable file even for relative launches.
+installed_processes() {
+    lsof -nPt -a -d txt "$@" -- "$DEST_BUNDLE/Contents/MacOS/recast" 2>/dev/null
+}
+if installed_processes >/dev/null; then
     echo "==> Stopping the running ReCast"
-    osascript -e 'quit app "ReCast"' >/dev/null 2>&1 || true
+    osascript -e 'on run argv' -e 'with timeout of 2 seconds' \
+        -e 'tell application (item 1 of argv) to quit' \
+        -e 'end timeout' -e 'end run' "$DEST_BUNDLE" >/dev/null 2>&1 || true
     sleep 1
-    pkill -f "$INSTALL_DIR/$APP_NAME" >/dev/null 2>&1 || true
+    if pids=$(installed_processes); then
+        while IFS= read -r pid; do
+            if installed_processes -p "$pid" >/dev/null; then
+                kill "$pid" 2>/dev/null || true
+            fi
+        done <<< "$pids"
+        sleep 1
+    fi
+    if installed_processes >/dev/null; then
+        echo "ReCast is still running. Quit $DEST_BUNDLE before retrying." >&2
+        exit 1
+    fi
 fi
 
 echo "==> Installing to $DEST_BUNDLE"

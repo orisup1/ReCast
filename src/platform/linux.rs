@@ -5,7 +5,11 @@ use crate::keymap::{
     evkey_to_hebrew_char,
 };
 use crate::types::{AppControl, Language};
-use evdev::{uinput::VirtualDevice, AttributeSet, Device, EventSummary, KeyCode, LedCode};
+use evdev::{
+    raw_stream::{self, RawDevice},
+    uinput::VirtualDevice,
+    AttributeSet, EventSummary, InputEvent, KeyCode, LedCode, SynchronizationCode,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
@@ -34,15 +38,14 @@ enum InjectionRoute {
     Wayland { source: Language, target: Language },
 }
 
-/// Injection must not freeze a suffix halfway through a fetched evdev batch.
-struct InputBatchGuard<'a>(&'a AtomicUsize);
-impl<'a> InputBatchGuard<'a> {
-    fn new(pending: &'a AtomicUsize) -> Self {
-        pending.fetch_add(1, Ordering::AcqRel);
-        Self(pending)
+struct InputActivityGuard<'a>(&'a AtomicUsize);
+impl<'a> InputActivityGuard<'a> {
+    fn new(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(active)
     }
 }
-impl Drop for InputBatchGuard<'_> {
+impl Drop for InputActivityGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
     }
@@ -435,34 +438,24 @@ impl Platform for Linux {
 /// reset the in-progress word buffer (parity with the macOS / Windows
 /// `ButtonPress` handler). Its own injector is skipped.
 ///
-/// A device the user has no permission to read is not returned at all —
-/// `evdev::enumerate` cannot open it, so it never reaches the filter. That is
-/// what makes an empty result the signal for "not in the `input` group"
-/// rather than "no keyboard attached".
-fn input_device_paths() -> Vec<std::path::PathBuf> {
-    evdev::enumerate()
-        .filter_map(|(path, dev)| {
-            if dev.name() == Some("recast-injector") {
-                return None;
-            }
-            let keys = dev.supported_keys();
-            let is_keyboard = keys.is_some_and(|k| k.contains(KeyCode::KEY_A));
-            let is_mouse = keys.is_some_and(|k| k.contains(KeyCode::BTN_LEFT));
-            (is_keyboard || is_mouse).then_some(path)
-        })
-        .collect()
+/// Enumeration only returns devices that evdev can open.
+fn input_devices() -> impl Iterator<Item = (PathBuf, RawDevice)> {
+    raw_stream::enumerate().filter(|(_, dev)| {
+        dev.name() != Some("recast-injector")
+            && (is_keyboard(dev)
+                || dev
+                    .supported_keys()
+                    .is_some_and(|k| k.contains(KeyCode::BTN_LEFT)))
+    })
 }
 
-/// Everything that has to be true before the process detaches from the
-/// terminal, checked while there is still a terminal to complain to.
-///
-/// `start` daemonizes by default, and daemonizing redirects stdout and stderr
-/// to `/dev/null` (see `daemon::daemonize`). Both failures below are raised
-/// *after* that point by `run`, which meant the overwhelmingly common first-run
-/// problem — a user who is not in the `input` group — produced no output at
-/// all: the shell prompt came straight back, the exit status was 0, and
-/// nothing was ever corrected. The messages existed; nobody could read them.
-fn preflight() -> Result<(), String> {
+fn is_keyboard(dev: &RawDevice) -> bool {
+    dev.supported_keys()
+        .is_some_and(|k| k.contains(KeyCode::KEY_A))
+}
+
+/// Check device access before replacing another copy or detaching from the terminal.
+pub fn preflight() -> Result<(), String> {
     // Injection. `builder()` is what opens `/dev/uinput`, so calling it is the
     // permission check; it is dropped again without `build()`, which means no
     // virtual device is registered — and no device-added event is sent to the
@@ -479,10 +472,11 @@ fn preflight() -> Result<(), String> {
     }
 
     // Capture.
-    if input_device_paths().is_empty() {
+    if !input_devices().any(|(_, dev)| is_keyboard(&dev)) {
         return Err(
-            "No readable input devices — ReCast cannot see what you type.\n\
-             Hint: sudo usermod -aG input $USER, then log out and back in."
+            "No readable keyboard — ReCast cannot see what you type.\n\
+             Connect a keyboard and check that your user can read it.\n\
+             To join the input group, run sudo usermod -aG input $USER, then log out and back in."
                 .to_string(),
         );
     }
@@ -502,19 +496,19 @@ pub fn start(
     with_window: bool,
     with_foreground: bool,
 ) {
-    // Before any of the three paths below, because two of them take the
-    // terminal away: the daemon closes it, the TUI draws over it.
-    if let Err(problem) = preflight() {
-        eprintln!("{problem}");
-        std::process::exit(1);
-    }
-
     // Under systemd (Type=simple), keep the PID the service manager tracks.
     // Fork before starting workers; otherwise their threads disappear and
     // their locks may remain held forever in the child.
     let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
     if !with_window && !with_gui && !with_foreground && !under_systemd {
         crate::daemon::daemonize();
+    }
+    // The stop command targets the listener regardless of its interface.
+    if let Err(e) = crate::daemon::write_pidfile() {
+        eprintln!("Failed to write pidfile: {e}");
+        if !with_window && !with_gui {
+            std::process::exit(1);
+        }
     }
     super::start_background_tasks(&control);
 
@@ -539,10 +533,6 @@ pub fn start(
             eprintln!("TUI error: {e}");
         }
         return;
-    }
-    if let Err(e) = crate::daemon::write_pidfile() {
-        eprintln!("Failed to write pidfile: {e}");
-        std::process::exit(1);
     }
     run(en, he, control);
 
@@ -601,15 +591,18 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
     let _ = crate::layout::desktop::focus();
     let engine = Engine::<Linux>::new(en_dict, he_dict, control, injector);
     let mut readers = HashMap::new();
+    let active_keyboards = Arc::new(AtomicUsize::new(0));
     // Reopened devices get new identities, distinct from any retiring reader.
     let mut next_device = 0usize;
     loop {
-        refresh_readers(&mut readers, input_device_paths(), |path_clone| {
+        let paths = input_devices().map(|(path, _)| path).collect();
+        refresh_readers(&mut readers, paths, |path_clone| {
             let device = next_device;
             next_device = next_device.wrapping_add(1);
             let engine = Arc::clone(&engine);
+            let active_keyboards = Arc::clone(&active_keyboards);
             thread::spawn(move || {
-                let mut dev = match Device::open(&path_clone) {
+                let mut dev = match RawDevice::open(&path_clone) {
                     Ok(d) => d,
                     Err(e) => {
                         eprintln!("Could not open {path_clone:?}: {e}");
@@ -666,12 +659,16 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
                 // Retry transient failures, but retire disconnected readers at once.
                 const GIVE_UP_AFTER: u32 = 10;
                 let mut failures = 0u32;
+                let _keyboard =
+                    is_keyboard(&dev).then(|| InputActivityGuard::new(&active_keyboards));
+                let mut events = Vec::new();
+                let mut capture_guard = None;
 
                 loop {
-                    let events = match dev.fetch_events() {
+                    match dev.fetch_events() {
                         Ok(ev) => {
                             failures = 0;
-                            ev.collect::<Vec<_>>()
+                            events.extend(ev);
                         }
                         Err(e) => {
                             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -687,19 +684,17 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
                             thread::sleep(Duration::from_millis(500));
                             continue;
                         }
-                    };
+                    }
 
-                    let _batch = events
-                        .iter()
-                        .any(|event| {
-                            // Releases cannot add to the visible suffix. In
-                            // particular, an unrelated key-up must not interrupt
-                            // a replay that has already started deleting.
-                            (event.event_type() == evdev::EventType::KEY && event.value() != 0)
-                                || event.event_type() == evdev::EventType::LED
-                        })
-                        .then(|| InputBatchGuard::new(&engine.injector.capturing));
-                    for event in events {
+                    update_capture_guard(&engine.injector.capturing, &mut capture_guard, &events);
+                    let Some(complete) = completed_capture_events(&events) else {
+                        // Reopening drops the damaged stream and seeds physical state
+                        // without interpreting synchronization events as typed text.
+                        engine.forget_everything();
+                        eprintln!("Dropped input events on {path_clone:?}; reopening reader");
+                        break;
+                    };
+                    for event in events.drain(..complete) {
                         let timestamp = event.timestamp();
                         match event.destructure() {
                             EventSummary::Key(_, keycode, value) => {
@@ -735,17 +730,99 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
                             _ => {}
                         }
                     }
+                    // A split report can leave a press pending across reads.
+                    update_capture_guard(&engine.injector.capturing, &mut capture_guard, &events);
                 }
             })
         });
-        engine
-            .control
-            .listener_ready
-            .store(!readers.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        engine.control.listener_ready.store(
+            active_keyboards.load(Ordering::Acquire) != 0,
+            Ordering::Relaxed,
+        );
         // One-second discovery polling also retries permission races;
         // use a udev monitor if idle wakeups or reconnect latency matter.
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn update_capture_guard<'a>(
+    capturing: &'a AtomicUsize,
+    guard: &mut Option<InputActivityGuard<'a>>,
+    events: &[InputEvent],
+) {
+    if events.iter().any(|event| match event.destructure() {
+        // Releases cannot add to the visible suffix or interrupt a replay.
+        EventSummary::Key(_, _, value) => value != 0,
+        EventSummary::Led(..)
+        | EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => true,
+        _ => false,
+    }) {
+        guard.get_or_insert_with(|| InputActivityGuard::new(capturing));
+    } else {
+        *guard = None;
+    }
+}
+
+/// Keep partial reports for the next read and discard any batch with an overrun.
+fn completed_capture_events(events: &[InputEvent]) -> Option<usize> {
+    let mut complete = 0;
+    for (index, event) in events.iter().enumerate() {
+        match event.destructure() {
+            EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
+                complete = index + 1;
+            }
+            EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => return None,
+            _ => {}
+        }
+    }
+    Some(complete)
+}
+
+#[cfg(test)]
+#[test]
+fn captured_input_discards_overruns_and_keeps_partial_reports() {
+    use evdev::EventType;
+    let press = InputEvent::new(EventType::KEY.0, KeyCode::KEY_A.0, 1);
+    let report = InputEvent::new(
+        EventType::SYNCHRONIZATION.0,
+        SynchronizationCode::SYN_REPORT.0,
+        0,
+    );
+    let dropped = InputEvent::new(
+        EventType::SYNCHRONIZATION.0,
+        SynchronizationCode::SYN_DROPPED.0,
+        0,
+    );
+    assert_eq!(completed_capture_events(&[press]), Some(0));
+    assert_eq!(completed_capture_events(&[press, report, press]), Some(2));
+    assert_eq!(
+        completed_capture_events(&[press, report, press, report]),
+        Some(4)
+    );
+    assert_eq!(completed_capture_events(&[press, report, dropped]), None);
+    assert_eq!(completed_capture_events(&[dropped, press, report]), None);
+
+    let capturing = AtomicUsize::new(0);
+    let mut guard = None;
+    let mut events = vec![press, report, press];
+    update_capture_guard(&capturing, &mut guard, &events);
+    events.drain(..completed_capture_events(&events).unwrap());
+    update_capture_guard(&capturing, &mut guard, &events);
+    assert_eq!(capturing.load(Ordering::Acquire), 1);
+    events.push(report);
+    update_capture_guard(&capturing, &mut guard, &events);
+    assert_eq!(capturing.load(Ordering::Acquire), 1);
+    events.drain(..completed_capture_events(&events).unwrap());
+    update_capture_guard(&capturing, &mut guard, &events);
+    assert_eq!(capturing.load(Ordering::Acquire), 0);
+
+    let release = InputEvent::new(EventType::KEY.0, KeyCode::KEY_A.0, 0);
+    update_capture_guard(&capturing, &mut guard, &[release]);
+    assert_eq!(capturing.load(Ordering::Acquire), 0);
+    update_capture_guard(&capturing, &mut guard, &[dropped]);
+    assert_eq!(capturing.load(Ordering::Acquire), 1);
+    drop(guard);
+    assert_eq!(capturing.load(Ordering::Acquire), 0);
 }
 
 fn capture_key_event(
@@ -835,9 +912,19 @@ fn refresh_readers(
 fn readers_survive_hotplug_without_duplicates() {
     let path = PathBuf::from("event-test");
     let mut readers = HashMap::new();
+    let active_keyboards = Arc::new(AtomicUsize::new(0));
+    let (ready, started) = std::sync::mpsc::channel();
     refresh_readers(&mut readers, vec![path.clone()], |_| {
-        thread::spawn(|| thread::park_timeout(Duration::from_secs(2)))
+        let active_keyboards = Arc::clone(&active_keyboards);
+        let ready = ready.clone();
+        thread::spawn(move || {
+            let _keyboard = InputActivityGuard::new(&active_keyboards);
+            ready.send(()).unwrap();
+            thread::park_timeout(Duration::from_secs(2));
+        })
     });
+    started.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(active_keyboards.load(Ordering::Acquire), 1);
     refresh_readers(&mut readers, vec![path.clone()], |_| {
         panic!("duplicate reader")
     });
@@ -850,6 +937,7 @@ fn readers_survive_hotplug_without_duplicates() {
     }
     refresh_readers(&mut readers, vec![], |_| panic!("no device attached"));
     assert!(readers.is_empty());
+    assert_eq!(active_keyboards.load(Ordering::Acquire), 0);
     refresh_readers(&mut readers, vec![path.clone()], |_| thread::spawn(|| {}));
     readers.remove(&path).unwrap().join().unwrap();
 }

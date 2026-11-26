@@ -721,6 +721,14 @@ unsafe extern "C" fn tap_callback(
         }
         if let Some(ctx) = CTX.get() {
             ctx.forget_everything();
+            {
+                // Releases can pass while the tap is disabled. The next
+                // ordinary key event will resynchronize physical modifiers.
+                let mut state = crate::types::lock_forgiving(&ctx.state);
+                state.held_keys.clear();
+                state.layout_hotkey = false;
+            }
+            crate::layout::invalidate();
             if !ctx.injector.load(Ordering::Relaxed) {
                 // A finish posted while the tap was disabled may have been missed.
                 Mac::injection_finished();
@@ -1645,6 +1653,35 @@ fn system_focus_attribute(attribute: &str) -> Option<Focus> {
 mod setup_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn tap_timeout_discards_keys_whose_releases_may_have_been_missed() {
+        let engine = Engine::<Mac>::new(
+            Dict::of(&["receive"]),
+            Dict::of(&["שלום"]),
+            Arc::new(AppControl::new_for_test()),
+            AtomicBool::new(false),
+        );
+        {
+            let mut state = crate::types::lock_forgiving(&engine.state);
+            state.held_keys.extend([Key::Tab, Key::ControlLeft]);
+            state.action_down = Some(std::time::Instant::now());
+            state.layout_hotkey = true;
+        }
+        assert!(CTX.set(Arc::clone(&engine)).is_ok());
+        unsafe {
+            tap_callback(
+                std::ptr::null_mut(),
+                KCG_EVENT_TAP_DISABLED_BY_TIMEOUT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        let state = crate::types::lock_forgiving(&engine.state);
+        assert!(state.held_keys.is_empty());
+        assert!(!state.layout_hotkey);
+        assert!(state.action_down.is_none());
+    }
 
     #[test]
     fn preview_acceptance_defers_space_and_letters_but_never_enter_or_shortcuts() {

@@ -6,7 +6,7 @@
 
 ReCast runs in the background and fixes English/Hebrew keyboard-layout mistakes
 as you type. It switches layouts and replaces the mistyped word, corrects English
-spelling (`recieve` → `receive`), and offers word completion and custom abbreviations.
+and Hebrew spelling, and offers word completion and custom abbreviations.
 Everything runs locally, with dictionaries embedded in the executable. Your
 clipboard is never touched.
 
@@ -97,6 +97,8 @@ The release workflow produces these self-contained downloads; check
 | `recastMac` | macOS, Intel and Apple Silicon |
 | `ReCast.app.zip` | macOS app bundle, Intel and Apple Silicon |
 | `recast@orisupino.shell-extension.zip` | GNOME Wayland keyboard-layout integration |
+| `recast-<tag>-source.tar.gz` | Exact source used to build the release |
+| `hspell-1.4-source-materials.tar.gz` | Hebrew dictionary and generator sources |
 | `LICENSES.txt` | Application and bundled dictionary notices |
 | `SHA256SUMS` | Download checksums |
 
@@ -507,7 +509,7 @@ an unreadable config stops startup so exclusions are not silently discarded.
 | `setup-complete` | macOS setup marker; missing requirements still reopen setup |
 | `personal/` | Opt-in personalization files, `rules.txt` rule counts, `abstains.txt` aggregate near-miss counts, and `usefulness.txt` usage counts |
 
-`abbrev.txt` and `ignore.txt` reload within about two seconds of edits.
+`abbrev.txt`, `ignore.txt`, and `learned.txt` reload within about two seconds of edits.
 **Settings > General > Advanced settings** opens the config file in your editor,
 creating it if needed without overwriting existing content. **Settings > Word
 rules** opens the native editors for ignored words, learned exceptions, and

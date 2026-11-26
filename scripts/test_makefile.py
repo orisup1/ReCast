@@ -52,6 +52,9 @@ class BuildOrderingTests(unittest.TestCase):
                 binary = root / "target/release/recast"
                 binary.parent.mkdir(parents=True)
                 binary.write_text("old binary\n")
+                candidate = root / "target/release-candidate/recastMac"
+                candidate.parent.mkdir()
+                candidate.write_text("packaged binary\n")
                 (root / "cargo.py").write_text('''\
 from pathlib import Path
 import os
@@ -64,7 +67,8 @@ if "--target-dir" in sys.argv:
     target_dir = Path(sys.argv[sys.argv.index("--target-dir") + 1])
 if sys.argv[1] == "clean":
     time.sleep(0.1)
-    shutil.rmtree(target_dir, ignore_errors=True)
+    clean_dir = target_dir / "release" if "--release" in sys.argv else target_dir
+    shutil.rmtree(clean_dir, ignore_errors=True)
 else:
     path = target_dir / "release/recast"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -79,6 +83,7 @@ else:
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue(binary.exists(), result.stdout + result.stderr)
                 self.assertEqual(binary.read_text(), "fresh binary\n")
+                self.assertEqual(candidate.read_text(), "packaged binary\n")
                 if target == "deploy":
                     self.assertEqual((root / "installed/bin/recast").read_text(), "fresh binary\n")
 

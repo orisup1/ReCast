@@ -587,12 +587,14 @@ impl AppControl {
 
     /// Flip the switch, and remember it: an app that forgets it was turned off
     /// every time the machine reboots is one the user has to turn off twice.
-    pub fn set_enabled(&self, value: bool) {
+    pub fn set_enabled(&self, value: bool) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         crate::platform::macos::dismiss_candidates();
         self.enabled.store(value, Ordering::Relaxed);
         self.resume();
-        crate::prefs::save_enabled(value);
+        crate::prefs::save_enabled(value).map_err(|error| {
+            format!("Could not save the correction switch. This change applies only to this session. {error}")
+        })
     }
 
     /// Stop correcting for `how_long`, then carry on by itself.

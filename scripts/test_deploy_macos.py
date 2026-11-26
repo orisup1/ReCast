@@ -11,10 +11,10 @@ SCRIPT = Path(__file__).resolve().parents[1] / "src/platform/deploy-macos.sh"
 
 class MacDeployTest(unittest.TestCase):
     def test_app_upgrade_keeps_previous_bundle_on_failure(self):
-        for failure in ("ditto", "codesign", "mv", ""):
+        for failure in ("ditto", "codesign", "running", "mv", ""):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp)
-                install_dir = root / "Applications"
+                install_dir = root / "Applications [Test]+"
                 existing_app = install_dir / "ReCast.app"
                 existing_app.mkdir(parents=True)
                 (existing_app / "old").touch()
@@ -33,7 +33,11 @@ class MacDeployTest(unittest.TestCase):
                 commands = {
                     "uname": "echo Darwin",
                     "make": "true",
-                    "pgrep": "false",
+                    "lsof": 'for arg; do path=$arg; done\n'
+                            '[ "$path" = "$DEST_BUNDLE/Contents/MacOS/recast" ] || exit 1\n'
+                            '[ "$FAILURE" = running ] && [ "$5" = -- ] && echo 2147483647',
+                    "osascript": "false",
+                    "sleep": "true",
                     "ditto": '[ "$FAILURE" != ditto ] && cp -R "$1" "$2"',
                     "xattr": "true",
                     "codesign": '[ "$FAILURE" != codesign ]',

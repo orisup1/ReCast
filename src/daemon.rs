@@ -1,9 +1,4 @@
-// The pidfile and the stop that reads it are shared by Linux and macOS: Linux
-// daemonizes and writes one, and macOS runs in the foreground under a launch
-// agent but writes one too, so `--stop` has something to act on there rather
-// than telling the user to go and find the menubar icon. Windows has neither —
-// its instance is ended through the tray or Task Manager — so on that target
-// these would all be unused imports.
+// Linux and macOS record the running listener's PID for `--stop`.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::fs;
 #[cfg(target_os = "linux")]
@@ -82,7 +77,7 @@ pub fn daemonize() {
     }
 }
 
-/// Write the current process ID so `--status` and `--stop` can find it.
+/// Write the current process ID so `--stop` can find the listener.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn write_pidfile() -> std::io::Result<()> {
     let path = pidfile_path().ok_or_else(|| {
@@ -109,8 +104,8 @@ fn pidfile_path() -> Option<std::path::PathBuf> {
 /// killing an unrelated program. Read the kernel's executable link rather
 /// than `comm`, which is mutable and truncated to 15 bytes.
 ///
-/// Compared against our own executable name rather than a hardcoded "recast",
-/// so renamed and replaced installations still recognise earlier copies.
+/// Match our executable name or the platform's official download name, so an
+/// installed app and a portable copy recognise each other.
 #[cfg(target_os = "linux")]
 pub fn is_our_process(pid: u32) -> bool {
     let Ok(executable) = fs::read_link(format!("/proc/{pid}/exe")) else {
@@ -120,21 +115,29 @@ pub fn is_our_process(pid: u32) -> bool {
         return false;
     };
     use std::os::unix::fs::MetadataExt;
-    linux_executable_matches(&executable, &current)
+    executable_matches(&executable, &current)
         && fs::metadata(format!("/proc/{pid}"))
             .is_ok_and(|metadata| metadata.uid() == unsafe { nix::libc::getuid() })
 }
 
-#[cfg(target_os = "linux")]
-fn linux_executable_matches(executable: &std::path::Path, current: &std::path::Path) -> bool {
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn executable_matches(executable: &std::path::Path, current: &std::path::Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
 
     fn name(path: &std::path::Path) -> Option<&[u8]> {
         let bytes = path.file_name()?.as_bytes();
         // /proc keeps identifying a running binary after an upgrade unlinks it.
-        Some(bytes.strip_suffix(b" (deleted)").unwrap_or(bytes))
+        #[cfg(target_os = "linux")]
+        let bytes = bytes.strip_suffix(b" (deleted)").unwrap_or(bytes);
+        Some(bytes)
     }
-    matches!((name(executable), name(current)), (Some(a), Some(b)) if a == b)
+    #[cfg(target_os = "linux")]
+    let download: &[u8] = b"recastLinux";
+    #[cfg(target_os = "macos")]
+    let download: &[u8] = b"recastMac";
+    let release_names = [b"recast".as_slice(), download];
+    matches!((name(executable), name(current)), (Some(a), Some(b))
+        if a == b || (release_names.contains(&a) && release_names.contains(&b)))
 }
 
 /// The macOS half of the same question, asked of `libproc` because there is no
@@ -169,9 +172,7 @@ pub fn is_our_process(pid: u32) -> bool {
     let Ok(current) = std::env::current_exe() else {
         return false;
     };
-    path.file_name().is_some()
-        && path.file_name() == current.file_name()
-        && mac_process_owned_by(pid, unsafe { nix::libc::getuid() })
+    executable_matches(path, &current) && mac_process_owned_by(pid, unsafe { nix::libc::getuid() })
 }
 
 #[cfg(target_os = "macos")]
@@ -224,18 +225,7 @@ pub fn forget_pidfile(pid: u32) {
     }
 }
 
-/// What `--stop` was actually able to do.
-///
-/// It used to return `Ok(())` for every one of these, and the caller printed
-/// "Stopped recast daemon." on all of them — including on macOS and Windows,
-/// where no pidfile is ever written and so nothing could possibly have been
-/// stopped. A stop command that reports success without stopping anything is
-/// worse than one that fails, because it sends the user looking somewhere else.
-///
-/// Which variants can occur is decided by the target — Linux produces the
-/// first three and never the last, the others produce only the last — so all
-/// four are dead code somewhere, and `main` matches on the whole enum
-/// regardless.
+/// Outcome of a `--stop` request.
 #[derive(Debug, PartialEq)]
 #[allow(dead_code)]
 pub enum Stopped {
@@ -306,7 +296,7 @@ fn launch_agent_pid(listing: &str) -> Option<u32> {
     None
 }
 
-/// Stop a running daemon, if this platform has one and it is really there.
+/// Ask the registered listener to stop after verifying its process identity.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn stop_daemon() -> std::io::Result<Stopped> {
     let pidfile = pidfile_path().ok_or_else(|| {
@@ -429,14 +419,31 @@ mod tests {
             ("/usr/bin/python3", false),
             ("/", false),
         ] {
-            assert_eq!(
-                linux_executable_matches(Path::new(executable), current),
-                expected
-            );
+            assert_eq!(executable_matches(Path::new(executable), current), expected);
         }
-        assert!(linux_executable_matches(
+        assert!(executable_matches(
             Path::new("/old/recast"),
             Path::new("/new/recast (deleted)")
+        ));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn official_download_and_installed_binary_match() {
+        use std::path::Path;
+
+        let installed = Path::new("/installed/recast");
+        #[cfg(target_os = "linux")]
+        let download = Path::new("/downloads/recastLinux");
+        #[cfg(target_os = "macos")]
+        let download = Path::new("/downloads/recastMac");
+
+        assert!(executable_matches(installed, download));
+        assert!(executable_matches(download, installed));
+        assert!(!executable_matches(download, Path::new("/test/recast-dev")));
+        assert!(!executable_matches(
+            installed,
+            Path::new("/test/recast-dev")
         ));
     }
 

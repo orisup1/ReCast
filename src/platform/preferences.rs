@@ -119,10 +119,7 @@ impl Window {
                     }
                     break;
                 }
-                100 => {
-                    control.set_enabled(self.form.checked(100));
-                    Ok(())
-                }
+                100 => control.set_enabled(self.form.checked(100)),
                 101 | 102 => crate::settings::set_live(
                     control,
                     if action == 101 { "spell" } else { "complete" },

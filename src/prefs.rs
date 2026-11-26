@@ -43,16 +43,15 @@ fn parse_enabled(text: &str) -> bool {
     true
 }
 
-/// Remember the enabled state. Silently does nothing if the config directory
-/// can't be created — the app still works, it just forgets.
-pub fn save_enabled(enabled: bool) {
+/// Remember the enabled state across runs.
+pub fn save_enabled(enabled: bool) -> std::io::Result<()> {
     write_user_file(
         STATE_FILE,
         &format!(
             "# Written by ReCast — the state of the Enable/Disable switch.\nenabled={}\n",
             u8::from(enabled)
         ),
-    );
+    )
 }
 
 /// Whether the user has already been told, once, that corrections can be taken
@@ -63,7 +62,7 @@ pub fn welcomed() -> bool {
 
 /// Record that the one-time hint has been shown.
 pub fn mark_welcomed() {
-    write_user_file(
+    let _ = write_user_file(
         WELCOME_FILE,
         "ReCast has shown its one-time hint about the undo gesture.\n\
          Delete this file to see it again.\n",
@@ -72,11 +71,9 @@ pub fn mark_welcomed() {
 
 /// Write one of our own small files under the config directory, creating the
 /// directory if it isn't there yet.
-fn write_user_file(name: &str, contents: &str) {
-    let Some(path) = user_path(name) else {
-        return;
-    };
-    let _ = crate::settings::write_atomic(&path, contents);
+fn write_user_file(name: &str, contents: &str) -> std::io::Result<()> {
+    let path = user_path(name).ok_or_else(|| std::io::Error::other("No config directory"))?;
+    crate::settings::write_atomic(&path, contents)
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +598,43 @@ mod tests {
         assert!(!parse_enabled("enabled=0\n"));
         assert!(parse_enabled("enabled=1\n"));
         assert!(!parse_enabled("# a comment\nenabled=0\n"));
+    }
+
+    #[test]
+    fn correction_switch_reports_a_failed_save_without_leaving_correction_on() {
+        const CHILD: &str = "RECAST_SWITCH_SAVE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "prefs::tests::correction_switch_reports_a_failed_save_without_leaving_correction_on",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+
+        let control = crate::types::AppControl::new_for_test();
+        let state = super::user_path(super::STATE_FILE).unwrap();
+        control.set_enabled(true).unwrap();
+        let temp = state.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&temp, "occupied").unwrap();
+
+        let error = control.set_enabled(false).unwrap_err();
+        assert!(error.contains("only to this session"), "{error}");
+        assert!(!control.is_switched_on());
+        assert!(super::load_enabled());
+
+        std::fs::remove_file(temp).unwrap();
+        control.set_enabled(false).unwrap();
+        assert!(!super::load_enabled());
+        std::fs::remove_dir_all(state.parent().unwrap()).unwrap();
     }
 
     #[test]

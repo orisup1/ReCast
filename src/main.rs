@@ -45,7 +45,7 @@ use std::process;
 use std::sync::Arc;
 
 const HELP: &str = "\
-recast — automatic English/Hebrew layout correction + English autocorrect
+recast — automatic English/Hebrew layout and spelling correction
 
 Usage: recast [OPTIONS]
 
@@ -184,7 +184,14 @@ fn main() {
     #[cfg(target_os = "windows")]
     platform::windows::attach_parent_console();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("Command-line arguments must be valid Unicode.");
+        process::exit(2);
+    };
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--explain" | "--layout" | "--context"))
@@ -194,6 +201,15 @@ fn main() {
             process::exit(2);
         }
         return;
+    }
+    if args.len() > 1 {
+        if let Some(command) = args
+            .iter()
+            .find(|arg| matches!(arg.as_str(), "--write-config" | "--clear-personal-data"))
+        {
+            eprintln!("Use {command} without other options.");
+            process::exit(2);
+        }
     }
     let mut with_gui = false;
     let mut with_window = false;
@@ -276,7 +292,21 @@ fn main() {
         return;
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        use std::io::IsTerminal;
+        let uses_dashboard = with_gui && !(cfg!(target_os = "linux") && with_window);
+        if uses_dashboard && !std::io::stdout().is_terminal() {
+            eprintln!("--gui requires an interactive terminal.");
+            process::exit(1);
+        }
+    }
     require_readable_config();
+    #[cfg(target_os = "linux")]
+    if let Err(problem) = platform::linux::preflight() {
+        eprintln!("{problem}");
+        process::exit(1);
+    }
 
     if banner::ran_from_terminal() {
         banner::print_logo();
