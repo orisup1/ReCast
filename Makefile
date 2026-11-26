@@ -156,6 +156,7 @@ service: $(SERVICE_TARGET)
 service-uninstall: $(SERVICE_UNINSTALL_TARGET)
 
 # ─── Linux: systemd --user ────────────────────────────────────────────────
+# graphical-session.target already orders its enabled services before itself.
 service-linux: install setup-input-group
 	@mkdir -p "$$SYSTEMD_DIR"
 	@case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
@@ -163,7 +164,7 @@ service-linux: install setup-input-group
 	  printf '%s\n' \
 	  '[Unit]' \
 	  'Description=recast keyboard layout corrector' \
-	  'After=graphical-session.target' \
+	  'After=graphical-session-pre.target' \
 	  'PartOf=graphical-session.target' \
 	  '' \
 	  '[Service]' \

@@ -957,6 +957,28 @@ fn respelled(fixed: &str, case: Case, tail: &str) -> String {
     out
 }
 
+/// Preserve sentence punctuation only where both layouts treat those keys as
+/// punctuation. A key that completes a word in either layout keeps its reading.
+fn preserve_layout_punctuation(text: &mut String, source: Reading, target: Reading) {
+    let shared = target
+        .tail
+        .char_indices()
+        .rev()
+        .zip(source.tail.char_indices().rev())
+        .take_while(|(_, (_, source))| {
+            matches!(
+                source,
+                '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '}' | '"' | '\''
+            )
+        })
+        .last();
+    if let Some(((target_start, _), (source_start, _))) = shared {
+        let mapped_len = target.tail.len() - target_start;
+        text.truncate(text.len() - mapped_len);
+        text.push_str(&source.tail[source_start..]);
+    }
+}
+
 /// Whether a learned replacement is English text (ignoring spaces and
 /// punctuation). This lets a remembered composed correction keep switching to
 /// English on later occurrences instead of replaying English letters through
@@ -2529,15 +2551,19 @@ fn check_unwrapped_in_context<K: Copy>(
             // platforms that insert text instead of replaying keys. A non-zero
             // `start` only ever comes from the split, which only runs when the
             // offset tables were built.
-            let (full, offsets) = match lang {
-                Language::English => (&full_en, &offsets_en),
-                Language::Hebrew => (&full_he, &offsets_he),
+            let (target, offsets) = match lang {
+                Language::English => (en, &offsets_en),
+                Language::Hebrew => (he, &offsets_he),
             };
-            let text = if start == 0 {
-                full.clone()
+            let mut text = if start == 0 {
+                target.full.to_owned()
             } else {
-                full[offsets[start]..].to_string()
+                target.full[offsets[start]..].to_string()
             };
+            if let Some(source) = current {
+                let source = if source == Language::English { en } else { he };
+                preserve_layout_punctuation(&mut text, source, target);
+            }
             // Only an English target has capitals to restore; Hebrew has no
             // case at all, so the pattern is meaningless there.
             let text = if lang == Language::English && start == 0 {
@@ -2600,7 +2626,7 @@ fn check_unwrapped_in_context<K: Copy>(
         Plan::SwitchAndSpell { lang, text } => {
             let switched = switch_layout_to(lang);
             debug_log(&full_en, &full_he, Some(lang), switched.changed());
-            let text = respelled(
+            let mut text = respelled(
                 &text,
                 if lang == Language::English {
                     case
@@ -2609,6 +2635,9 @@ fn check_unwrapped_in_context<K: Copy>(
                 },
                 en.tail,
             );
+            if lang == Language::English && current == Some(Language::Hebrew) {
+                preserve_layout_punctuation(&mut text, he, en);
+            }
             if debug_enabled() {
                 let _ = writeln!(std::io::stdout(), "layout+spell: {} -> {}", full_he, text);
             }
@@ -6084,10 +6113,17 @@ mod tests {
             (",ussv:", Language::Hebrew, "תודה:"),
             ("recieve!", Language::Hebrew, "receive!"),
             ("recieve?", Language::Hebrew, "receive?"),
+            ("recieve/", Language::Hebrew, "receive."),
+            ("recieve'", Language::Hebrew, "receive,"),
+            ("recieve`", Language::Hebrew, "receive;"),
+            ("receive/", Language::Hebrew, "receive."),
+            ("vtr.!", Language::English, "הארץ!"),
+            ("akuo/", Language::English, "שלום."),
             ("(akuo!)", Language::English, "(שלום!)"),
             ("\"akuo?\"", Language::English, "\"שלום?\""),
             ("),ussv!(", Language::Hebrew, "(תודה!)"),
             ("\"recieve!\"", Language::Hebrew, "\"receive!\""),
+            (")recieve/(", Language::Hebrew, "(receive.)"),
         ] {
             let keys = physical_keys(physical);
             let visible: String = keys

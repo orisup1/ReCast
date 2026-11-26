@@ -2,6 +2,30 @@ use std::process::Command;
 
 #[cfg(unix)]
 #[test]
+fn status_keeps_correction_disabled_with_a_utf8_bom() {
+    let binary = isolated_binary("enabled-state");
+    let dir = binary.parent().unwrap();
+    let config = if cfg!(target_os = "macos") {
+        dir.join("Library/Application Support/recast")
+    } else {
+        dir.join("recast")
+    };
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("state.txt"), "\u{feff}enabled=0\r\n").unwrap();
+    let result = Command::new(&binary)
+        .arg("--status")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .env("RECAST_LAYOUT_BACKEND", "none")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("correction:     disabled"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn cli_rejects_non_unicode_arguments_without_panicking() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;

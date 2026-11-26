@@ -25,7 +25,7 @@ const WELCOME_FILE: &str = "welcomed";
 /// unreadable file.
 pub fn load_enabled() -> bool {
     user_path(STATE_FILE)
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| crate::settings::read_user_text(&p).ok())
         .as_deref()
         .map(parse_enabled)
         .unwrap_or(true)

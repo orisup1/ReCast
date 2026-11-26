@@ -59,7 +59,12 @@ class BuildOrderingTests(unittest.TestCase):
             plist = root / "test home/Library/LaunchAgents/org.recast.plist"
             self.assertEqual(plistlib.loads(plist.read_bytes())["ProgramArguments"], [installed])
             unit = root / "settings dir/systemd/user/recast.service"
-            self.assertIn(f'ExecStart="{installed.replace("%", "%%")}"', unit.read_text().splitlines())
+            unit_lines = unit.read_text().splitlines()
+            self.assertIn(f'ExecStart="{installed.replace("%", "%%")}"', unit_lines)
+            self.assertIn("After=graphical-session-pre.target", unit_lines)
+            self.assertIn("PartOf=graphical-session.target", unit_lines)
+            self.assertIn("WantedBy=graphical-session.target", unit_lines)
+            self.assertNotIn("After=graphical-session.target", unit_lines)
             self.assertEqual(
                 (root / "systemctl.log").read_text().splitlines(),
                 ["--user daemon-reload", "--user enable recast.service", "--user restart recast.service"],

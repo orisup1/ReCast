@@ -693,6 +693,7 @@ unsafe fn replay_deferred(
                     state.caps_lock = CGEventGetFlags(event.event) & FLAG_ALPHA_SHIFT != 0;
                     crate::layout::invalidate();
                 }
+                KCG_EVENT_FLAGS_CHANGED if key == Key::Function => crate::layout::invalidate(),
                 KCG_EVENT_FLAGS_CHANGED => {
                     if let Some(bit) = device_flag(key) {
                         if CGEventGetFlags(event.event) & bit != 0 {
@@ -881,6 +882,12 @@ unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEve
 /// saying which one, so the *device-dependent* bits are what distinguish left
 /// from right — and this whole feature is built on telling them apart.
 fn handle_flags_changed(ctx: &Arc<Engine<Mac>>, key: Key, flags: u64) {
+    if key == Key::Function {
+        // Globe/Fn can switch input sources or open the Character Viewer.
+        ctx.forget_everything();
+        crate::layout::invalidate();
+        return;
+    }
     if key == Key::CapsLock {
         // A latch rather than a held key: the flag is the state itself.
         ctx.caps_lock_changed(flags & FLAG_ALPHA_SHIFT != 0);
@@ -1731,6 +1738,30 @@ mod setup_tests {
             .unwrap();
             assert!(snapshot.contains(&(left, true)));
             assert!(snapshot.contains(&(right, true)));
+        }
+    }
+
+    #[test]
+    fn globe_key_changes_discard_old_text_and_shortcut_taps() {
+        let engine = Engine::<Mac>::new(
+            Dict::of(&["receive"]),
+            Dict::of(&["שלום"]),
+            Arc::new(AppControl::new_for_test()),
+            AtomicBool::new(false),
+        );
+        for flags in [0x0080_0000, 0] {
+            {
+                let mut state = crate::types::lock_forgiving(&engine.state);
+                state.keys.push(Typed {
+                    key: Key::KeyA,
+                    shift: false,
+                });
+                state.last_action_tap = Some(std::time::Instant::now());
+            }
+            handle_flags_changed(&engine, key_from_code(63), flags);
+            let state = crate::types::lock_forgiving(&engine.state);
+            assert!(state.keys.is_empty());
+            assert!(state.last_action_tap.is_none());
         }
     }
 
