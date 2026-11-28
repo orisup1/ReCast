@@ -101,16 +101,12 @@ def append_words(path, words, check=False):
 
 
 def replace_contents(path, contents):
-    staging = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
-    temporary = Path(staging.name)
-    try:
-        with staging:
-            staging.write(contents)
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=path.name + ".") as directory:
+        temporary = Path(directory) / path.name
+        temporary.write_bytes(contents)
         if path.exists():
             temporary.chmod(stat.S_IMODE(path.stat().st_mode))
         temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def import_words(root, english, hebrew, check=False):
