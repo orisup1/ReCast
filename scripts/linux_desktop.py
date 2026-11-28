@@ -74,9 +74,10 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
     inserted = len(replacement)
     # Providers differ in whether programmatic insertion advances the caret.
     # Accept both unchanged and shifted positions, but never a third position.
-    if (not valid() or target.has_selection()
+    if (not range_matches(target, start, replacement + expected, valid)
+            or target.has_selection()
             or target.caret() not in (caret, caret + inserted)
-            or not range_matches(target, start, replacement + expected, valid)):
+            or not valid()):
         # Continued typing can move the caret past the inserted range. Roll
         # back only our still-verifiable prefix, preserving the original and
         # anything the user added. Never delete against a changed focus/range.
@@ -88,6 +89,19 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
             target.delete(start, start + inserted)
         return False
     return valid() and target.set_caret(start + inserted)
+
+
+def children_before(parent, deadline, limit=None):
+    """Stop before another provider call after the initial focus scan expires."""
+    if time.monotonic() >= deadline:
+        return
+    count = parent.get_child_count()
+    for index in range(count if limit is None else min(count, limit)):
+        if time.monotonic() >= deadline:
+            break
+        child = parent.get_child_at_index(index)
+        if child is not None and time.monotonic() < deadline:
+            yield child
 
 
 def main():
@@ -280,12 +294,8 @@ def main():
     try:
         desktop = Atspi.get_desktop(0)
         pending = []
-        for app_index in range(desktop.get_child_count()):
-            if time.monotonic() >= seed_deadline:
-                break
-            app = desktop.get_child_at_index(app_index)
-            for window_index in range(app.get_child_count()):
-                window = app.get_child_at_index(window_index)
+        for app in children_before(desktop, seed_deadline):
+            for window in children_before(app, seed_deadline):
                 if window.get_state_set().contains(Atspi.StateType.ACTIVE):
                     pending.append(window)
         visited = 0
@@ -297,8 +307,7 @@ def main():
                 focus = node
                 break
             if not states.contains(Atspi.StateType.DEFUNCT):
-                pending.extend(node.get_child_at_index(index)
-                               for index in range(min(node.get_child_count(), 128)))
+                pending.extend(children_before(node, seed_deadline, limit=128))
     except (Exception,):
         pass
 

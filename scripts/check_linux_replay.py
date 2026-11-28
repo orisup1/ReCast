@@ -19,6 +19,37 @@ import threading
 import time
 
 
+def hypr(*command):
+    # Hyprland's Lua dispatcher replaces the older focuswindow dispatcher.
+    if command[0] == "focus":
+        command = ("eval", "return hl.dispatch(hl.dsp.focus({ window = "
+                   + json.dumps(command[1]) + " }))")
+    return subprocess.check_output(["hyprctl", *command], text=True, timeout=3)
+
+
+def on_main(schedule, function):
+    done = threading.Event()
+    result = None
+    failure = None
+
+    def invoke():
+        nonlocal result, failure
+        try:
+            result = function()
+        except Exception as error:
+            failure = error
+        finally:
+            done.set()
+        return False
+
+    schedule(invoke)
+    if not done.wait(3):
+        raise RuntimeError("GTK main loop timed out")
+    if failure is not None:
+        raise failure
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -80,13 +111,6 @@ def main():
     lib.libevdev_uinput_destroy.argtypes = [ctypes.c_void_p]
     lib.libevdev_free.argtypes = [ctypes.c_void_p]
 
-    def hypr(*command):
-        # Hyprland's Lua dispatcher replaces the older focuswindow dispatcher.
-        if command[0] == "focus":
-            command = ("eval", "return hl.dispatch(hl.dsp.focus({ window = "
-                       + json.dumps(command[1]) + " }))")
-        return subprocess.check_output(["hyprctl", *command], text=True)
-
     old_focus = json.loads(hypr("-j", "activewindow")).get("address")
     keyboards = json.loads(hypr("-j", "devices"))["keyboards"]
     old_layout = next(key["active_layout_index"] for key in keyboards if key["main"])
@@ -125,25 +149,9 @@ def main():
             time.monotonic(), value.get_text(value.get_start_iter(), value.get_end_iter(), True)
         ]))
 
-        def on_main(function):
-            done = threading.Event()
-            result = []
-
-            def invoke():
-                try:
-                    result.append(function())
-                finally:
-                    done.set()
-                return False
-
-            GLib.idle_add(invoke)
-            if not done.wait(3):
-                raise RuntimeError("GTK main loop timed out")
-            return result[0]
-
         def text():
-            return on_main(lambda: buffer.get_text(buffer.get_start_iter(),
-                                                  buffer.get_end_iter(), True))
+            return on_main(GLib.idle_add, lambda: buffer.get_text(
+                buffer.get_start_iter(), buffer.get_end_iter(), True))
 
         def assert_focus():
             if cancelled.is_set():
@@ -207,7 +215,7 @@ def main():
                                        RECAST_LAYOUT_BACKEND="hyprland",
                                        RECAST_DESKTOP_HELPER=args.helper,
                                        RECAST_WAYLAND_INPUT=args.wayland)
-                    on_main(window.present)
+                    on_main(GLib.idle_add, window.present)
                     time.sleep(.1)
                     hypr("focus", "title:^" + title + "$")
                     for cold in range(args.cold_starts):
@@ -238,7 +246,7 @@ def main():
                         set_caps(args.caps)
                         tap(1)
                         tap(57)
-                        on_main(lambda: buffer.set_text(""))
+                        on_main(GLib.idle_add, lambda: buffer.set_text(""))
                         expected = args.expected + " " * args.spaces + args.suffix
                         for trial in range(args.rounds):
                             assert_focus()
@@ -298,7 +306,7 @@ def main():
                             # releases. Allow the documented 300 ms cache TTL.
                             time.sleep(.35)
                             tap(57)
-                            on_main(lambda: buffer.set_text(""))
+                            on_main(GLib.idle_add, lambda: buffer.set_text(""))
             except Exception as error:
                 errors.append(str(error))
             finally:

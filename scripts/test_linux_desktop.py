@@ -1,6 +1,7 @@
 """Selection safety checks without GI, a desktop, or user text."""
 import unittest
-from linux_desktop import replace_selection, replace_suffix, replacement_target
+from unittest.mock import Mock, call, patch
+from linux_desktop import children_before, replace_selection, replace_suffix, replacement_target
 
 
 class Target:
@@ -41,6 +42,17 @@ class CapabilityTests(unittest.TestCase):
         changes = iter([focus, {'id': 'other', 'app': 'editor'}])
         self.assertIsNone(replacement_target(lambda: next(changes), lambda: None))
         self.assertIsNone(replacement_target(lambda: None, lambda: self.fail('no focus')))
+
+
+class FocusScanTests(unittest.TestCase):
+    def test_scan_skips_disappeared_children_and_stops_at_deadline(self):
+        child = object()
+        parent = Mock()
+        parent.get_child_count.return_value = 128
+        parent.get_child_at_index.side_effect = [None, child]
+        with patch('linux_desktop.time.monotonic', side_effect=[0, 0, 0, 0, 1]):
+            self.assertEqual(list(children_before(parent, deadline=1)), [child])
+        self.assertEqual(parent.get_child_at_index.call_args_list, [call(0), call(1)])
 
 
 class SelectionTests(unittest.TestCase):
@@ -136,6 +148,20 @@ class SuffixTests(unittest.TestCase):
         self.assertFalse(replace_suffix(target, 'recieve Next', 'receive Next', lambda: focused))
         self.assertEqual(target.deleted, [])
         self.assertIn('recieve Next', target.value)
+
+    def test_selection_changed_during_provider_read_preserves_original(self):
+        target = SuffixTarget()
+        read = target.text
+
+        def select_during_read(start, end):
+            if 'receive' in target.value:
+                target.select(0, 4)
+            return read(start, end)
+
+        target.text = select_during_read
+        self.assertFalse(replace_suffix(target, 'recieve Next', 'receive Next', lambda: True))
+        self.assertEqual(target.value, 'left recieve Next')
+        self.assertEqual(target.selection(), (0, 4, 'left'))
 
     def test_mismatch_selection_and_stale_context_never_edit(self):
         for expected, selected, valid in [('wrong', None, True), ('Next', (0, 1, 'l'), True),
