@@ -31,7 +31,7 @@
 //! takes a restart — unlike `abbrev.txt`/`ignore.txt`, which are watched.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
@@ -51,13 +51,50 @@ pub fn file_path() -> Option<PathBuf> {
     crate::complete::user_path("config.toml")
 }
 
+pub(crate) fn open_user_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let wrong_type =
+        || std::io::Error::new(std::io::ErrorKind::InvalidData, "Expected a regular file");
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(wrong_type());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // The path could be replaced by a pipe after the metadata check.
+        options.custom_flags(nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(wrong_type());
+    }
+    Ok(file)
+}
+
 /// Windows text editors can prefix UTF-8 settings and word lists with a BOM.
 pub(crate) fn read_user_text(path: &std::path::Path) -> std::io::Result<String> {
-    let mut text = std::fs::read_to_string(path)?;
+    let mut file = open_user_file(path)?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
     if text.starts_with('\u{feff}') {
         text.remove(0);
     }
     Ok(text)
+}
+
+pub(crate) fn read_optional_user_text(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match read_user_text(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                && std::fs::symlink_metadata(path)
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Save a menu setting before applying it, so a failed save cannot look successful.
@@ -95,21 +132,14 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         "manual_only_apps" => {
             candidate.manual_only_apps = crate::config::parse_excluded_apps(value)
         }
-        "undo_shortcut" => candidate.undo_shortcut = value.into(),
-        "action_shortcut" => candidate.action_shortcut = value.into(),
-        "completion_shortcut" => candidate.completion_shortcut = value.into(),
-        "correction_shortcut" => candidate.correction_shortcut = value.into(),
+        "undo_shortcut" | "action_shortcut" | "completion_shortcut" | "correction_shortcut" => (),
         _ => unreachable!(),
     }
-    if candidate.shortcut_conflict() {
-        return Err("Completion and correction must use different keys from each other, double-tap actions, and extra undo. Disable or move the conflicting shortcut first.".into());
-    }
     let path = file_path().ok_or("No config directory available")?;
+    let previous =
+        read_optional_user_text(&path).map_err(|e| format!("Could not read settings: {e}"))?;
     if key.ends_with("_shortcut") {
-        let saved = load_file(&path);
-        if let Some(error) = saved.read_error {
-            return Err(format!("Could not read shortcuts: {error}"));
-        }
+        let saved = parse(previous.as_deref().unwrap_or_default());
         let get = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -127,8 +157,30 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
                 get(name)
             }
         });
+        for (shortcut, before, after) in [
+            (
+                "completion_shortcut",
+                &live.completion_shortcut,
+                &candidate.completion_shortcut,
+            ),
+            (
+                "correction_shortcut",
+                &live.correction_shortcut,
+                &candidate.correction_shortcut,
+            ),
+        ] {
+            let conflict = if key == shortcut {
+                after != value
+            } else {
+                before != "none" && after == "none"
+            };
+            if conflict {
+                return Err("Completion and correction must use different keys from each other, double-tap actions, and extra undo. Disable or move the conflicting shortcut first.".into());
+            }
+        }
     }
-    save_value(&path, key, value).map_err(|e| format!("Could not save settings: {e}"))?;
+    save_values(&path, previous.as_deref(), &[(key, value)])
+        .map_err(|e| format!("Could not save settings: {e}"))?;
     crate::config::Config::update_live(|cfg| *cfg = candidate);
     if key == "exclude_apps" {
         *crate::types::lock_forgiving(&control.excluded_apps) =
@@ -145,26 +197,22 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
     Ok(())
 }
 
+#[cfg(test)]
 fn save_value(path: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
-    save_values(path, &[(key, value)])
+    let previous = read_optional_user_text(path)?;
+    save_values(path, previous.as_deref(), &[(key, value)])
 }
 
-fn save_values(path: &std::path::Path, values: &[(&str, &str)]) -> std::io::Result<()> {
-    // Replacing a symlink would silently disconnect the user's managed config.
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(std::io::Error::other(
-            "Settings is a symlink; edit its target instead",
-        ));
-    }
-    let previous = match read_user_text(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e),
-    };
-    let newline = line_ending(&previous);
+fn save_values(
+    path: &std::path::Path,
+    previous: Option<&str>,
+    values: &[(&str, &str)],
+) -> std::io::Result<()> {
+    let contents = previous.unwrap_or_default();
+    let newline = line_ending(contents);
     let mut written = vec![false; values.len()];
     let mut text = String::new();
-    for line in previous.split_inclusive('\n') {
+    for line in contents.split_inclusive('\n') {
         let matching = line.split_once('=').and_then(|(key, rhs)| {
             values
                 .iter()
@@ -200,16 +248,49 @@ fn save_values(path: &std::path::Path, values: &[(&str, &str)]) -> std::io::Resu
             text.push_str(&format!("{key} = \"{value}\"{newline}"));
         }
     }
-    write_atomic(path, &text)
+    write_if_current(path, &text, previous)
+}
+
+pub(crate) fn write_if_current(
+    path: &std::path::Path,
+    text: &str,
+    previous: Option<&str>,
+) -> std::io::Result<()> {
+    write_atomic_with(path, text.as_bytes(), || {
+        if read_optional_user_text(path)?.as_deref() == previous {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "The file changed while saving. Reload it and try again.",
+            ))
+        }
+    })
 }
 
 /// Replace a small user file without exposing a partial write.
 pub(crate) fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(std::io::Error::other(
-            "This file is a symlink; edit its target instead",
-        ));
-    }
+    write_atomic_bytes(path, text.as_bytes())
+}
+
+pub(crate) fn write_atomic_bytes(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_with(path, bytes, || Ok(()))
+}
+
+fn write_atomic_with(
+    path: &std::path::Path,
+    bytes: &[u8],
+    check: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let reject_symlink = || {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(std::io::Error::other(
+                "This file is a symlink; edit its target instead",
+            ));
+        }
+        Ok(())
+    };
+    reject_symlink()?;
     std::fs::create_dir_all(
         path.parent()
             .ok_or_else(|| std::io::Error::other("Missing settings directory"))?,
@@ -224,9 +305,11 @@ pub(crate) fn write_atomic(path: &std::path::Path, text: &str) -> std::io::Resul
     }
     let mut file = options.open(&temp)?;
     let result = (|| {
-        file.write_all(text.as_bytes())?;
+        file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
+        check()?;
+        reject_symlink()?;
         std::fs::rename(&temp, path)
     })();
     if result.is_err() {
@@ -260,10 +343,9 @@ pub fn set_app_mode(
     let mut layout = crate::types::lock_forgiving(&control.layout_only_apps).clone();
     let mut manual = crate::types::lock_forgiving(&control.manual_only_apps).clone();
     let path = file_path().ok_or("No config directory available")?;
-    let saved = load_file(&path);
-    if let Some(error) = saved.read_error {
-        return Err(format!("Could not read application modes: {error}"));
-    }
+    let previous = read_optional_user_text(&path)
+        .map_err(|e| format!("Could not read application modes: {e}"))?;
+    let saved = parse(previous.as_deref().unwrap_or_default());
     // Configuration edits wait for a restart. Never replace pending app-list
     // changes with the running process's older snapshot when editing another ID.
     let same_apps = |live: &[String], key: &str| {
@@ -291,6 +373,7 @@ pub fn set_app_mode(
     }
     save_values(
         &path,
+        previous.as_deref(),
         &[
             ("exclude_apps", &excluded.join(", ")),
             ("layout_only_apps", &layout.join(", ")),
@@ -333,15 +416,8 @@ fn parsed() -> &'static Parsed {
 }
 
 fn load_file(path: &std::path::Path) -> Parsed {
-    match read_user_text(path) {
-        Ok(text) => parse(&text),
-        Err(error)
-            if error.kind() == std::io::ErrorKind::NotFound
-                && std::fs::symlink_metadata(path)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-        {
-            Parsed::default()
-        }
+    match read_optional_user_text(path) {
+        Ok(text) => text.map_or_else(Parsed::default, |text| parse(&text)),
         Err(error) => Parsed {
             read_error: Some(format!("Cannot read {}: {error}", path.display())),
             ..Parsed::default()
@@ -666,6 +742,7 @@ pub fn sample() -> String {
 /// and the one thing worse than not having a config file is having the one you
 /// wrote replaced by a comment block.
 pub fn write_sample() -> Result<PathBuf, String> {
+    let _edit = crate::types::lock_forgiving(&SETTINGS_EDIT);
     let path = file_path().ok_or_else(|| "no OS config directory to write to".to_string())?;
     if path.exists() {
         return Err(format!(
@@ -676,12 +753,26 @@ pub fn write_sample() -> Result<PathBuf, String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::OpenOptions::new()
+    let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&path)
-        .and_then(|mut file| file.write_all(sample().as_bytes()))
         .map_err(|e| format!("{}: {e}", path.display()))?;
+    let result = file
+        .write_all(sample().as_bytes())
+        .and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(error) = result {
+        if let Err(cleanup) = std::fs::remove_file(&path) {
+            if cleanup.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "{}: {error}. Could not remove the incomplete sample: {cleanup}",
+                    path.display()
+                ));
+            }
+        }
+        return Err(format!("{}: {error}", path.display()));
+    }
     Ok(path)
 }
 
@@ -735,6 +826,20 @@ mod tests {
             "right_shift"
         );
 
+        set_live(&control, "completion_shortcut", "right_shift").unwrap();
+        assert_eq!(
+            crate::config::Config::global().completion_shortcut,
+            "right_shift"
+        );
+        assert_eq!(
+            crate::config::Config::global().correction_shortcut,
+            "left_shift"
+        );
+        set_live(&control, "completion_shortcut", "left_shift").unwrap();
+        assert_eq!(
+            crate::config::Config::global().correction_shortcut,
+            "right_shift"
+        );
         set_live(&control, "completion_shortcut", "none").unwrap();
         assert_eq!(crate::config::Config::global().completion_shortcut, "none");
         assert_eq!(
@@ -1127,6 +1232,25 @@ mod tests {
             load_file(&path).settings["exclude_apps"],
             "Code.exe, Terminal.exe"
         );
+        let previously_validated = read_optional_user_text(&path).unwrap();
+        let external = "exclude_apps = \"Code.exe, Secret.exe\"\n";
+        std::fs::write(&path, external).unwrap();
+        let error = save_values(
+            &path,
+            previously_validated.as_deref(),
+            &[("exclude_apps", "Code.exe, Terminal.exe")],
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        assert!(!path
+            .with_extension(format!("{}.tmp", std::process::id()))
+            .exists());
+        save_value(&path, "spell", "false").unwrap();
+        assert_eq!(
+            load_file(&path).settings["exclude_apps"],
+            "Code.exe, Secret.exe"
+        );
         std::fs::write(&path, [0xff]).unwrap();
         assert!(save_value(&path, "spell", "true").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
@@ -1148,6 +1272,15 @@ mod tests {
         std::fs::create_dir(&path).unwrap();
         assert!(load_file(&path).read_error.is_some());
         std::fs::remove_dir(&path).unwrap();
+        #[cfg(unix)]
+        {
+            nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+            assert!(load_file(&path)
+                .read_error
+                .unwrap()
+                .contains("Expected a regular file"));
+            std::fs::remove_file(&path).unwrap();
+        }
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(dir.join("missing"), &path).unwrap();

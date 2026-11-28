@@ -315,7 +315,8 @@ impl Config {
         }
     }
 
-    pub fn shortcut_conflict(&self) -> bool {
+    #[cfg(test)]
+    fn shortcut_conflict(&self) -> bool {
         self.completion_conflict() || self.correction_conflict()
     }
     fn tap_conflicts_action(&self, tap: &str) -> bool {
