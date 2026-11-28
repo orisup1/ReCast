@@ -75,7 +75,7 @@ fn usefulness() -> &'static Mutex<[u64; 7]> {
     static COUNTS: OnceLock<Mutex<[u64; 7]>> = OnceLock::new();
     COUNTS.get_or_init(|| {
         let text = personal_path(USEFULNESS_FILE)
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|path| crate::settings::read_user_text(&path).ok())
             .unwrap_or_default();
         Mutex::new(parse_usefulness(&text))
     })
@@ -158,7 +158,7 @@ fn rule_stats() -> &'static Mutex<[[u64; 2]; RULES.len()]> {
     static STATS: OnceLock<Mutex<[[u64; 2]; RULES.len()]>> = OnceLock::new();
     STATS.get_or_init(|| {
         let saved = personal_path(RULE_STATS_FILE)
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|path| crate::settings::read_user_text(&path).ok())
             .unwrap_or_default();
         Mutex::new(parse_rule_stats(&saved))
     })
@@ -226,7 +226,7 @@ fn abstain_stats() -> &'static Mutex<[[u64; 2]; ABSTAIN_TAGS.len()]> {
     static STATS: OnceLock<Mutex<[[u64; 2]; ABSTAIN_TAGS.len()]>> = OnceLock::new();
     STATS.get_or_init(|| {
         let saved = personal_path(ABSTAIN_FILE)
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|path| crate::settings::read_user_text(&path).ok())
             .unwrap_or_default();
         Mutex::new(parse_abstain_stats(&saved))
     })
@@ -321,7 +321,7 @@ fn load_personal_freq() -> HashMap<String, u64> {
     let Some(path) = personal_path(PERSONAL_FREQ_FILE) else {
         return HashMap::new();
     };
-    std::fs::read_to_string(&path)
+    crate::settings::read_user_text(&path)
         .ok()
         .as_deref()
         .map(parse_freq_file)
@@ -330,7 +330,7 @@ fn load_personal_freq() -> HashMap<String, u64> {
 
 /// Parse `word<TAB>count` lines.
 fn parse_freq_file(text: &str) -> HashMap<String, u64> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::<String, u64>::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -338,15 +338,31 @@ fn parse_freq_file(text: &str) -> HashMap<String, u64> {
         }
         if let Some((word, count)) = line.split_once('\t') {
             if let Ok(count) = count.trim().parse::<u64>() {
-                let word = word.trim().to_lowercase();
-                if !word.is_empty() && (map.len() < MAX_PERSONAL_ENTRIES || map.contains_key(&word))
-                {
-                    map.insert(word, count);
+                if let Some(word) = frequency_word(word) {
+                    if map.len() < MAX_PERSONAL_ENTRIES || map.contains_key(&word) {
+                        let visits = map.entry(word).or_default();
+                        *visits = visits.saturating_add(count);
+                    }
                 }
             }
         }
     }
     map
+}
+
+/// Count a word once across different surrounding sentence punctuation.
+fn frequency_word(text: &str) -> Option<String> {
+    let text = text.trim();
+    let word = if text.starts_with(['(', '[', '{', '\'', '"']) {
+        correction_body(text)
+    } else {
+        text
+    };
+    let word = word.trim_end_matches(['.', ',', '!', '?', ':', ';']);
+    (!word.is_empty()
+        && !word.starts_with('#')
+        && !word.contains(|c: char| c.is_whitespace() || c.is_control()))
+    .then(|| word.to_lowercase())
 }
 
 /// Record that `word` was typed/accepted. Call for every finished word that
@@ -355,10 +371,10 @@ pub fn record_word(word: &str) {
     if !enabled() {
         return;
     }
-    let word = word.trim().to_lowercase();
-    if word.chars().count() < MIN_WORD_LEN {
+    let Some(word) = frequency_word(word).filter(|word| word.chars().count() >= MIN_WORD_LEN)
+    else {
         return;
-    }
+    };
     if let Ok(mut map) = personal_freq_map().lock() {
         // Keep the first 5,000 unique words; evict the least common
         // only if tail learning proves more useful than a hard memory bound.
@@ -375,7 +391,7 @@ pub fn personal_count(word: &str) -> Option<u64> {
     if !enabled() {
         return None;
     }
-    let word = word.trim().to_lowercase();
+    let word = frequency_word(word)?;
     personal_freq_map().lock().ok()?.get(&word).copied()
 }
 
@@ -478,7 +494,7 @@ fn load_confusions() -> Confusions {
     let Some(path) = personal_path(CONFUSIONS_FILE) else {
         return HashMap::new();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::settings::read_user_text(&path) else {
         return HashMap::new();
     };
     let map = parse_confusions_file(&text);
@@ -547,15 +563,18 @@ pub(crate) fn record_explicit_confusion(typed: &str, corrected: &str) {
 /// Learned pairs use the same unwrapped word that the planner looks up.
 pub(crate) fn correction_word(text: &str) -> String {
     let text = text.trim().to_lowercase();
+    correction_body(&text)
+        .trim_end_matches(|c: char| !c.is_alphanumeric() && !crate::spell::hebrew::is_mark(c))
+        .to_owned()
+}
+
+fn correction_body(text: &str) -> &str {
     let language = if text.chars().any(|c| ('א'..='ת').contains(&c)) {
         crate::types::Language::Hebrew
     } else {
         crate::types::Language::English
     };
-    let (start, end) = crate::dictionary::frame_bounds_for_layout(&text, language);
-    let word: String = text.chars().skip(start).take(end - start).collect();
-    word.trim_end_matches(|c: char| !c.is_alphanumeric() && !crate::spell::hebrew::is_mark(c))
-        .to_owned()
+    crate::dictionary::without_word_frame(text, language)
 }
 
 fn record_confusion_with_weight(typed: &str, corrected: &str, weight: u64) {
@@ -568,15 +587,22 @@ fn record_confusion_with_weight(typed: &str, corrected: &str, weight: u64) {
         return;
     }
     if let Ok(mut map) = confusions_map().lock() {
+        let now = confusion_time();
         let known = map
             .get(&typed)
             .is_some_and(|corrections| corrections.contains_key(&corrected));
-        // This O(n) count runs only for a new correction pair; keep a
-        // separate counter if adding pairs at the 5,000-entry ceiling is hot.
+        // Reclaim expired evidence before refusing a new pair at capacity.
         if !known && map.values().map(HashMap::len).sum::<usize>() >= MAX_PERSONAL_ENTRIES {
-            return;
+            let mut retained = 0;
+            map.retain(|_, corrections| {
+                corrections.retain(|_, evidence| evidence.count_at(now) != 0);
+                retained += corrections.len();
+                !corrections.is_empty()
+            });
+            if retained >= MAX_PERSONAL_ENTRIES {
+                return;
+            }
         }
-        let now = confusion_time();
         let evidence = map
             .entry(typed)
             .or_default()
@@ -1046,6 +1072,58 @@ mod tests {
         }
     }
 
+    #[test]
+    fn saved_frequencies_merge_punctuation_and_keep_identifier_characters() {
+        let counts = parse_freq_file(
+            "(Example!),\t2\nexample!\t3\narray[0]\t2\nbuild++?\t1\nbuild++\t2\nmultiple words\t5\n",
+        );
+        assert_eq!(
+            counts,
+            HashMap::from([
+                ("example".into(), 5),
+                ("array[0]".into(), 2),
+                ("build++".into(), 3),
+            ])
+        );
+    }
+
+    #[test]
+    fn personal_files_keep_the_first_data_row_with_a_utf8_bom() {
+        const CHILD: &str = "RECAST_PERSONAL_BOM_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "personal::tests::personal_files_keep_the_first_data_row_with_a_utf8_bom",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        let dir = data_dir().unwrap();
+        create_private_dir(&dir).unwrap();
+        for (file, first_row) in [
+            (CONFUSIONS_FILE, "legacy\tfixed\t3"),
+            (RULE_STATS_FILE, "layout\t7\t2"),
+            (ABSTAIN_FILE, "english_no_candidate\t4\t1"),
+            (USEFULNESS_FILE, "completion_sessions\t9"),
+        ] {
+            std::fs::write(dir.join(file), format!("\u{feff}{first_row}\r\n")).unwrap();
+        }
+        assert_eq!(load_confusions()["legacy"]["fixed"].count, 3);
+        assert_eq!(rule_stats().lock().unwrap()[0], [7, 2]);
+        assert_eq!(abstain_stats().lock().unwrap()[0], [4, 1]);
+        assert_eq!(usefulness().lock().unwrap()[0], 9);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn personal_saves_preserve_unrelated_symlink_targets() {
@@ -1248,6 +1326,22 @@ mod tests {
         assert!(confusions_map().lock().unwrap().is_empty());
         Config::update_live(|config| config.personal_enabled = true);
 
+        record_word("(Qzcustomword!)");
+        record_word("qzcustomword!");
+        assert_eq!(personal_count("qzcustomword"), Some(2));
+        let keys: Vec<_> = "qzc!".chars().collect();
+        assert_eq!(
+            crate::dictionary::all_completion_candidates(
+                &keys,
+                Some,
+                |_| false,
+                crate::dictionary::Dict::new(""),
+                Some(crate::types::Language::English),
+                None,
+            ),
+            ["qzcustomword!"]
+        );
+
         record_confusion("typo", "passive");
         assert_eq!(personal_correction("typo"), None);
         record_explicit_confusion("typo", "chosen");
@@ -1292,6 +1386,33 @@ mod tests {
             reject_confusion(typed, corrected);
             assert_eq!(personal_correction(word), None);
         }
+
+        let now = confusion_time();
+        {
+            let mut map = confusions_map().lock().unwrap();
+            map.clear();
+            let expired = Confusion {
+                count: 1,
+                decayed_at: now - CONFUSION_HALF_LIFE,
+            };
+            for i in 0..MAX_PERSONAL_ENTRIES - 1 {
+                map.insert(format!("old{i}"), HashMap::from([("word".into(), expired)]));
+            }
+            map.insert(
+                "still".into(),
+                HashMap::from([(
+                    "current".into(),
+                    Confusion {
+                        count: 2,
+                        decayed_at: now,
+                    },
+                )]),
+            );
+        }
+        record_explicit_confusion("fresh", "replacement");
+        assert_eq!(personal_correction("fresh").as_deref(), Some("replacement"));
+        assert_eq!(personal_correction("still").as_deref(), Some("current"));
+        assert_eq!(confusions_map().lock().unwrap().len(), 2);
     }
 
     #[test]

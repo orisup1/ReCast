@@ -246,6 +246,24 @@ mod tests {
     }
 
     #[test]
+    fn preview_keeps_mixed_case_on_reviewed_typos() {
+        for (word, expected) in [("tEh", "tEh"), ("teh", "the")] {
+            assert_eq!(preview(word, Language::English, None).unwrap().0, expected);
+        }
+    }
+
+    #[test]
+    fn merged_token_preview_protects_case_in_the_prefix() {
+        for (word, expected) in [
+            ("heLlorecieve", "heLlorecieve"),
+            ("HELLOrecieve", "HELLOrecieve"),
+            ("helloRecieve!", "Receive!"),
+        ] {
+            assert_eq!(preview(word, Language::English, None).unwrap().0, expected);
+        }
+    }
+
+    #[test]
     fn shifted_punctuation_preview_preserves_corrections_and_wrappers() {
         for (word, current, expected) in [
             ("akuo!", Language::English, "שלום!"),

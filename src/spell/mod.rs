@@ -74,7 +74,7 @@
 pub(crate) mod hebrew;
 mod lexicon;
 mod morphology;
-pub(crate) use lexicon::reviewed_repair;
+pub(crate) use lexicon::{apostrophe_form_rank, reviewed_repair};
 mod rules;
 
 use std::collections::HashSet;
@@ -296,14 +296,27 @@ pub(crate) fn suggestions(
     context: Option<&crate::complete::PhraseContext>,
 ) -> Vec<String> {
     let cfg = Config::global();
+    suggestions_with(word, dict, freq, context, &cfg)
+}
+
+fn suggestions_with(
+    word: &str,
+    dict: Dict,
+    freq: Freq,
+    context: Option<&crate::complete::PhraseContext>,
+    cfg: &Config,
+) -> Vec<String> {
     if !cfg.spell_enabled || word.len() > MAX_LEN || dict.contains(word) {
         return Vec::new();
     }
     if let Some((stem, suffix)) = crate::dictionary::english_form(word) {
-        return suggestions(stem, dict, freq, context)
+        return suggestions_with(stem, dict, freq, context, cfg)
             .into_iter()
             .map(|stem| format!("{stem}{suffix}"))
-            .filter(|form| lexicon::apostrophe_form_rank(form, dict, freq).is_some())
+            .filter(|form| {
+                lexicon::apostrophe_form_rank(form, dict, freq)
+                    .is_some_and(|rank| rank <= cfg.spell_max_rank)
+            })
             .collect();
     }
     let Some(budget) = budget_for(word, cfg.spell_min_len, cfg.spell_max_dist) else {
@@ -619,6 +632,7 @@ fn assess_with_visible_context(
         let mut assessment = assess_with_visible_context(
             stem, visible, en_dict, en_freq, min_len, max_rank, max_dist, context,
         );
+        let stem_accepted = assessment.correction.is_some();
         assessment.correction = assessment.correction.and_then(|corrected| {
             let form = format!("{corrected}{suffix}");
             lexicon::apostrophe_form_rank(&form, en_dict, en_freq)
@@ -634,7 +648,11 @@ fn assess_with_visible_context(
                     best
                 })
         });
-        assessment.details.push_str("\nPreserved the apostrophe suffix and required dictionary and frequency evidence for the resulting form.");
+        assessment.details.push_str(if stem_accepted && assessment.correction.is_none() {
+            "\nThe corrected stem passed, but the complete apostrophe form failed the dictionary or frequency-rank gate."
+        } else {
+            "\nPreserved the apostrophe suffix and required dictionary and frequency evidence for the resulting form."
+        });
         return assessment;
     }
     let min_len = if min_len <= crate::config::DEFAULT_SPELL_MIN_LEN
@@ -940,7 +958,7 @@ impl<'a> Search<'a> {
     /// sample. Search only doubled letters and transpositions, using ranked
     /// stems as weaker evidence, before accepting a distant unrelated word.
     fn consider_derivatives(&mut self, word: &str, dict: Dict, freq: Freq) {
-        if word.len() < 8 {
+        if word.len() + 1 < morphology::MIN_DERIVED_WORD_LEN {
             return;
         }
         let mut consider = |bytes: &[u8]| {
@@ -2246,6 +2264,24 @@ mod tests {
     }
 
     #[test]
+    fn completion_spelling_checks_the_rank_of_the_whole_apostrophe_form() {
+        let d = crate::dictionary::en_dict();
+        let f = crate::dictionary::en_freq();
+        let mut config = Config {
+            spell_max_rank: 6_000,
+            ..Config::default()
+        };
+        let conservative = suggestions_with("recieve's", d, f, None, &config);
+        assert!(!conservative.iter().any(|word| word == "receive's"));
+        let rejected = assess_with("recieve's", d, f, 4, config.spell_max_rank, 1);
+        assert_eq!(rejected.correction, None);
+        assert!(rejected.details.contains("complete apostrophe form failed"));
+        config.spell_max_rank = 15_000;
+        let permissive = suggestions_with("recieve's", d, f, None, &config);
+        assert!(permissive.iter().any(|word| word == "receive's"));
+    }
+
+    #[test]
     fn ranked_contraction_stem_can_repair_an_existing_apostrophe_form() {
         let d = dict(&["could", "might", "should", "will", "would"]);
         let f = freq(&[("could", 200), ("should", 100), ("would", 300)]);
@@ -3236,6 +3272,9 @@ mod real_data {
             ("langauges", "languages"),
             ("mispelling", "misspelling"),
             ("mispelled", "misspelled"),
+            ("disalow", "disallow"),
+            ("mispell", "misspell"),
+            ("acented", "accented"),
             ("unhelpfull", "unhelpful"),
             ("probeml", "problem"),
             ("ropblem", "problem"),

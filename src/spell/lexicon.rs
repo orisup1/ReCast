@@ -108,7 +108,7 @@ pub(super) fn missing_apostrophe(
     Some((target, apostrophe_form_rank(target, dict, freq)?))
 }
 
-pub(super) fn apostrophe_form_rank(word: &str, dict: Dict, freq: Freq) -> Option<u32> {
+pub(crate) fn apostrophe_form_rank(word: &str, dict: Dict, freq: Freq) -> Option<u32> {
     crate::dictionary::english_form_rank(word, dict, freq).or_else(|| {
         // The corpus can split a reviewed contraction at the apostrophe.
         if !CONTRACTIONS.iter().any(|&(_, target)| target == word) {

@@ -4,6 +4,8 @@
 use super::lexicon::reviewed_repair;
 use crate::dictionary::{Dict, Freq};
 
+pub(super) const MIN_DERIVED_WORD_LEN: usize = 8;
+
 fn rank_from_base(base: &str, dict: Dict, freq: Freq) -> Option<u32> {
     let rank = freq.rank(base).filter(|rank| *rank <= 10_000)?;
     dict.contains(base).then(|| (rank * 4).max(10_000))
@@ -12,7 +14,7 @@ fn rank_from_base(base: &str, dict: Dict, freq: Freq) -> Option<u32> {
 /// An unranked derivative needs an attested dictionary stem. Discount its
 /// frequency evidence instead of borrowing the stem's full rank.
 pub(super) fn english_derived_rank(word: &str, dict: Dict, freq: Freq) -> Option<u32> {
-    if word.len() < 8 || !dict.contains(word) || freq.rank(word).is_some() {
+    if word.len() < MIN_DERIVED_WORD_LEN || !dict.contains(word) || freq.rank(word).is_some() {
         return None;
     }
     let mut best = None;
@@ -60,13 +62,15 @@ pub(super) fn possessive_plural(word: &str, dict: Dict, freq: Freq) -> Option<(S
     if stem.chars().count() < 3 || !dict.contains(word) {
         return None;
     }
-    let plural = if stem.ends_with("ות") {
-        stem.to_owned()
-    } else {
-        format!("{stem}ים")
-    };
-    let rank = rank_from_base(&plural, dict, freq)?;
-    Some((plural, rank))
+    // ות can belong to the stem itself, as in שירותיהם / שירותים.
+    let plural = format!("{stem}ים");
+    if let Some(rank) = rank_from_base(&plural, dict, freq) {
+        return Some((plural, rank));
+    }
+    if stem.ends_with("ות") {
+        return Some((stem.to_owned(), rank_from_base(stem, dict, freq)?));
+    }
+    None
 }
 
 #[cfg(test)]
@@ -111,5 +115,10 @@ mod tests {
             assert_eq!(possessive_plural(word, Dict::of(&[plural]), freq), None);
             assert_eq!(possessive_plural(word, Dict::of(&[word]), freq), None);
         }
+        let dict = Dict::of(&["מחברותיהן", "מחברות", "מחברותים"]);
+        assert_eq!(
+            possessive_plural("מחברותיהן", dict, Freq::of(&[("מחברות", 3_000)])),
+            Some(("מחברות".to_owned(), 12_000))
+        );
     }
 }

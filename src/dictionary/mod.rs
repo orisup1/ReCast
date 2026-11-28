@@ -10,7 +10,7 @@
 //! pages of the executable that the OS can drop under memory pressure rather
 //! than ~100 MB of resident heap.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::sync::OnceLock;
 
@@ -743,13 +743,14 @@ impl Case {
     fn apply(self, text: &str) -> String {
         match self {
             Case::Lower | Case::Mixed => text.to_string(),
-            Case::Upper => text.to_uppercase(),
+            Case::Upper => text.to_ascii_uppercase(),
             Case::Title | Case::DoubleInitial => {
-                let mut out = String::with_capacity(text.len());
-                let mut chars = text.chars();
-                if let Some(first) = chars.next() {
-                    out.extend(first.to_uppercase());
-                    out.push_str(chars.as_str());
+                let mut out = text.to_owned();
+                if let Some(index) = out
+                    .find(char::is_alphabetic)
+                    .filter(|&index| out.as_bytes()[index].is_ascii_alphabetic())
+                {
+                    out[index..index + 1].make_ascii_uppercase();
                 }
                 out
             }
@@ -1250,12 +1251,14 @@ fn plan_candidate(
             });
         }
     }
+    let protects_english_spelling =
+        current == Some(Language::English) && matches!(case, Case::Upper | Case::Mixed);
     if current == Some(Language::English) {
         // In English these reviewed transpositions beat accidental Hebrew words.
         // The same keys in Hebrew retain the valid Hebrew reading.
         if crate::spell::is_reviewed_short_transposition(word_en) {
             if layout_only
-                || case == Case::Upper
+                || protects_english_spelling
                 || crate::complete::ignored(word_en)
                 || crate::complete::learned(word_en)
             {
@@ -1435,7 +1438,22 @@ fn plan_candidate(
         .then(|| crate::personal::personal_candidate(typed))
         .flatten()
         .and_then(|(correction, lead)| {
-            learned_plan(&correction, word_en, word_he, current, layout_only).map(|plan| Proposal {
+            let config = Config::global();
+            // Older versions learned configured expansions as spelling pairs.
+            if !config.complete_enabled
+                && crate::complete::configured_abbreviation(visible.full, visible.word.len())
+                    .is_some_and(|(_, expansion)| {
+                        crate::personal::correction_word(&expansion) == correction
+                    })
+            {
+                return None;
+            }
+            let layout_only = layout_only || !config.spell_enabled || config.spell_max_dist == 0;
+            let plan = learned_plan(&correction, word_en, word_he, current, layout_only)?;
+            if protects_english_spelling && matches!(plan, Plan::Spell { .. }) {
+                return None;
+            }
+            Some(Proposal {
                 plan,
                 lead,
                 context_scored: false,
@@ -2273,10 +2291,14 @@ pub(crate) fn frame_bounds_for_layout(text: &str, lang: Language) -> (usize, usi
     }
 }
 
+pub(crate) fn without_word_frame(text: &str, language: Language) -> &str {
+    let (start, end) = frame_bounds_for_layout(text, language);
+    &text[byte_at_char(text, start)..byte_at_char(text, end)]
+}
+
 /// Undo exceptions use the automatic word boundaries, including wrappers.
 pub(crate) fn undo_word(text: &str, language: Language) -> &str {
-    let (start, end) = frame_bounds_for_layout(text, language);
-    let word = &text[byte_at_char(text, start)..byte_at_char(text, end)];
+    let word = without_word_frame(text, language);
     let last_letter = word.char_indices().rfind(|(_, c)| {
         c.is_alphanumeric() || (language == Language::Hebrew && crate::spell::hebrew::is_mark(*c))
     });
@@ -2507,6 +2529,7 @@ fn check_unwrapped_in_context<K: Copy>(
                 &switch_layout_to,
                 en,
                 he,
+                &shifted_en,
                 &offsets_en,
                 &offsets_he,
             ) {
@@ -2679,6 +2702,7 @@ fn check_merged_suffix<K: Copy>(
     switch_layout_to: &dyn Fn(Language) -> crate::layout::LayoutSwitch,
     en: Reading,
     he: Reading,
+    shifted_en: &[bool],
     offsets_en: &[usize],
     offsets_he: &[usize],
 ) -> Option<Outcome> {
@@ -2712,6 +2736,13 @@ fn check_merged_suffix<K: Copy>(
         {
             continue;
         }
+        // The prefix is erased on a merged-token repair. Preserve acronym
+        // and identifier casing without counting capitals in the suffix.
+        if current == Language::English
+            && matches!(Case::of(&shifted_en[..start]), Case::Upper | Case::Mixed)
+        {
+            return None;
+        }
         let suffix = &visible.word[offsets[start]..];
         // A missing-space repair preserves the complete phrase. Applying it
         // as a last-word correction would erase the preceding word.
@@ -2739,6 +2770,10 @@ fn check_merged_suffix<K: Copy>(
             switch_layout_to,
             false,
         );
+        // A configured abbreviation applies only when its key is typed as a word.
+        if outcome.rule == Some("abbreviation") {
+            return None;
+        }
         let Some(fix) = outcome.fix.take() else {
             continue;
         };
@@ -2973,10 +3008,43 @@ fn completion_offers<K: Copy>(
             &prefix[key.end..]
         )
     });
+    // Exact completions already agree with these letters. Keep their
+    // individual capitals, even when they don't follow a prose pattern.
+    let cased_prefix = matches!(case, Case::DoubleInitial | Case::Mixed).then(|| {
+        let mut shifts = shifted.iter().copied();
+        word.chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() && shifts.next() == Some(true) {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+    });
+    let mut seen = HashSet::new();
     let offers = words
         .into_iter()
-        .map(|word| format!("{head}{}{punctuation}{tail}", case.apply(&word)))
-        .filter(|word| expansion.as_ref() != Some(word));
+        .map(|candidate| {
+            let rendered = cased_prefix
+                .as_deref()
+                .zip(candidate.strip_prefix(word))
+                .map_or_else(
+                    || case.apply(&candidate),
+                    |(typed, suffix)| format!("{typed}{suffix}"),
+                );
+            // Saved words can already end in punctuation the user typed.
+            let shared = std::iter::once(punctuation.len())
+                .chain(punctuation.char_indices().rev().map(|(index, _)| index))
+                .find(|&end| rendered.ends_with(&punctuation[..end]))
+                .unwrap_or_default();
+            format!("{head}{rendered}{}{tail}", &punctuation[shared..])
+        })
+        .filter(|word| {
+            expansion.as_ref() != Some(word)
+                && (punctuation.is_empty()
+                    || (!word.eq_ignore_ascii_case(&prefix) && seen.insert(word.clone())))
+        });
     expansion.iter().cloned().chain(offers).collect()
 }
 
@@ -2996,39 +3064,30 @@ pub fn correction_candidates<K: Copy>(
     };
     let mut full = String::with_capacity(keys.len());
     let mut shifted = Vec::with_capacity(keys.len());
-    let mut word_end = 0;
     for &key in keys {
         let Some(c) = to_char(key) else {
             return Vec::new();
         };
         full.push(c);
-        if c.is_alphanumeric() || (current == Language::Hebrew && crate::spell::hebrew::is_mark(c))
-        {
-            word_end = full.len();
-        }
         if c.is_ascii_alphabetic() {
             shifted.push(shift_of(key));
         }
     }
-    let reading = Reading::new(&full, word_end);
     let (start, end) = frame_bounds_for_layout(&full, current);
-    let head: String = full.chars().take(start).collect();
-    let body: String = full.chars().skip(start).take(end - start).collect();
-    let frame_tail: String = full.chars().skip(end).collect();
-    let reading = if start == 0 {
-        reading
-    } else {
-        let word_end = body
-            .char_indices()
-            .filter(|(_, c)| {
-                c.is_alphanumeric()
-                    || (current == Language::Hebrew && crate::spell::hebrew::is_mark(*c))
-            })
-            .map(|(i, c)| i + c.len_utf8())
-            .next_back()
-            .unwrap_or(0);
-        Reading::new(&body, word_end)
-    };
+    let (start, end) = (byte_at_char(&full, start), byte_at_char(&full, end));
+    let (head, body, frame_tail) = (&full[..start], &full[start..end], &full[end..]);
+    let mut word_end = 0;
+    for (index, c) in body.char_indices() {
+        // Keep a quote attached to its letter so the Hebrew speller can
+        // protect that letter. Punctuation beyond the word stays outside.
+        let attached = current == Language::Hebrew
+            && index == word_end
+            && crate::spell::hebrew::is_spelling_decoration(c);
+        if c.is_alphanumeric() || attached {
+            word_end = index + c.len_utf8();
+        }
+    }
+    let reading = Reading::new(body, word_end);
     let (words, case) = match current {
         Language::English => (
             crate::spell::correction_suggestions(reading.word, dict, en_freq(), context),
@@ -5570,6 +5629,73 @@ mod tests {
     }
 
     #[test]
+    fn disabled_automatic_spelling_blocks_learned_spelling_but_keeps_layout_correction() {
+        const CHILD: &str = "RECAST_LEARNED_SPELL_SETTINGS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dictionary::tests::disabled_automatic_spelling_blocks_learned_spelling_but_keeps_layout_correction",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+
+        Config::update_live(|config| {
+            *config = Config::default();
+            config.personal_enabled = true;
+        });
+        crate::personal::record_explicit_confusion("watre", "water");
+        let check = |case| {
+            plan_cased(
+                "watre",
+                "שקשרק",
+                Some(Language::English),
+                case,
+                dict(&["water"]),
+                dict(&[]),
+                nofreq(),
+            )
+        };
+        assert_eq!(
+            check(Case::Lower),
+            Some(Plan::Spell {
+                text: "water".into()
+            })
+        );
+        assert_eq!(check(Case::Upper), None);
+        assert_eq!(check(Case::Mixed), None);
+        Config::update_live(|config| config.spell_enabled = false);
+        assert_eq!(check(Case::Lower), None);
+        Config::update_live(|config| {
+            config.spell_enabled = true;
+            config.spell_max_dist = 0;
+        });
+        assert_eq!(check(Case::Lower), None);
+        assert_eq!(
+            plan_for(
+                "akuo",
+                "שלום",
+                Some(Language::English),
+                dict(&[]),
+                dict(&["שלום"]),
+                nofreq(),
+            ),
+            Some(Plan::Switch {
+                lang: Language::Hebrew,
+                start: 0,
+            })
+        );
+    }
+
+    #[test]
     fn hebrew_spelling_obeys_layout_only_and_unknown_layout_guards() {
         for (current, layout_only, expected) in [
             (
@@ -5969,6 +6095,9 @@ mod tests {
         assert_eq!(Case::Upper.apply("hello"), "HELLO");
         // An expansion keeps its own inner capitals under Title case.
         assert_eq!(Case::Title.apply("by the way"), "By the way");
+        assert_eq!(Case::Title.apply("\"by the way\""), "\"By the way\"");
+        assert_eq!(Case::Title.apply("école"), "école");
+        assert_eq!(Case::Upper.apply("weiß"), "WEIß");
         // Hebrew has no case, so the pattern is a no-op there.
         assert_eq!(Case::Title.apply("שלום"), "שלום");
     }

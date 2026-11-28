@@ -18,8 +18,14 @@ enum Request {
 const MIN_SCORE_GAP: f32 = 20.0;
 const STEM_INFERENCE_COST: u32 = 12;
 const FINAL_FORM_COST: u32 = 30;
+const FINAL_FORM_TRANSPOSE_MIN_LEN: usize = 5;
+const STANDARD_RANK_LIMIT: u32 = 30_000;
 const TWO_EDIT_MIN_LEN: usize = 6;
 const TWO_EDIT_BUDGET: u32 = 180;
+
+fn two_edit_rank_limit(max_rank: u32) -> u32 {
+    max_rank.min(20_000) / 2
+}
 
 struct RankedCandidate {
     evidence: super::Candidate,
@@ -137,8 +143,19 @@ fn assess_with_visible(
         return super::Assessment::unchanged(reason);
     }
     let mut details = format!(
-        "Hebrew spelling candidates (lower score is better; scores are not confidence percentages):\nLimits: one letter edit; when enabled, two cheap edits in stems of at least {TWO_EDIT_MIN_LEN} letters with their first two letters intact, cost at most {TWO_EDIT_BUDGET}, and rank at most {}. Configured maximum frequency rank {}; unexplained single edits are limited to rank 30000.", config.spell_max_rank.min(20_000) / 2, config.spell_max_rank
+        "Hebrew spelling candidates (lower score is better; scores are not confidence percentages):\nSingle edits: configured maximum frequency rank {}. Costlier edits are limited to rank {}.",
+        config.spell_max_rank,
+        config.spell_max_rank.min(STANDARD_RANK_LIMIT)
     );
+    if config.spell_max_dist >= 2 {
+        details.push_str(&format!(
+            "\nTwo-edit stem search: at least {TWO_EDIT_MIN_LEN} letters with the first two intact, cost at most {TWO_EDIT_BUDGET}, and stem rank at most {}. A transposition plus a final-letter repair requires at least {FINAL_FORM_TRANSPOSE_MIN_LEN} letters and rank at most {}.",
+            two_edit_rank_limit(config.spell_max_rank),
+            config.spell_max_rank.min(STANDARD_RANK_LIMIT)
+        ));
+    } else {
+        details.push_str("\nTwo-edit repairs are disabled by the edit-distance limit.");
+    }
     for (text, rank, cost) in &result.rejected_rank {
         details.push_str(&format!(
             "\nRejected by frequency-rank gate: {text}: frequency rank {rank}, edit cost {cost}."
@@ -345,7 +362,7 @@ fn search(
         } else if automatic && cost <= super::COST_ADJACENT_DIAG {
             config.spell_max_rank
         } else {
-            config.spell_max_rank.min(30_000)
+            config.spell_max_rank.min(STANDARD_RANK_LIMIT)
         };
         if rank > max_rank {
             if !result.rejected_rank.iter().any(|(word, ..)| word == &text) {
@@ -418,7 +435,9 @@ fn search(
             swapped.swap(index, index + 1);
             consider(swapped.clone(), super::COST_TRANSPOSE, 1);
             // A swap at the end can put a final letter inside the word.
-            if (explicit || config.spell_max_dist >= 2) && letters.len() >= 5 {
+            if (explicit || config.spell_max_dist >= 2)
+                && letters.len() >= FINAL_FORM_TRANSPOSE_MIN_LEN
+            {
                 if index + 2 == letters.len() && medial(swapped[index].0) != swapped[index].0 {
                     let mut repaired = swapped.clone();
                     repaired[index].0 = medial(repaired[index].0);
@@ -496,7 +515,7 @@ fn search_two_edits(
     let max_rank = if explicit {
         u32::MAX
     } else {
-        max_rank.min(20_000) / 2
+        two_edit_rank_limit(max_rank)
     };
     for (prefix, stem) in
         std::iter::once(("", word)).chain(crate::dictionary::hebrew_prefix_splits(word))
@@ -653,14 +672,16 @@ pub(crate) fn is_mark(letter: char) -> bool {
     matches!(letter, '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}' | '\u{05c4}'..='\u{05c5}' | '\u{05c7}')
 }
 
+pub(crate) fn is_spelling_decoration(letter: char) -> bool {
+    is_mark(letter) || matches!(letter, '׳' | '״' | '\'' | '"')
+}
+
 fn spelling_letters(word: &str, decorated: bool) -> Option<Vec<(char, String)>> {
     let mut letters: Vec<(char, String)> = Vec::new();
     for letter in word.chars() {
         if ('א'..='ת').contains(&letter) {
             letters.push((letter, String::new()));
-        } else if decorated
-            && (is_mark(letter) || matches!(letter, '\u{05f3}' | '\u{05f4}' | '\'' | '"'))
-        {
+        } else if decorated && is_spelling_decoration(letter) {
             letters.last_mut()?.1.push(letter);
         } else {
             return None;
@@ -902,6 +923,28 @@ mod tests {
     }
 
     #[test]
+    fn service_possessive_repair_uses_the_plural_frequency() {
+        let dict = crate::dictionary::he_dict();
+        let freq = crate::dictionary::he_freq();
+        let mut config = Config {
+            spell_max_dist: 1,
+            spell_max_rank: 15_000,
+            ..Config::default()
+        };
+        let rejected = assess_with("שירותיהמ", dict, freq, None, &config);
+        assert_eq!(rejected.correction, None, "{}", rejected.details);
+        assert!(rejected
+            .details
+            .contains("Rejected by frequency-rank gate: שירותיהם"));
+        config.spell_max_rank = 30_000;
+        let accepted = assess_with("שירותיהמ", dict, freq, None, &config);
+        assert_eq!(accepted.correction.as_deref(), Some("שירותיהם"));
+        assert!(accepted
+            .details
+            .contains("ranked dictionary stem \"שירותים\""));
+    }
+
+    #[test]
     fn a_ranked_deeper_stem_survives_a_shallow_dictionary_collision() {
         for d in [
             Dict::of(&["מקלדת", "כשמקלדת", "שמקלדת"]),
@@ -1073,6 +1116,24 @@ mod tests {
             None,
         );
         assert_eq!(offers[0], "שָׁלוֹםַ!");
+        let public_offers = |text: &str| {
+            let keys: Vec<_> = text.chars().collect();
+            crate::dictionary::correction_candidates(
+                &keys,
+                Some,
+                |_| false,
+                dict,
+                Some(crate::types::Language::Hebrew),
+                None,
+            )
+        };
+        for quote in ['׳', '״', '\'', '"'] {
+            let typed = format!("שלוםז{quote}!");
+            assert!(public_offers(&typed).is_empty(), "{typed}");
+            let typed = format!("שלומ{quote}!");
+            assert_eq!(public_offers(&typed)[0], format!("שלום{quote}!"));
+        }
+        assert_eq!(public_offers("'שלוםז'!")[0], "'שלום'!");
     }
 
     #[test]
@@ -1194,11 +1255,13 @@ mod tests {
                 "{}",
                 result.details
             );
+            assert!(result.details.contains("stem rank at most 10000"));
             config.spell_max_dist = 1;
-            assert_eq!(
-                assess_with(typed, dict, freq, None, &config).correction,
-                None
-            );
+            let conservative = assess_with(typed, dict, freq, None, &config);
+            assert_eq!(conservative.correction, None);
+            assert!(conservative
+                .details
+                .contains("Two-edit repairs are disabled"));
             config.spell_max_dist = 3;
             config.spell_max_rank = 1_000;
             assert_eq!(
