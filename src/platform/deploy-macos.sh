@@ -27,9 +27,15 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_ROOT="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC_BUNDLE="$REPO_ROOT/target/bundle/$APP_NAME"
 DEST_BUNDLE="$INSTALL_DIR/$APP_NAME"
+DEST_EXECUTABLE="$DEST_BUNDLE/Contents/MacOS/recast"
+
+if [[ -e "$DEST_EXECUTABLE" ]] && ! command -v lsof >/dev/null; then
+    echo "Cannot check for running ReCast. lsof must be available to upgrade $DEST_BUNDLE." >&2
+    exit 1
+fi
 
 # ─── 2. Build the bundle ─────────────────────────────────────────────────────
 # `make bundle` builds the release binary and assembles the whole .app around
@@ -77,7 +83,7 @@ $SUDO codesign --verify --deep --strict "$STAGED_BUNDLE"
 # TCC tracks the live process, so confirm the installed copy has exited before
 # replacing its bundle. Match the executable file even for relative launches.
 installed_processes() {
-    lsof -nPt -a -d txt "$@" -- "$DEST_BUNDLE/Contents/MacOS/recast" 2>/dev/null
+    lsof -nPt -a -d txt "$@" -- "$DEST_EXECUTABLE" 2>/dev/null
 }
 if installed_processes >/dev/null; then
     echo "==> Stopping the running ReCast"

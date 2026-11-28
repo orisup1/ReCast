@@ -40,14 +40,16 @@ endif
 PREFIX ?= $(HOME)/.local
 BINDIR := $(PREFIX)/bin
 
-# Linux service path
-SYSTEMD_DIR  := $(if $(XDG_CONFIG_HOME),$(XDG_CONFIG_HOME),$(HOME)/.config)/systemd/user
+# XDG requires an absolute path. The dot keeps leading whitespace from turning
+# a relative path into a match when checking the first word.
+SYSTEMD_DIR  := $(if $(filter ./%,$(firstword .$(XDG_CONFIG_HOME))),$(XDG_CONFIG_HOME),$(HOME)/.config)/systemd/user
 SYSTEMD_UNIT := $(SYSTEMD_DIR)/recast.service
 
 # macOS service path
 LAUNCHD_DIR   := $(HOME)/Library/LaunchAgents
 LAUNCHD_LABEL := org.recast
 LAUNCHD_PLIST := $(LAUNCHD_DIR)/$(LAUNCHD_LABEL).plist
+LAUNCHD_LOG_DIR := $(HOME)/Library/Logs/ReCast
 
 CARGO   ?= cargo
 INSTALL ?= install
@@ -71,29 +73,30 @@ NOTARY_PROFILE ?= recast-notary
 BIN_NAME := recast
 BIN_SRC  := target/release/$(BIN_NAME)
 BIN_DST  := $(BINDIR)/$(BIN_NAME)
-export BINDIR BIN_DST SYSTEMD_DIR SYSTEMD_UNIT LAUNCHD_DIR LAUNCHD_PLIST
+export BINDIR BIN_DST SYSTEMD_DIR SYSTEMD_UNIT LAUNCHD_DIR LAUNCHD_PLIST LAUNCHD_LOG_DIR
 
-# Sources that should retrigger a build of $(BIN_SRC). Listed explicitly so
-# the file-target dependency does the right thing — `cargo build` itself is
-# fast on a no-op rebuild, but the explicit list lets `make install` skip
-# the cargo invocation when nothing has changed.
-SRC := Cargo.toml Cargo.lock build.rs \
-        en_dict.txt he_dict.txt en_freq.txt he_freq.txt en_tech.txt \
-        src/phrases.tsv src/phrase_counts.tsv src/intent_counts.tsv \
-        assets/tray-icon.rgba assets/tray-template.rgba assets/banner-logo.rgba \
-        assets/recast.ico scripts/linux_desktop.py \
-        $(shell find src -type f -name '*.rs' 2>/dev/null)
+# Cargo tracks source deletions, compiler flags, and build settings even when
+# the existing binary is newer than all remaining source files.
+SRC := force-cargo-build
 
-assets/tray-icon.rgba: assets/banner-logo.svg
+# Normal builds use the checked-in tray icon, regardless of checkout timestamps.
+tray-icon:
 	@echo "Regenerating 32x32 transparent tray-icon.rgba..."
-	@magick -background none "$<" -resize 32x32 -depth 8 RGBA:"$@" \
-	  || (echo "ERROR: ImageMagick (magick) required. Install via: brew install imagemagick" && exit 1)
+	@set -e; \
+	  if ! command -v magick >/dev/null; then \
+	    echo "ERROR: ImageMagick (magick) is required to regenerate the tray icon." >&2; exit 1; \
+	  fi; \
+	  staged=$$(mktemp assets/.recast-tray-icon.XXXXXXXX); \
+	  trap 'rm -f "$$staged"' EXIT; \
+	  trap 'exit 1' HUP INT TERM; \
+	  magick -background none assets/banner-logo.svg -resize 32x32 -depth 8 "RGBA:$$staged"; \
+	  if [ "$$(wc -c < "$$staged" | tr -d '[:space:]')" != 4096 ]; then \
+	    echo "ERROR: Expected 4096 bytes of tray icon RGBA data." >&2; exit 1; \
+	  fi; \
+	  chmod 644 "$$staged"; \
+	  mv -f "$$staged" assets/tray-icon.rgba
 
-# `make tray-icon` was listed in .PHONY and in `help` without ever existing as a
-# target, so asking for it by name was an error. It is the file rule above.
-tray-icon: assets/tray-icon.rgba
-
-.PHONY: all build clean rebuild install uninstall deploy run bench help \
+.PHONY: all build force-cargo-build clean rebuild install uninstall deploy run bench help \
 	tray-icon version bundle bundle-plist sign dist notarize app \
 	service service-uninstall \
 	service-linux service-uninstall-linux \
@@ -143,7 +146,7 @@ uninstall:
 deploy: clean
 	$(MAKE) install
 
-run: build
+run:
 	$(CARGO) run --release --target-dir target -- $(ARGS)
 
 # Stable, opt-in microbenchmarks. They print latency/throughput without making
@@ -157,7 +160,8 @@ service-uninstall: $(SERVICE_UNINSTALL_TARGET)
 
 # ─── Linux: systemd --user ────────────────────────────────────────────────
 # graphical-session.target already orders its enabled services before itself.
-service-linux: install setup-input-group
+service-linux: install
+	$(MAKE) setup-input-group
 	@mkdir -p "$$SYSTEMD_DIR"
 	@case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
 	  unit_bin=$$(printf '%s' "$$bin_path" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g') && \
@@ -186,26 +190,33 @@ service-linux: install setup-input-group
 
 setup-input-group:
 	@echo "Checking for 'input' group membership..."
-	@if id -nG $$USER | grep -qw input; then \
-		echo "User $$USER is already in the 'input' group."; \
-	else \
-		echo "User $$USER is NOT in the 'input' group."; \
-		echo "Attempting to add $$USER to the 'input' group (requires sudo)..."; \
-		sudo usermod -aG input $$USER && \
-		echo "Added $$USER to 'input' group. Please log out and back in for changes to take effect."; \
-	fi
+	@set -e; \
+	  account=$$(id -un); \
+	  groups=$$(id -nG "$$account"); \
+	  case " $$groups " in \
+	    *" input "*) echo "User $$account is already in the 'input' group." ;; \
+	    *) echo "Adding $$account to the 'input' group (requires sudo)..."; \
+	       sudo usermod -aG input -- "$$account"; \
+	       echo "Added $$account to 'input' group. Please log out and back in for changes to take effect." ;; \
+	  esac
 
 service-uninstall-linux:
-	-systemctl --user disable --now recast.service
-	@rm -f "$$SYSTEMD_UNIT"
-	systemctl --user daemon-reload
-	@echo "systemd --user service stopped and removed"
+	@set -e; \
+	  if [ ! -e "$$SYSTEMD_UNIT" ] && [ ! -L "$$SYSTEMD_UNIT" ]; then \
+	    echo "No ReCast service unit found at $$SYSTEMD_UNIT."; exit 0; \
+	  fi; \
+	  systemctl --user stop recast.service; \
+	  systemctl --user disable recast.service; \
+	  rm -f "$$SYSTEMD_UNIT"; \
+	  systemctl --user daemon-reload; \
+	  echo "systemd --user service stopped and removed"
 
 # ─── macOS: launchd LaunchAgent ───────────────────────────────────────────
 service-macos: install
-	@mkdir -p "$$LAUNCHD_DIR"
+	@mkdir -p "$$LAUNCHD_DIR" "$$LAUNCHD_LOG_DIR"
 	@case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
 	  xml_bin=$$(printf '%s' "$$bin_path" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g') && \
+	  xml_logs=$$(printf '%s' "$$LAUNCHD_LOG_DIR" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g') && \
 	  printf '%s\n' \
 	  '<?xml version="1.0" encoding="UTF-8"?>' \
 	  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -218,8 +229,8 @@ service-macos: install
 	  '    </array>' \
 	  '    <key>RunAtLoad</key><true/>' \
 	  '    <key>KeepAlive</key><true/>' \
-	  '    <key>StandardOutPath</key><string>/tmp/recast.out.log</string>' \
-	  '    <key>StandardErrorPath</key><string>/tmp/recast.err.log</string>' \
+	  "    <key>StandardOutPath</key><string>$$xml_logs/recast.out.log</string>" \
+	  "    <key>StandardErrorPath</key><string>$$xml_logs/recast.err.log</string>" \
 	  '</dict>' \
 	  '</plist>' \
 	  > "$$LAUNCHD_PLIST"
@@ -229,7 +240,7 @@ service-macos: install
 	@echo "launchd LaunchAgent installed and started."
 	@echo "  plist:  $$LAUNCHD_PLIST"
 	@echo "  status: launchctl list | grep $(LAUNCHD_LABEL)"
-	@echo "  logs:   tail -f /tmp/recast.err.log"
+	@echo "  logs:   tail -f \"$$LAUNCHD_LOG_DIR/recast.err.log\""
 
 service-uninstall-macos:
 	-launchctl unload "$$LAUNCHD_PLIST" 2>/dev/null
@@ -261,19 +272,36 @@ sign:
 
 # `ditto` preserves the signature, executable bit, and macOS metadata.
 dist: bundle
-	@mkdir -p target/bundle
-	ditto -c -k --sequesterRsrc --keepParent $(APP_BUNDLE) $(APP_ZIP)
+	@set -e; \
+	  if [ -d "$(APP_ZIP)" ]; then \
+	    echo "Cannot replace directory $(APP_ZIP) with the archive." >&2; exit 1; \
+	  fi; \
+	  staged=$$(mktemp -d "$$(dirname "$(APP_ZIP)")/.recast-dist.XXXXXXXX"); \
+	  trap 'rm -rf "$$staged"' EXIT; \
+	  trap 'exit 1' HUP INT TERM; \
+	  ditto -c -k --sequesterRsrc --keepParent "$(APP_BUNDLE)" "$$staged/ReCast.app.zip"; \
+	  mv -f "$$staged/ReCast.app.zip" "$(APP_ZIP)"
 
 # Store credentials first with:
 # xcrun notarytool store-credentials $(NOTARY_PROFILE) ...
-notarize: dist
-	@if [ "$(CODESIGN_ID)" = "-" ]; then \
+notarize:
+	@if [ -z "$(CODESIGN_ID)" ] || [ "$(CODESIGN_ID)" = "-" ]; then \
 		echo "CODESIGN_ID must be a Developer ID Application identity" >&2; exit 1; \
 	fi
-	xcrun notarytool submit $(APP_ZIP) --keychain-profile "$(NOTARY_PROFILE)" --wait
-	xcrun stapler staple $(APP_BUNDLE)
-	ditto -c -k --sequesterRsrc --keepParent $(APP_BUNDLE) $(APP_ZIP).notarized
-	mv $(APP_ZIP).notarized $(APP_ZIP)
+	@if [ -d "$(APP_ZIP)" ]; then \
+		echo "Cannot replace directory $(APP_ZIP) with the archive." >&2; exit 1; \
+	fi
+	$(MAKE) bundle
+	@set -e; \
+	  staged=$$(mktemp -d "$$(dirname "$(APP_ZIP)")/.recast-notary.XXXXXXXX"); \
+	  trap 'rm -rf "$$staged"' EXIT; \
+	  trap 'exit 1' HUP INT TERM; \
+	  ditto -c -k --sequesterRsrc --keepParent "$(APP_BUNDLE)" "$$staged/submission.zip"; \
+	  xcrun notarytool submit "$$staged/submission.zip" --keychain-profile "$(NOTARY_PROFILE)" --wait; \
+	  xcrun stapler staple "$(APP_BUNDLE)"; \
+	  xcrun stapler validate "$(APP_BUNDLE)"; \
+	  ditto -c -k --sequesterRsrc --keepParent "$(APP_BUNDLE)" "$$staged/ReCast.app.zip"; \
+	  mv -f "$$staged/ReCast.app.zip" "$(APP_ZIP)"
 
 # macOS .app: build, restage the bundle in target/bundle/, install it to /Applications
 # and reset the TCC grants (macOS keys Input Monitoring and Accessibility to a

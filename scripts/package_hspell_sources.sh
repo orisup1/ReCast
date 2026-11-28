@@ -2,14 +2,21 @@
 set -euo pipefail
 
 output=${1:?Usage: bash scripts/package_hspell_sources.sh OUTPUT.tar.gz}
-root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-stage=$(mktemp -d)
+root=$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+if [[ -d "$output" ]]; then
+    echo "Cannot replace directory $output with the archive." >&2
+    exit 1
+fi
+stage=$(mktemp -d "$(dirname "$output")/.recast-hspell.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' HUP INT TERM
+sources="$stage/sources"
+mkdir "$sources"
 
 download() {
     curl --fail --silent --show-error --location --retry 3 --max-time 60 \
-        --output "$stage/$2" "$1"
-    printf '%s  %s\n' "$3" "$2" >> "$stage/SHA256SUMS"
+        --output "$sources/$2" "$1"
+    printf '%s  %s\n' "$3" "$2" >> "$sources/SHA256SUMS"
 }
 
 hspell=https://hspell.sourceforge.net
@@ -31,6 +38,7 @@ download "$libreoffice/he_IL.aff" he_IL.aff \
 download "$libreoffice/README_he_IL.txt" README_he_IL.txt \
     3212469adc6113e77939c20de2c29b9cec6c917d0cae80f2554cac092198e682
 
-(cd "$stage" && shasum -a 256 --check SHA256SUMS)
-python3 "$root/scripts/verify_hebrew_sources.py" "$stage/he_IL.dic"
-COPYFILE_DISABLE=1 tar -czf "$output" -C "$stage" .
+(CDPATH= cd "$sources" && shasum -a 256 --check SHA256SUMS)
+python3 "$root/scripts/verify_hebrew_sources.py" "$sources/he_IL.dic"
+COPYFILE_DISABLE=1 tar -czf "$stage/archive.tar.gz" -C "$sources" .
+mv -f "$stage/archive.tar.gz" "$output"

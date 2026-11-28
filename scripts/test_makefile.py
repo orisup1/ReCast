@@ -12,6 +12,45 @@ import unittest
 
 @unittest.skipUnless(shutil.which("make"), "make is not installed")
 class BuildOrderingTests(unittest.TestCase):
+    def test_install_honors_changed_compiler_flags(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            cargo = root / "cargo"
+            cargo.write_text('#!/bin/sh\nmkdir -p target/release\nprintf "%s" "$RUSTFLAGS" > target/release/recast\n')
+            cargo.chmod(0o755)
+            for flags in ("-C opt-level=1", "-C opt-level=2"):
+                subprocess.run(
+                    ["make", "-f", str(makefile), "install", "PREFIX=installed", "CARGO=./cargo"],
+                    cwd=root, env={**os.environ, "RUSTFLAGS": flags}, check=True, capture_output=True,
+                )
+                self.assertEqual((root / "installed/bin/recast").read_text(), flags)
+
+    def test_normal_build_does_not_regenerate_shipped_tray_icon(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            icon = root / "assets/tray-icon.rgba"
+            icon.parent.mkdir()
+            icon.write_bytes(b"original")
+            os.utime(icon, (1, 1))
+            (icon.parent / "banner-logo.svg").touch()
+            magick = root / "magick"
+            magick.write_text('#!/bin/sh\nfor arg; do output=$arg; done\nprintf partial > "${output#RGBA:}"\nexit 1\n')
+            magick.chmod(0o755)
+            command = ["make", "-f", str(makefile)]
+            options = dict(cwd=root, capture_output=True, text=True,
+                           env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"})
+
+            subprocess.run([*command, "build", "SRC=assets/tray-icon.rgba", "CARGO=true"],
+                           check=True, **options)
+            result = subprocess.run([*command, "tray-icon"], **options)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(icon.read_bytes(), b"original")
+            self.assertEqual(list(icon.parent.glob(".recast-tray-icon.*")), [])
+
     def test_install_keeps_previous_binary_if_copy_fails(self):
         makefile = Path(__file__).resolve().parents[1] / "Makefile"
         with tempfile.TemporaryDirectory() as directory:
@@ -35,10 +74,80 @@ class BuildOrderingTests(unittest.TestCase):
             self.assertEqual(installed.read_text(), "working binary\n")
             self.assertEqual(list(installed.parent.iterdir()), [installed])
 
+    def test_dist_preserves_existing_zip_until_success(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            archive = root / "target/bundle/ReCast.app.zip"
+            archive.parent.mkdir(parents=True)
+            archive.write_text("previous\n")
+            ditto = root / "ditto"
+            ditto.write_text('#!/bin/sh\nfor arg; do output=$arg; done\necho candidate > "$output"\n'
+                             '[ "$FAIL_DITTO" = 0 ]\n')
+            ditto.chmod(0o755)
+            for fail, expected in ((1, "previous"), (0, "candidate")):
+                with self.subTest(fail=fail):
+                    result = subprocess.run(
+                        ["make", "-f", str(makefile), "-o", "bundle", "dist"], cwd=root,
+                        env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAIL_DITTO": str(fail)},
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, fail == 0, result.stderr)
+                    self.assertEqual(archive.read_text().strip(), expected)
+                    self.assertEqual(list(archive.parent.iterdir()), [archive])
+
+    def test_notarize_preserves_existing_zip_until_success(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(makefile, root / "Makefile")
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            for path in ("target/release/recast", "assets/recast.icns", "LICENSE", "licenses/test.txt", "licenses/test.tsv"):
+                fixture = root / path
+                fixture.parent.mkdir(parents=True, exist_ok=True)
+                fixture.touch()
+            archive = root / "target/bundle/ReCast.app.zip"
+            archive.parent.mkdir()
+            commands = {
+                "codesign": "true",
+                "ditto": 'for argument; do output=$argument; done\n'
+                         'if [ -e stapled ]; then echo stapled; else echo unsigned; fi > "$output"',
+                "xcrun": 'if [ "$1" = notarytool ] && [ "$FAIL_NOTARY" = 1 ]; then exit 1; fi\n'
+                         'if [ "$1 $2" = "stapler staple" ]; then touch stapled; fi',
+            }
+            for command, body in commands.items():
+                stub = root / command
+                stub.write_text(f"#!/bin/sh\n{body}\n")
+                stub.chmod(0o755)
+            for identity, fail_notary, expected in (("-", False, "previous"), ("Test ID", True, "previous"), ("Test ID", False, "stapled")):
+                with self.subTest(identity=identity, fail_notary=fail_notary):
+                    archive.write_text("previous\n")
+                    result = subprocess.run(
+                        ["make", "notarize", "SRC=", f"CODESIGN_ID={identity}"], cwd=root,
+                        env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAIL_NOTARY": str(int(fail_notary))},
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, expected == "stapled", result.stderr)
+                    self.assertEqual(archive.read_text().strip(), expected)
+                    self.assertEqual(list(archive.parent.glob(".recast-notary.*")), [])
+
+            archive.unlink()
+            archive.mkdir()
+            result = subprocess.run(
+                ["make", "notarize", "SRC=", "CODESIGN_ID=Test ID"], cwd=root,
+                env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}", "FAIL_NOTARY": "0"},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Cannot replace directory", result.stderr)
+            self.assertEqual(list(archive.iterdir()), [])
+
     def test_service_paths_survive_spaces_and_special_characters(self):
         makefile = Path(__file__).resolve().parents[1] / "Makefile"
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
+            shutil.copyfile(makefile, root / "Makefile")
             (root / "Cargo.toml").write_text('version = "0.0.0"\n')
             binary = root / "target/release/recast"
             binary.parent.mkdir(parents=True)
@@ -47,19 +156,35 @@ class BuildOrderingTests(unittest.TestCase):
                 stub = root / tool
                 stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {tool}.log\n")
                 stub.chmod(0o755)
+            id_tool = root / "id"
+            id_tool.write_text("#!/bin/sh\necho input\n")
+            id_tool.chmod(0o755)
             prefix = root / "Tools & <Games> 100%"
-            for target in ("service-macos", "service-linux"):
+            user_home = root / "Home & <Test>"
+            custom_config = root / "settings dir"
+            relative_config = "relative settings /nested"
+            for target, config in (("service-macos", custom_config), ("service-linux", custom_config),
+                                   ("service-linux", relative_config)):
                 subprocess.run(
-                    ["make", "-f", str(makefile), "-o", "setup-input-group", target,
-                     "SRC=", f"PREFIX={prefix}", f"HOME={root}/test home", f"XDG_CONFIG_HOME={root}/settings dir"],
+                    ["make", target,
+                     "SRC=", f"PREFIX={prefix}", f"HOME={user_home}", f"XDG_CONFIG_HOME={config}"],
                     cwd=root, env={**os.environ, "PATH": str(root) + ":" + os.environ["PATH"]},
                     capture_output=True, text=True, check=True,
                 )
             installed = str(prefix / "bin/recast")
-            plist = root / "test home/Library/LaunchAgents/org.recast.plist"
-            self.assertEqual(plistlib.loads(plist.read_bytes())["ProgramArguments"], [installed])
+            plist = user_home / "Library/LaunchAgents/org.recast.plist"
+            launch_agent = plistlib.loads(plist.read_bytes())
+            self.assertEqual(launch_agent["ProgramArguments"], [installed])
+            logs = user_home / "Library/Logs/ReCast"
+            self.assertTrue(logs.is_dir())
+            self.assertEqual(launch_agent["StandardOutPath"], str(logs / "recast.out.log"))
+            self.assertEqual(launch_agent["StandardErrorPath"], str(logs / "recast.err.log"))
             unit = root / "settings dir/systemd/user/recast.service"
             unit_lines = unit.read_text().splitlines()
+            default_unit = user_home / ".config/systemd/user/recast.service"
+            self.assertTrue(default_unit.is_file())
+            self.assertEqual(default_unit.read_bytes(), unit.read_bytes())
+            self.assertFalse((root / relative_config).exists())
             self.assertIn(f'ExecStart="{installed.replace("%", "%%")}"', unit_lines)
             self.assertIn("After=graphical-session-pre.target", unit_lines)
             self.assertIn("PartOf=graphical-session.target", unit_lines)
@@ -67,8 +192,78 @@ class BuildOrderingTests(unittest.TestCase):
             self.assertNotIn("After=graphical-session.target", unit_lines)
             self.assertEqual(
                 (root / "systemctl.log").read_text().splitlines(),
-                ["--user daemon-reload", "--user enable recast.service", "--user restart recast.service"],
+                ["--user daemon-reload", "--user enable recast.service", "--user restart recast.service"] * 2,
             )
+
+    def test_linux_service_uninstall_keeps_unit_until_stop_and_disable_succeed(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            unit = root / "systemd/user/recast.service"
+            unit.parent.mkdir(parents=True)
+            unit.write_text("previous unit\n")
+            systemctl = root / "systemctl"
+            systemctl.write_text('#!/bin/sh\necho "$2" >> systemctl.log\n'
+                                 '[ "$3" != --now ] && [ "$2" != "$FAIL_SYSTEMCTL" ]\n')
+            systemctl.chmod(0o755)
+            log = root / "systemctl.log"
+            for failure, commands in (("stop", ["stop"]), ("disable", ["stop", "disable"]),
+                                      ("", ["stop", "disable", "daemon-reload"]), ("", [])):
+                with self.subTest(failure=failure, commands=commands):
+                    log.unlink(missing_ok=True)
+                    result = subprocess.run(
+                        ["make", "-f", str(makefile), "service-uninstall-linux", f"XDG_CONFIG_HOME={root}"],
+                        cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                                       "FAIL_SYSTEMCTL": failure}, capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, not failure, result.stderr)
+                    self.assertEqual(unit.exists(), bool(failure))
+                    self.assertEqual(log.read_text().splitlines() if log.exists() else [], commands)
+
+    def test_parallel_service_failure_does_not_change_group_membership(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(makefile, root / "Makefile")
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            for name, body in {"cargo": "sleep 1; exit 1", "id": "[ \"$1\" = -un ] && echo fixture-user || echo video",
+                               "sudo": "touch input-group-modified"}.items():
+                stub = root / name
+                stub.write_text(f"#!/bin/sh\n{body}\n")
+                stub.chmod(0o755)
+            result = subprocess.run(
+                ["make", "-j2", "service-linux", "SRC=Cargo.toml", "PREFIX=installed"],
+                cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}"},
+                capture_output=True, text=True, timeout=5,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / "input-group-modified").exists())
+
+    def test_input_group_setup_checks_exact_group_for_current_account(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            for name, body in {
+                "id": '[ "$1" = -un ] && echo fixture-user || echo "$FIXTURE_GROUPS"',
+                "sudo": 'printf "%s\\n" "$@" > sudo.args',
+            }.items():
+                stub = root / name
+                stub.write_text(f"#!/bin/sh\n{body}\n")
+                stub.chmod(0o755)
+            sudo_args = root / "sudo.args"
+            for groups, expected in (("video-input audio", "usermod\n-aG\ninput\n--\nfixture-user\n"),
+                                     ("video input audio", None)):
+                with self.subTest(groups=groups):
+                    sudo_args.unlink(missing_ok=True)
+                    subprocess.run(
+                        ["make", "-f", str(makefile), "setup-input-group"], cwd=root,
+                        env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                             "USER": "stale-user", "FIXTURE_GROUPS": groups},
+                        capture_output=True, text=True, check=True,
+                    )
+                    self.assertEqual(sudo_args.read_text() if sudo_args.exists() else None, expected)
 
     def test_parallel_rebuild_and_deploy_use_a_fresh_binary(self):
         makefile = Path(__file__).resolve().parents[1] / "Makefile"
