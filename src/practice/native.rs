@@ -25,7 +25,10 @@ impl Window {
         )?;
         let mut practice = Self { form };
         super::opened(control);
-        practice.update(control, &crate::platform::status(control))?;
+        if let Err(error) = practice.update(control, &crate::platform::status(control)) {
+            control.practice_open.store(false, Ordering::Relaxed);
+            return Err(error);
+        }
         practice.form.show();
         practice.focus();
         Ok(practice)

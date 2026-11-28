@@ -203,10 +203,20 @@ fn main() {
         return;
     }
     if args.len() > 1 {
-        if let Some(command) = args
-            .iter()
-            .find(|arg| matches!(arg.as_str(), "--write-config" | "--clear-personal-data"))
-        {
+        if let Some(command) = args.iter().find(|arg| {
+            matches!(
+                arg.as_str(),
+                "-s" | "--stop"
+                    | "--status"
+                    | "--write-config"
+                    | "--clear-personal-data"
+                    | "-v"
+                    | "-V"
+                    | "--version"
+                    | "-h"
+                    | "--help"
+            )
+        }) {
             eprintln!("Use {command} without other options.");
             process::exit(2);
         }
@@ -367,10 +377,10 @@ fn main() {
 ///
 /// Silent when nothing else was running, which is almost always. Everything it
 /// does print is something the user would otherwise have to work out from
-/// symptoms: a service that is now off, or a duplicate that could not be
-/// stopped and is about to double every correction.
+/// symptoms: a service that stopped or a peer that blocked startup.
 fn clear_the_way() {
     let mut supervised = None;
+    let mut survived = false;
     for (pid, outcome) in instance::replace_running() {
         match outcome {
             instance::Outcome::Ended => {
@@ -388,10 +398,8 @@ fn clear_the_way() {
                 supervised = Some(stop);
             }
             instance::Outcome::Survived => {
-                eprintln!(
-                    "Warning: could not stop the ReCast already running (pid {pid}) — \
-                     with two running, every correction happens twice."
-                );
+                eprintln!("Could not stop the ReCast already running (pid {pid}).");
+                survived = true;
             }
         }
     }
@@ -400,6 +408,8 @@ fn clear_the_way() {
             "Stopping it here would only make the service manager start it again.\n\
              To stop it: {stop}"
         );
+    }
+    if supervised.is_some() || survived {
         process::exit(1);
     }
 }

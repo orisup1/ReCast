@@ -3,10 +3,11 @@ use super::textkeys;
 use crate::dictionary::Dict;
 use crate::types::{AppControl, Language};
 use rdev::Key;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 type Typed = engine::Typed<Key>;
 
 const T3_BUNDLE_ID: &str = "com.t3tools.t3code";
@@ -606,7 +607,7 @@ unsafe fn deferred_gestures_only(events: &[DeferredEvent]) -> bool {
 }
 
 fn queued_gestures(events: impl Iterator<Item = (u32, Key, u64)>) -> bool {
-    let mut held = HashMap::new();
+    let mut held = HashSet::new();
     for (kind, key, flags) in events {
         if !gesture_input(kind, key, flags) {
             return false;
@@ -614,19 +615,15 @@ fn queued_gestures(events: impl Iterator<Item = (u32, Key, u64)>) -> bool {
         if kind == KCG_EVENT_FLAGS_CHANGED {
             if let Some(bit) = device_flag(key) {
                 if flags & bit != 0 {
-                    held.insert(key, ());
+                    held.insert(key);
                 } else {
                     held.remove(&key);
                 }
             }
         }
     }
-    // An unfinished hold must not acquire a fresh tap timestamp at replay time.
+    // Keep gesture context only for completed modifier sequences.
     held.is_empty()
-}
-
-fn within_gesture_window(pressed: u64, released: u64, ceiling: std::time::Duration) -> bool {
-    released >= pressed && u128::from(released - pressed) <= ceiling.as_nanos()
 }
 
 unsafe fn replay_deferred(
@@ -635,46 +632,11 @@ unsafe fn replay_deferred(
     events: Vec<DeferredEvent>,
 ) {
     let gestures_only = deferred_gestures_only(&events);
-    let mut modifier_down = HashMap::new();
-    let mut action_released = None;
     if !gestures_only {
         ctx.forget_everything();
     }
     for event in events {
         if gestures_only {
-            if event.kind == KCG_EVENT_FLAGS_CHANGED {
-                let key = key_from_code(CGEventGetIntegerValueField(
-                    event.event,
-                    KCG_KEYBOARD_EVENT_KEYCODE,
-                ) as u16);
-                let timestamp = CGEventGetTimestamp(event.event);
-                if let Some(bit) = device_flag(key) {
-                    if CGEventGetFlags(event.event) & bit != 0 {
-                        modifier_down.insert(key, timestamp);
-                    } else {
-                        let mut state = crate::types::lock_forgiving(&ctx.state);
-                        let action = state.action_down.is_some();
-                        if modifier_down.remove(&key).is_some_and(|pressed| {
-                            !within_gesture_window(pressed, timestamp, engine::TAP_MAX)
-                        }) {
-                            state.action_down = None;
-                            state.completion_down = None;
-                        }
-                        if action {
-                            if action_released.is_some_and(|previous| {
-                                !within_gesture_window(
-                                    previous,
-                                    timestamp,
-                                    engine::DOUBLE_TAP_WINDOW,
-                                )
-                            }) {
-                                state.last_action_tap = None;
-                            }
-                            action_released = Some(timestamp);
-                        }
-                    }
-                }
-            }
             capture_event(ctx, event.kind, event.event);
         } else {
             let key = key_from_code(CGEventGetIntegerValueField(
@@ -834,6 +796,7 @@ fn preview_acceptance_key(key: Key, flags: u64) -> bool {
 }
 
 unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEventRef) {
+    let timestamp = SystemTime::UNIX_EPOCH + Duration::from_nanos(CGEventGetTimestamp(cg_event));
     match event_type {
         KCG_EVENT_KEY_DOWN => {
             let flags = CGEventGetFlags(cg_event);
@@ -851,15 +814,20 @@ unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEve
                     }
                 }
             }
-            ctx.key_press(key);
+            ctx.key_event(key, true, timestamp);
         }
         KCG_EVENT_KEY_UP => {
             let code = CGEventGetIntegerValueField(cg_event, KCG_KEYBOARD_EVENT_KEYCODE) as u16;
-            ctx.key_release(key_from_code(code));
+            ctx.key_event(key_from_code(code), false, timestamp);
         }
         KCG_EVENT_FLAGS_CHANGED => {
             let code = CGEventGetIntegerValueField(cg_event, KCG_KEYBOARD_EVENT_KEYCODE) as u16;
-            handle_flags_changed(ctx, key_from_code(code), CGEventGetFlags(cg_event));
+            handle_flags_changed(
+                ctx,
+                key_from_code(code),
+                CGEventGetFlags(cg_event),
+                timestamp,
+            );
         }
         KCG_EVENT_LEFT_MOUSE_DOWN
         | KCG_EVENT_RIGHT_MOUSE_DOWN
@@ -881,7 +849,7 @@ unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEve
 /// The documented `kCGEventFlagMask*` constants say "a shift is down" without
 /// saying which one, so the *device-dependent* bits are what distinguish left
 /// from right — and this whole feature is built on telling them apart.
-fn handle_flags_changed(ctx: &Arc<Engine<Mac>>, key: Key, flags: u64) {
+fn handle_flags_changed(ctx: &Arc<Engine<Mac>>, key: Key, flags: u64, timestamp: SystemTime) {
     if key == Key::Function {
         // Globe/Fn can switch input sources or open the Character Viewer.
         ctx.forget_everything();
@@ -897,11 +865,7 @@ fn handle_flags_changed(ctx: &Arc<Engine<Mac>>, key: Key, flags: u64) {
     let Some(bit) = device_flag(key) else {
         return;
     };
-    if flags & bit != 0 {
-        ctx.key_press(key);
-    } else {
-        ctx.key_release(key);
-    }
+    ctx.key_event(key, flags & bit != 0, timestamp);
 }
 
 /// The device-dependent flag bit for one side of a modifier pair, for the
@@ -1187,7 +1151,12 @@ pub fn setup_guidance() -> bool {
                     );
                 }
             }
-            SetupAction::Quit => return false,
+            SetupAction::Quit => match crate::daemon::stop_launch_agent(std::process::id()) {
+                Ok(_) => return false,
+                Err(error) => {
+                    crate::notify::dialog("Could not quit ReCast", &error.to_string(), &["OK"]);
+                }
+            },
         }
     }
 }
@@ -1213,7 +1182,7 @@ pub fn setup_event_tap(
 
     // Silent on the way up, like Linux and Windows: the banner has already
     // greeted a terminal launch, and under the LaunchAgent this would only
-    // ever land in /tmp/recast.out.log.
+    // ever land in the LaunchAgent log.
     let ctx = Engine::<Mac>::new(en_dict, he_dict, control, AtomicBool::new(false));
 
     if CTX.set(ctx).is_err() {
@@ -1682,7 +1651,7 @@ mod setup_tests {
         {
             let mut state = crate::types::lock_forgiving(&engine.state);
             state.held_keys.extend([Key::Tab, Key::ControlLeft]);
-            state.action_down = Some(std::time::Instant::now());
+            state.action_down = Some(std::time::SystemTime::now());
             state.layout_hotkey = true;
         }
         assert!(CTX.set(Arc::clone(&engine)).is_ok());
@@ -1756,9 +1725,9 @@ mod setup_tests {
                     key: Key::KeyA,
                     shift: false,
                 });
-                state.last_action_tap = Some(std::time::Instant::now());
+                state.last_action_tap = Some(std::time::SystemTime::now());
             }
-            handle_flags_changed(&engine, key_from_code(63), flags);
+            handle_flags_changed(&engine, key_from_code(63), flags, SystemTime::now());
             let state = crate::types::lock_forgiving(&engine.state);
             assert!(state.keys.is_empty());
             assert!(state.last_action_tap.is_none());
@@ -1844,25 +1813,49 @@ mod setup_tests {
     }
 
     #[test]
-    fn replay_preserves_physical_hold_and_double_tap_limits() {
-        assert!(within_gesture_window(10, 300_000_010, engine::TAP_MAX));
-        assert!(!within_gesture_window(10, 300_000_011, engine::TAP_MAX));
-        assert!(within_gesture_window(
-            10,
-            500_000_010,
-            engine::DOUBLE_TAP_WINDOW
-        ));
-        assert!(!within_gesture_window(
-            10,
-            500_000_011,
-            engine::DOUBLE_TAP_WINDOW
-        ));
-        assert!(!within_gesture_window(10, 9, engine::TAP_MAX));
+    fn deferred_releases_use_physical_hold_and_double_tap_limits() {
         let down = (KCG_EVENT_FLAGS_CHANGED, Key::ControlLeft, 0x0000_0001);
         let up = (KCG_EVENT_FLAGS_CHANGED, Key::ControlLeft, 0);
         assert!(queued_gestures([down, up].into_iter()));
         assert!(queued_gestures([up].into_iter()));
         assert!(!queued_gestures([down].into_iter()));
+
+        let engine = Engine::<Mac>::new(
+            Dict::of(&["receive"]),
+            Dict::of(&["שלום"]),
+            Arc::new(AppControl::new_for_test()),
+            AtomicBool::new(false),
+        );
+        // Exercise the tracked-word gesture path without desktop focus queries.
+        crate::types::lock_forgiving(&engine.state)
+            .keys
+            .push(Typed {
+                key: Key::KeyA,
+                shift: false,
+            });
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        // A release may have been queued even though capture saw the press live.
+        let dispatch = |(_, key, flags), when| handle_flags_changed(&engine, key, flags, when);
+        dispatch(down, start);
+        dispatch(up, start + engine::TAP_MAX + Duration::from_nanos(1));
+        assert!(crate::types::lock_forgiving(&engine.state)
+            .last_action_tap
+            .is_none());
+
+        let first = start + Duration::from_secs(1);
+        dispatch(down, first - engine::TAP_MAX);
+        dispatch(up, first);
+        assert_eq!(
+            crate::types::lock_forgiving(&engine.state).last_action_tap,
+            Some(first)
+        );
+        let second = first + engine::DOUBLE_TAP_WINDOW + Duration::from_nanos(1);
+        dispatch(down, second - engine::TAP_MAX);
+        dispatch(up, second);
+        assert_eq!(
+            crate::types::lock_forgiving(&engine.state).last_action_tap,
+            Some(second)
+        );
     }
 
     #[test]

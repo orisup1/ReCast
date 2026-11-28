@@ -56,6 +56,20 @@ pub fn running_pids() -> Vec<u32> {
     imp::peers()
 }
 
+/// Status cleanup can only discard records whose PID is definitively gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn process_has_exited(pid: u32) -> bool {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    pid > 0 && kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) use imp::process_has_exited;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn wait_until_stopped(pid: u32) -> bool {
     wait_for_exit(&[pid], GRACE).is_empty()
@@ -107,13 +121,18 @@ pub fn replace_running() -> Vec<(u32, Outcome)> {
         others.iter().map(|&pid| imp::service_note(pid)).collect();
 
     for &pid in &others {
-        imp::ask_to_stop(pid);
+        // Supervisor and service checks can outlive a process in the snapshot.
+        if imp::still_running(pid) {
+            imp::ask_to_stop(pid);
+        }
     }
     let mut left = wait_for_exit(&others, GRACE);
 
     if !left.is_empty() {
         for &pid in &left {
-            imp::force_stop(pid);
+            if imp::still_running(pid) {
+                imp::force_stop(pid);
+            }
         }
         left = wait_for_exit(&left, FORCE_GRACE);
     }
@@ -208,7 +227,9 @@ mod imp {
     pub fn service_note(pid: u32) -> Option<&'static str> {
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
         cgroup
-            .contains("recast.service")
+            .lines()
+            .flat_map(|line| line.split('/'))
+            .any(|part| part == "recast.service")
             .then_some("systemctl --user start recast")
     }
 
@@ -298,7 +319,11 @@ mod imp {
     /// also a child of launchd and is perfectly safe to replace, so the parent
     /// PID cannot tell these apart and the label can.
     pub fn restarts_on_any_exit(pid: u32) -> bool {
-        let Ok(out) = Command::new("launchctl").arg("list").arg(LABEL).output() else {
+        let Ok(out) = Command::new("/bin/launchctl")
+            .arg("list")
+            .arg(LABEL)
+            .output()
+        else {
             return false;
         };
         if !out.status.success() {
@@ -339,8 +364,9 @@ mod imp {
 #[cfg(target_os = "windows")]
 mod imp {
     use std::mem::size_of;
+    use std::os::windows::ffi::OsStringExt;
     use winapi::shared::minwindef::FALSE;
-    use winapi::shared::winerror::{ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+    use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT};
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
     use winapi::um::processthreadsapi::{
@@ -351,7 +377,10 @@ mod imp {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use winapi::um::winnt::{PROCESS_TERMINATE, SYNCHRONIZE};
+    use winapi::um::winbase::{QueryFullProcessImageNameW, WAIT_OBJECT_0};
+    use winapi::um::winnt::{
+        HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SYNCHRONIZE,
+    };
 
     /// Windows has no supervisor for ReCast — "start at login" is the per-user
     /// `Run` key, which launches it once and then forgets about it.
@@ -378,6 +407,24 @@ mod imp {
     fn session_of(pid: u32) -> Option<u32> {
         let mut session = 0u32;
         (unsafe { ProcessIdToSessionId(pid, &mut session) } != FALSE).then_some(session)
+    }
+
+    fn matches_running_copy(handle: HANDLE, pid: u32) -> bool {
+        let Some(mine) = session_of(std::process::id()) else {
+            return false;
+        };
+        if session_of(pid) != Some(mine) {
+            return false;
+        }
+        let mut path = vec![0u16; 32_768];
+        let mut len = path.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) } == FALSE {
+            return false;
+        }
+        let path = std::ffi::OsString::from_wide(&path[..len as usize]);
+        std::path::Path::new(&path)
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().to_lowercase() == our_name())
     }
 
     /// Every live process running our executable, in this session, this one
@@ -436,11 +483,18 @@ mod imp {
     /// passes over it.
     pub fn ask_to_stop(pid: u32) {
         unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+            let handle = OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                FALSE,
+                pid,
+            );
             if handle.is_null() {
                 return;
             }
-            TerminateProcess(handle, 1);
+            // Confirm identity on the same handle used to stop the process.
+            if matches_running_copy(handle, pid) {
+                TerminateProcess(handle, 1);
+            }
             CloseHandle(handle);
         }
     }
@@ -448,9 +502,24 @@ mod imp {
     /// Already as forceful as it gets.
     pub fn force_stop(_pid: u32) {}
 
-    pub fn still_running(pid: u32) -> bool {
+    pub(crate) fn process_has_exited(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
         unsafe {
             let handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
+            if handle.is_null() {
+                return GetLastError() == ERROR_INVALID_PARAMETER;
+            }
+            let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+            CloseHandle(handle);
+            exited
+        }
+    }
+
+    pub fn still_running(pid: u32) -> bool {
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
             if handle.is_null() {
                 // Two very different failures, and reporting the wrong one is
                 // the difference between "replaced it" and "did not". A PID
@@ -460,9 +529,10 @@ mod imp {
                 // there, typing over everything this instance does.
                 return GetLastError() == ERROR_ACCESS_DENIED;
             }
-            let state = WaitForSingleObject(handle, 0);
+            let running =
+                WaitForSingleObject(handle, 0) == WAIT_TIMEOUT && matches_running_copy(handle, pid);
             CloseHandle(handle);
-            state == WAIT_TIMEOUT
+            running
         }
     }
 }

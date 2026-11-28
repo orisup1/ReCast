@@ -187,7 +187,10 @@ fn read_layout(
         if fresh && guard.pending && guard.context_revision == context_revision {
             return answer;
         }
-        return guard.value.map(|(_, lang)| lang);
+        return guard
+            .value
+            .filter(|(when, _)| when.elapsed() < LAYOUT_TTL)
+            .map(|(_, lang)| lang);
     }
     guard.pending = false;
     guard.value = answer.map(|lang| (Instant::now(), lang));
@@ -442,6 +445,24 @@ mod tests {
                 "an older query must not populate the cache"
             );
         }
+    }
+
+    #[test]
+    fn superseded_reads_do_not_return_expired_layouts() {
+        let cache = Mutex::new(LayoutCache {
+            value: Some((Instant::now() - LAYOUT_TTL, Language::English)),
+            ..LayoutCache::default()
+        });
+        let answer = read_layout(&cache, false, || {
+            // The watcher started a refresh but has yet to publish its answer.
+            cache.lock().unwrap().revision += 1;
+            Some(Language::Hebrew)
+        });
+        assert_eq!(answer, None);
+        assert_eq!(
+            read_layout(&cache, true, || Some(Language::Hebrew)),
+            Some(Language::Hebrew)
+        );
     }
 
     #[test]

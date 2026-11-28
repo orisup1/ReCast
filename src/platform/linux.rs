@@ -130,6 +130,10 @@ fn native_undo_payload_keeps_suffix_literal_across_layouts() {
     assert_eq!(payload.text, "akuo שלום");
     assert_eq!(Linux::retype_len(&payload), 9);
     assert_eq!(payload.keys.len(), 9);
+
+    Linux::append_verified_text(&mut payload, " עוד text").unwrap();
+    assert_eq!(payload.text, "akuo שלום עוד text");
+    assert_eq!(payload.keys.len(), 9);
 }
 
 fn injection_shift(key: KeyCode, shift: bool, caps_lock: bool, lang: Option<Language>) -> bool {
@@ -218,15 +222,19 @@ impl Platform for Linux {
                 | K::KEY_PAGEDOWN
                 | K::KEY_INSERT
                 | K::KEY_DELETE
-                | K::BTN_LEFT
-                | K::BTN_RIGHT
-                | K::BTN_MIDDLE
-        )
+        ) || Self::is_mouse_button(key)
     }
     fn is_mouse_button(key: KeyCode) -> bool {
         matches!(
             key,
-            KeyCode::BTN_LEFT | KeyCode::BTN_RIGHT | KeyCode::BTN_MIDDLE
+            KeyCode::BTN_LEFT
+                | KeyCode::BTN_RIGHT
+                | KeyCode::BTN_MIDDLE
+                | KeyCode::BTN_SIDE
+                | KeyCode::BTN_EXTRA
+                | KeyCode::BTN_FORWARD
+                | KeyCode::BTN_BACK
+                | KeyCode::BTN_TASK
         )
     }
     fn is_modifier(key: KeyCode) -> bool {
@@ -284,6 +292,10 @@ impl Platform for Linux {
     fn append_retype(retype: &mut Self::Retype, tail: Self::Retype) {
         retype.keys.extend(tail.keys);
         retype.text.push_str(&tail.text);
+    }
+    fn append_verified_text(retype: &mut Self::Retype, text: &str) -> Option<()> {
+        retype.text.push_str(text);
+        Some(())
     }
     fn buffer_after(retype: &Self::Retype, _: Language) -> Vec<Typed> {
         retype
@@ -445,13 +457,34 @@ fn input_devices() -> impl Iterator<Item = (PathBuf, RawDevice)> {
             && (is_keyboard(dev)
                 || dev
                     .supported_keys()
-                    .is_some_and(|k| k.contains(KeyCode::BTN_LEFT)))
+                    .is_some_and(|keys| keys.iter().any(Linux::is_mouse_button)))
     })
 }
 
 fn is_keyboard(dev: &RawDevice) -> bool {
     dev.supported_keys()
         .is_some_and(|k| k.contains(KeyCode::KEY_A))
+}
+
+#[cfg(test)]
+#[test]
+fn mouse_buttons_including_navigation_reset_the_typing_context() {
+    for button in [
+        KeyCode::BTN_LEFT,
+        KeyCode::BTN_RIGHT,
+        KeyCode::BTN_MIDDLE,
+        KeyCode::BTN_SIDE,
+        KeyCode::BTN_EXTRA,
+        KeyCode::BTN_FORWARD,
+        KeyCode::BTN_BACK,
+        KeyCode::BTN_TASK,
+    ] {
+        assert!(Linux::is_mouse_button(button), "{button:?}");
+        assert!(Linux::is_reset(button), "{button:?}");
+    }
+    for key in [KeyCode::BTN_SOUTH, KeyCode::KEY_LEFT, KeyCode::KEY_A] {
+        assert!(!Linux::is_mouse_button(key), "{key:?}");
+    }
 }
 
 /// Check device access before replacing another copy or detaching from the terminal.
@@ -521,6 +554,7 @@ pub fn start(
         });
         if let Err(e) = crate::gui::run(control) {
             eprintln!("GUI error: {e}");
+            std::process::exit(1);
         }
         return;
     }
@@ -531,6 +565,7 @@ pub fn start(
         });
         if let Err(e) = crate::tui::run_tui(control) {
             eprintln!("TUI error: {e}");
+            std::process::exit(1);
         }
         return;
     }
@@ -704,7 +739,7 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
                                     } else if pressed {
                                         engine.key_press_at(device, key, timestamp);
                                     } else {
-                                        engine.key_release_from(device, key);
+                                        engine.key_release_at(device, key, timestamp);
                                     }
                                 });
                             }

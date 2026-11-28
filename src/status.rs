@@ -4,11 +4,12 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{complete, config, footprint, layout, personal, prefs, settings, types::AppControl};
 
 const TIMEOUT: Duration = Duration::from_secs(2);
+const AUTH_TIMEOUT: Duration = Duration::from_millis(250);
 // A cold Windows Task Scheduler query starts PowerShell while building the report.
 const REPORT_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_REPORT: u64 = 64 * 1024;
@@ -24,26 +25,45 @@ fn endpoint_path(pid: u32) -> Option<PathBuf> {
 
 /// Started after daemonization. A failed diagnostics server must not disable typing.
 pub fn start(control: Arc<AppControl>) {
-    let Some(path) = endpoint_path(std::process::id()) else {
-        eprintln!("Live status unavailable: no cache directory");
-        return;
-    };
-    let result = bind(&path);
-    match result {
-        Ok((listener, token)) => {
-            std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let Ok(stream) = stream else { break };
-                    let _ = respond(stream, &token, || {
-                        let summary = crate::platform::status(&control);
-                        let app = crate::platform::active_application().map(|(_, id)| id);
-                        report(&control, &summary, app.as_deref())
-                    });
-                }
-                let _ = std::fs::remove_file(path);
-            });
-        }
-        Err(error) => eprintln!("Live status unavailable: {error}"),
+    // Cache I/O and the publication lock belong on the diagnostics thread too.
+    let spawned = std::thread::Builder::new()
+        .name("recast-status".into())
+        .spawn(move || {
+            if let Err(error) = serve(&control) {
+                eprintln!("Live status unavailable: {error}");
+            }
+        });
+    if let Err(error) = spawned {
+        eprintln!("Live status unavailable: {error}");
+    }
+}
+
+fn serve(control: &AppControl) -> io::Result<()> {
+    let path =
+        endpoint_path(std::process::id()).ok_or_else(|| io::Error::other("No cache directory"))?;
+    let (listener, token) = bind(&path)?;
+    loop {
+        let stream = match listener.accept() {
+            Ok((stream, _)) => stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
+                        | io::ErrorKind::ConnectionReset
+                ) =>
+            {
+                continue
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(&path);
+                return Err(error);
+            }
+        };
+        let _ = respond(stream, &token, || {
+            let (summary, app) = crate::platform::status_with_application(control);
+            report(control, &summary, app.as_deref())
+        });
     }
 }
 
@@ -55,6 +75,10 @@ fn bind(path: &Path) -> io::Result<(TcpListener, [u8; 32])> {
         .parent()
         .ok_or_else(|| io::Error::other("Missing cache directory"))?;
     std::fs::create_dir_all(parent)?;
+    // Another instance can publish a new record if the OS reuses a PID.
+    // Serialize pruning with publication to keep the new record intact.
+    let _lock = lock_endpoints(parent)?;
+    prune_dead_endpoints(parent);
     // A previous process may have used this PID. Unlink the entry itself, never
     // follow a stale symlink; create_new also protects the subsequent creation.
     match std::fs::remove_file(path) {
@@ -70,9 +94,64 @@ fn bind(path: &Path) -> io::Result<(TcpListener, [u8; 32])> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    file.write_all(&listener.local_addr()?.port().to_be_bytes())?;
-    file.write_all(&token)?;
+    let written = listener.local_addr().and_then(|address| {
+        file.write_all(&address.port().to_be_bytes())?;
+        file.write_all(&token)
+    });
+    if let Err(error) = written {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error);
+    }
     Ok((listener, token))
+}
+
+fn lock_endpoints(parent: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(parent.join("status.lock"))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid status lock",
+        ));
+    }
+    file.lock()?;
+    Ok(file)
+}
+
+fn prune_dead_endpoints(parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(pid) = name
+            .strip_prefix("status-")
+            .and_then(|pid| pid.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if name == format!("status-{pid}")
+            && entry.file_type().is_ok_and(|kind| kind.is_file())
+            && crate::instance::process_has_exited(pid)
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn respond(
@@ -80,46 +159,93 @@ fn respond(
     token: &[u8; 32],
     report: impl FnOnce() -> String,
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     let mut supplied = [0; 32];
-    stream.read_exact(&mut supplied)?;
+    read_exact_until(&mut stream, &mut supplied, Instant::now() + AUTH_TIMEOUT)?;
     if supplied != *token {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Invalid status token",
         ));
     }
-    let text = report();
+    let mut text = report();
     if text.len() as u64 > MAX_REPORT {
-        return Err(io::Error::other("Status response too large"));
+        const TRUNCATED: &str = "[Live status truncated]\n";
+        let budget = MAX_REPORT as usize - TRUNCATED.len();
+        // A newline is also a UTF-8 boundary. Keep complete lines, including
+        // the status header, when a long settings list exceeds the wire limit.
+        let end = text.as_bytes()[..budget]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |end| end + 1);
+        text.truncate(end);
+        text.push_str(TRUNCATED);
     }
     stream.write_all(&(text.len() as u32).to_be_bytes())?;
     stream.write_all(text.as_bytes())
 }
 
+fn read_exact_until(
+    stream: &mut TcpStream,
+    mut bytes: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Status read timed out",
+            ));
+        }
+        stream.set_read_timeout(Some(left))?;
+        match stream.read(bytes) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(count) => bytes = &mut bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 fn query(path: &Path, pid: u32) -> io::Result<String> {
+    // Live status only publishes regular files. A stale special file must not
+    // block the CLI before it can apply any of its network timeouts.
+    let invalid_endpoint = || io::Error::new(io::ErrorKind::InvalidData, "Invalid status endpoint");
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err(invalid_endpoint());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NONBLOCK | nix::libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid_endpoint());
+    }
     let mut endpoint = Vec::new();
-    std::fs::File::open(path)?
-        .take(35)
-        .read_to_end(&mut endpoint)?;
+    file.take(35).read_to_end(&mut endpoint)?;
     if endpoint.len() != 34 {
-        return Err(io::Error::other("Invalid status endpoint"));
+        return Err(invalid_endpoint());
     }
     let port = u16::from_be_bytes([endpoint[0], endpoint[1]]);
     let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let mut stream = TcpStream::connect_timeout(&address, TIMEOUT)?;
-    stream.set_read_timeout(Some(REPORT_TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
     stream.write_all(&endpoint[2..])?;
+    let deadline = Instant::now() + REPORT_TIMEOUT;
     let mut size = [0; 4];
-    stream.read_exact(&mut size)?;
+    read_exact_until(&mut stream, &mut size, deadline)?;
     let size = u32::from_be_bytes(size) as u64;
     if size > MAX_REPORT {
         return Err(io::Error::other("Status response too large"));
     }
     let mut bytes = vec![0; size as usize];
-    stream.read_exact(&mut bytes)?;
+    read_exact_until(&mut stream, &mut bytes, deadline)?;
     let text = String::from_utf8(bytes).map_err(io::Error::other)?;
     let header = format!("{HEADER} (pid {pid})\n");
     if !text.starts_with(&header) {
@@ -396,6 +522,119 @@ fn on_off(value: bool) -> &'static str {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn status_start_does_not_wait_for_the_cache_lock() {
+        const CHILD: &str = "RECAST_TEST_LOCKED_STATUS_CACHE";
+        if let Some(cache) = std::env::var_os(CHILD) {
+            assert_eq!(
+                endpoint_path(std::process::id()).unwrap().parent(),
+                Some(Path::new(&cache))
+            );
+            start(Arc::new(AppControl::new_for_test()));
+            return;
+        }
+
+        let home = complete::config_dir()
+            .unwrap()
+            .join("locked-status-cache-test");
+        let cache = if cfg!(target_os = "macos") {
+            home.join("Library/Caches/recast")
+        } else {
+            home.join("recast")
+        };
+        std::fs::create_dir_all(&cache).unwrap();
+        let lock = lock_endpoints(&cache).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "status::tests::status_start_does_not_wait_for_the_cache_lock",
+            ])
+            .env(CHILD, &cache)
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", &home)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                break child.wait().unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(lock);
+        std::fs::remove_dir_all(home).unwrap();
+        assert!(
+            result.success(),
+            "status startup blocked on its cache: {result}"
+        );
+    }
+
+    #[test]
+    fn starting_status_prunes_dead_records_and_preserves_live_records() {
+        let dir = complete::config_dir().unwrap().join("status-prune-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dead_pid = i32::MAX as u32;
+        let dead = dir.join(format!("status-{dead_pid}"));
+        let live = dir.join(format!("status-{}", std::process::id()));
+        let other = dir.join(format!("status-0{dead_pid}"));
+        assert!(crate::instance::process_has_exited(dead_pid));
+        for path in [&dead, &live, &other] {
+            std::fs::write(path, [0; 34]).unwrap();
+        }
+        let (listener, _) = bind(&dir.join("new-endpoint")).unwrap();
+        assert!(!dead.exists());
+        assert!(live.exists());
+        assert!(other.exists());
+        drop(listener);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn expired_status_read_does_not_consume_the_response() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut writer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut reader, _) = listener.accept().unwrap();
+        writer.write_all(b"ok").unwrap();
+        let mut bytes = [0; 2];
+        assert_eq!(
+            read_exact_until(&mut reader, &mut bytes, Instant::now())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        read_exact_until(&mut reader, &mut bytes, Instant::now() + TIMEOUT).unwrap();
+        assert_eq!(&bytes, b"ok");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_endpoint_rejects_symlinks_and_pipes() {
+        let dir = complete::config_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("status-special-file-test");
+        let target = dir.join("status-special-file-target");
+        std::fs::write(&target, [0; 34]).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert_eq!(
+            query(&path, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::remove_file(&path).unwrap();
+        nix::unistd::mkfifo(&path, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_eq!(
+            query(&path, 1).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(target).unwrap();
+    }
+
     #[test]
     fn live_report_uses_runtime_settings_and_control_state() {
         const CHILD: &str = "RECAST_STATUS_TEST_CHILD";
@@ -444,6 +683,16 @@ mod tests {
                 report(&control, "Disabled", Some("editor.exe"))
             })
             .unwrap();
+            config::Config::update_live(|cfg| {
+                cfg.excluded_apps = (0..800)
+                    .map(|n| format!("editor-{n}-{}", "יישום".repeat(20)))
+                    .collect();
+            });
+            let (stream, _) = listener.accept().unwrap();
+            respond(stream, &token, || {
+                report(&control, "Disabled", Some("editor.exe"))
+            })
+            .unwrap();
         });
         let text = query(&path, pid).unwrap();
         for expected in [
@@ -467,6 +716,9 @@ mod tests {
             assert!(text.contains(expected), "{text}");
         }
         assert!(!text.contains("seconds remaining"));
+        let text = query(&path, pid).unwrap();
+        assert!(text.contains("status:         Disabled"), "{text}");
+        assert!(text.ends_with("[Live status truncated]\n"));
         server.join().unwrap();
         std::fs::remove_file(path).unwrap();
     }

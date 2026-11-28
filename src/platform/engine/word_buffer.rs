@@ -6,7 +6,7 @@ use crate::types::{Language, Replaceable, WordBuffer};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::collections::{HashSet, VecDeque};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// Keep correction undo bounded while the cursor advances through spaces.
 pub(super) const MAX_UNDO_SPACES: usize = 32;
@@ -199,6 +199,7 @@ impl<P: Platform> Clone for LastFix<P> {
 pub(super) struct PendingLearning {
     /// A correction's original text; None for an unaccepted completion offer.
     pub(super) from: Option<String>,
+    pub(super) record_pair: bool,
     pub(super) to: String,
     pub(super) phrase_boundary: bool,
     pub(super) manual_pair: Option<(String, String)>,
@@ -231,14 +232,14 @@ pub struct AppState<P: Platform> {
     /// whether a letter came out capitalized.
     pub caps_lock: bool,
     /// When the configured completion modifier went down alone.
-    pub completion_down: Option<Instant>,
+    pub completion_down: Option<SystemTime>,
     /// When an action modifier went down with nothing pressed since. `None` once
     /// another key joins it, because that makes it a shortcut rather than a
     /// tap.
-    pub action_down: Option<Instant>,
+    pub action_down: Option<SystemTime>,
     /// When the last completed action tap happened; a second one inside
     /// [`super::DOUBLE_TAP_WINDOW`] is the undo gesture.
-    pub last_action_tap: Option<Instant>,
+    pub last_action_tap: Option<SystemTime>,
     /// An action completed while the current correction was landing.
     pub(super) pending_undo: bool,
     /// Whether the queued action uses double-tap undo/conversion semantics.
@@ -261,6 +262,8 @@ pub struct AppState<P: Platform> {
     pub(super) word_check_worker: bool,
     /// Non-Shift presses, Shift chords, and deliberate taps; typing Shift adds no text event.
     pub(super) press_revision: u64,
+    /// Total captured text presses, including those aged out of the bounded suffix.
+    pub(super) text_presses: u64,
     pub(super) pending_learning: Option<PendingLearning>,
     pub(super) retype: Option<Retype>,
     pub(super) phrase: crate::complete::PhraseContext,
@@ -322,6 +325,7 @@ impl<P: Platform> AppState<P> {
             word_checks: VecDeque::new(),
             word_check_worker: false,
             press_revision: 0,
+            text_presses: 0,
             pending_learning: None,
             retype: None,
             phrase: crate::complete::PhraseContext::default(),
@@ -413,11 +417,11 @@ impl<P: Platform> AppState<P> {
     /// Record the character that one typed key put on screen. Resolving the
     /// key needs the live layout; without one, the correction can no longer
     /// be trusted for undo.
-    pub(super) fn push_fix_suffix_key(&mut self, typed: super::Typed<P::Key>) {
+    pub(super) fn push_fix_suffix_key(&mut self, typed: Typed<P::Key>, layout: Option<Language>) {
         if !matches!(self.last_action, Some(LastAction::Fixed(_))) {
             return;
         }
-        match P::current_layout().map(|lang| super::reading::<P>(&[typed], lang)) {
+        match layout.map(|lang| reading::<P>(&[typed], lang)) {
             Some(text) => {
                 for ch in text.chars() {
                     self.push_fix_suffix(ch);
@@ -448,6 +452,14 @@ impl<P: Platform> AppState<P> {
             self.buffered_keys.push(typed);
         } else {
             self.keys.push(typed);
+        }
+    }
+
+    pub(super) fn track_text_press(&mut self, typed: Typed<P::Key>) {
+        self.text_presses = self.text_presses.wrapping_add(1);
+        self.tracked_text.push_back(typed);
+        if self.tracked_text.len() > 256 {
+            self.tracked_text.pop_front();
         }
     }
 

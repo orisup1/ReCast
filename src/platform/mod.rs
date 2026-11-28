@@ -184,6 +184,12 @@ pub fn active_application() -> Option<(String, String)> {
 
 /// Shared status wording for live controls. It never reads the focused text.
 pub fn status(control: &crate::types::AppControl) -> String {
+    status_with_application(control).0
+}
+
+pub(crate) fn status_with_application(
+    control: &crate::types::AppControl,
+) -> (String, Option<String>) {
     let application = active_application();
     #[cfg(target_os = "macos")]
     return status_for::<macos::Mac>(control, application.as_ref());
@@ -195,12 +201,40 @@ pub fn status(control: &crate::types::AppControl) -> String {
 
 fn status_for<P: engine::Platform>(
     control: &crate::types::AppControl,
-    application: Option<&(String, String)>,
-) -> String {
+    frontmost: Option<&(String, String)>,
+) -> (String, Option<String>) {
     let focus = P::focus();
-    let app = focus.as_ref().and_then(P::app_id);
-    let mode =
-        control.effective_app_mode(app.as_deref(), focus.as_ref().is_some_and(P::is_own_focus));
+    let focused_app = focus.as_ref().and_then(P::app_id);
+    let own_focus = focus.as_ref().is_some_and(P::is_own_focus);
+    // An open menu can leave the frontmost app known without text focus.
+    // Use that identity for display without clearing an app pause.
+    let fallback_app = frontmost
+        .filter(|_| focus.is_none())
+        .map(|(_, id)| id.as_str());
+    let mode = control
+        .effective_app_mode(focused_app.as_deref(), own_focus)
+        .or_else(|| fallback_app.and_then(|id| control.app_mode(Some(id))));
+    let app_id = focused_app.as_deref().or(fallback_app);
+    let app_name = frontmost
+        .filter(|(_, id)| app_id.is_some_and(|app| app.eq_ignore_ascii_case(id)))
+        .map(|(name, _)| name.as_str())
+        .or(app_id);
+    let summary = status_summary::<P>(
+        control,
+        mode,
+        P::requires_focus() && focus.is_none(),
+        app_name,
+    );
+    let app = focused_app.or_else(|| fallback_app.map(str::to_owned));
+    (summary, app.filter(|_| !own_focus))
+}
+
+fn status_summary<P: engine::Platform>(
+    control: &crate::types::AppControl,
+    mode: Option<crate::config::AppMode>,
+    waiting_for_focus: bool,
+    app_name: Option<&str>,
+) -> String {
     if !control.is_switched_on() {
         return "Disabled until you enable it — choose Enable correction in Settings or the tray. This setting survives restarts.".into();
     }
@@ -228,37 +262,19 @@ fn status_for<P: engine::Platform>(
     if let Some(id) = control.paused_app() {
         return format!("Paused in {id} — switch to another application or choose Resume in {id}.");
     }
-    // Opening a menu can hide the text control while the frontmost app remains
-    // known. Report that app's enabled mode, not a failed focus probe. This is
-    // display-only: it neither relaxes engine focus checks nor ends an app pause.
-    let waiting_for_focus = P::requires_focus() && focus.is_none();
-    if waiting_for_focus && application.is_none() {
+    if waiting_for_focus && app_name.is_none() {
         return "Text focus unavailable — click a text field. If this persists, check ReCast's Accessibility permission. Correction waits for identifiable focus.".into();
     }
-    let mode = mode.or_else(|| {
-        application
-            .filter(|_| focus.is_none())
-            .and_then(|(_, id)| control.app_mode(Some(id)))
-    });
-    if mode.is_none() {
+    let Some(mode) = mode else {
         return "Cannot identify this application — check application-detection support. Configured app restrictions stay enforced.".into();
-    }
-    let app_name = application
-        .filter(|(_, id)| {
-            focus.is_none()
-                || app
-                    .as_deref()
-                    .is_some_and(|app| app.eq_ignore_ascii_case(id))
-        })
-        .map(|(name, _)| name.as_str())
-        .or(app.as_deref());
+    };
     let state = if waiting_for_focus {
         "Enabled"
     } else {
         "Active"
     };
     let active = app_name.map_or_else(|| state.to_string(), |name| format!("{state} in {name}"));
-    match mode.unwrap() {
+    match mode {
         crate::config::AppMode::Off => {
             format!("Paused in {} — choose Full correction, Layout only, or Manual only in this application's mode menu.", app_name.unwrap_or("this application"))
         }

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::{
     cursor::Show,
-    event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -124,7 +124,7 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
                         app.settings_error = app.control.set_enabled(enabled).err();
                     }
                     // Pause for a while, or end a pause already running.
-                    KeyCode::Char('p') => {
+                    KeyCode::Char('p') if app.control.is_switched_on() => {
                         if app.control.pause_remaining().is_some() {
                             app.control.resume();
                         } else {
@@ -157,7 +157,14 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
 fn command_key(event: Event) -> Option<KeyCode> {
     // Releases must not execute a command twice; retain existing repeat behavior.
     match event {
-        Event::Key(key) if key.kind != KeyEventKind::Release => Some(key.code),
+        Event::Key(key)
+            if key.kind != KeyEventKind::Release
+                && (key.modifiers.is_empty()
+                    || (key.modifiers == KeyModifiers::SHIFT
+                        && key.code == KeyCode::Char('?'))) =>
+        {
+            Some(key.code)
+        }
         _ => None,
     }
 }
@@ -478,7 +485,7 @@ mod tests {
 
     #[test]
     fn key_release_does_not_dispatch_another_command_and_repeat_is_preserved() {
-        use crossterm::event::{KeyEvent, KeyModifiers};
+        use crossterm::event::KeyEvent;
 
         for code in [
             KeyCode::Char('e'),
@@ -506,6 +513,24 @@ mod tests {
             assert_eq!(commands, [code, code]);
         }
         assert_eq!(command_key(Event::Resize(80, 24)), None);
+    }
+
+    #[test]
+    fn dashboard_shortcuts_leave_modified_keys_alone() {
+        use crossterm::event::KeyEvent;
+        for (key, modifiers) in [
+            (KeyCode::Char(' '), KeyModifiers::CONTROL),
+            (KeyCode::Char(' '), KeyModifiers::SHIFT),
+            (KeyCode::Char('e'), KeyModifiers::ALT),
+            (KeyCode::Left, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(command_key(Event::Key(KeyEvent::new(key, modifiers))), None);
+        }
+        let help = KeyCode::Char('?');
+        assert_eq!(
+            command_key(Event::Key(KeyEvent::new(help, KeyModifiers::SHIFT))),
+            Some(help)
+        );
     }
 
     #[test]

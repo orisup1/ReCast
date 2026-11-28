@@ -107,6 +107,7 @@ pub fn switch_layout_to(lang: Language) -> LayoutSwitch {
         let current_hkl = GetKeyboardLayout(tid);
         let current_langid = (current_hkl as usize & 0xFFFF) as u16;
         if current_langid & 0x03ff == desired_primary {
+            set_layout_cache(lang);
             return LayoutSwitch::AlreadyThere;
         }
 

@@ -87,6 +87,20 @@ fn suffix_start(text: &[u16], caret: usize, expected: &[u16]) -> Option<usize> {
     prefix.ends_with(expected).then(|| caret - expected.len())
 }
 
+fn edit_text(focus: usize) -> Option<Vec<u16>> {
+    let length = message(focus, WM_GETTEXTLENGTH, 0, 0)?;
+    if length == 0 || length > MAX_SELECTION_BYTES {
+        return None;
+    }
+    let mut text = vec![0u16; length + 1];
+    let copied = message(focus, WM_GETTEXT, length + 1, text.as_mut_ptr() as isize)?;
+    if copied > length || message(focus, WM_GETTEXTLENGTH, 0, 0)? != length {
+        return None;
+    }
+    text.truncate(copied);
+    Some(text)
+}
+
 /// Replace the exact `expected` suffix standing immediately before the
 /// caret, preserving everything before and after it.
 ///
@@ -119,18 +133,9 @@ pub(super) fn replace_expected_suffix(
         return None;
     }
     let caret = start as usize;
-    let length = message(focus, WM_GETTEXTLENGTH, 0, 0)?;
-    if length == 0 || length > MAX_SELECTION_BYTES {
-        return None;
-    }
-    let mut text = vec![0u16; length + 1];
-    let copied = message(focus, WM_GETTEXT, length + 1, text.as_mut_ptr() as isize)?;
-    if copied > length || message(focus, WM_GETTEXTLENGTH, 0, 0)? != length {
-        return None;
-    }
-    text.truncate(copied);
+    let text = edit_text(focus)?;
     let begin = suffix_start(&text, caret, &units)?;
-    if (caret < copied && unsafe { IsWindowUnicode(focus as _) } == 0)
+    if (caret < text.len() && unsafe { IsWindowUnicode(focus as _) } == 0)
         || selection_offsets(focus)? != (start, end)
         || !valid()
     {
@@ -139,8 +144,15 @@ pub(super) fn replace_expected_suffix(
     let new_caret = begin + replacement.encode_utf16().count();
     start_edit();
     message(focus, EM_SETSEL as u32, begin, caret as isize)?;
+    // The editor can change its text during selection without sending input.
+    let suffix_matches = writable(focus)
+        && edit_text(focus).is_some_and(|text| {
+            (caret == text.len() || unsafe { IsWindowUnicode(focus as _) } != 0)
+                && suffix_start(&text, caret, &units) == Some(begin)
+        });
     let (selected_start, selected_end) = selection_offsets(focus)?;
-    if !valid()
+    if !suffix_matches
+        || !valid()
         || Windows::focus() != Some(focus)
         || selected_start as usize != begin
         || selected_end as usize != caret
@@ -361,6 +373,23 @@ mod tests {
         for (expected, replacement) in [("akuo", "שלום🙂"), ("שלום🙂", "akuo")] {
             replace_expected_suffix(focus, expected, replacement, || true, || {}).unwrap();
         }
+        let set_text = |value: &str| {
+            let wide: Vec<_> = value.encode_utf16().chain(Some(0)).collect();
+            message(focus, WM_SETTEXT, 0, wide.as_ptr() as isize).unwrap();
+        };
+        assert!(replace_expected_suffix(
+            focus,
+            "akuo",
+            "שלום",
+            || true,
+            || set_text("left acuo right"),
+        )
+        .is_none());
+        assert_eq!(
+            String::from_utf16(&edit_text(focus).unwrap()).unwrap(),
+            "left acuo right"
+        );
+        set_text("left akuo right");
         message(focus, EM_SETSEL as u32, 5, 9).unwrap();
         let before = selection(focus)
             .expect("native Edit must expose its selected text; keep this test in foreground");

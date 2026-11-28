@@ -8,10 +8,12 @@ use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, SystemTime};
 use winapi::ctypes::c_int;
 use winapi::shared::minwindef::{LPARAM, LRESULT, WPARAM};
 use winapi::shared::windef::HHOOK;
 use winapi::um::libloaderapi::GetModuleHandleW;
+use winapi::um::sysinfoapi::GetTickCount64;
 use winapi::um::winuser::{
     CallNextHookEx, DispatchMessageW, GetAsyncKeyState, GetKeyState, GetMessageW, SendInput,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, HC_ACTION, INPUT, INPUT_KEYBOARD,
@@ -263,6 +265,7 @@ pub fn start(en: Dict, he: Dict, control: Arc<AppControl>, with_gui: bool) {
         });
         if let Err(e) = crate::tui::run_tui(control) {
             let _ = writeln!(std::io::stderr(), "TUI error: {e}");
+            std::process::exit(1);
         }
         return;
     }
@@ -374,20 +377,28 @@ fn decode_keyboard(message: WPARAM, event: &KBDLLHOOKSTRUCT) -> Option<CapturedK
     })
 }
 
+fn keyboard_timestamp(tick: u32, uptime: u64) -> SystemTime {
+    // Locate the hook's wrapping 32-bit tick relative to the 64-bit uptime.
+    let offset = i64::from(tick.wrapping_sub(uptime as u32) as i32);
+    SystemTime::UNIX_EPOCH + Duration::from_millis(uptime.saturating_add_signed(offset))
+}
+
 unsafe extern "system" fn keyboard_callback(code: c_int, message: WPARAM, data: LPARAM) -> LRESULT {
     if code == HC_ACTION {
-        if let Some(event) = decode_keyboard(message, &*(data as *const KBDLLHOOKSTRUCT)) {
+        let raw = &*(data as *const KBDLLHOOKSTRUCT);
+        if let Some(event) = decode_keyboard(message, raw) {
             CAPTURE_ENGINE.with(|slot| {
                 if let Some(engine) = slot.borrow().as_ref() {
+                    let timestamp = keyboard_timestamp(raw.time, GetTickCount64());
                     match event {
                         CapturedKey::Press(key) => {
                             if Windows::input_allowed() || Windows::is_modifier(key) {
-                                engine.key_press(key);
+                                engine.key_event(key, true, timestamp);
                             } else {
                                 engine.forget_everything();
                             }
                         }
-                        CapturedKey::Release(key) => engine.key_release(key),
+                        CapturedKey::Release(key) => engine.key_event(key, false, timestamp),
                         CapturedKey::External => engine.forget_everything(),
                     }
                 }
@@ -697,6 +708,42 @@ type Focus = usize;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_keyboard_capture_keeps_physical_gesture_timing_across_rollover() {
+        let boundary = u64::from(u32::MAX) + 1;
+        let dispatch = boundary + 1_000;
+        let timestamp =
+            |tick: i64| keyboard_timestamp(boundary.saturating_add_signed(tick) as u32, dispatch);
+        assert_eq!(
+            timestamp(200).duration_since(timestamp(-200)).unwrap(),
+            Duration::from_millis(400)
+        );
+
+        let engine = Engine::<Windows>::new(
+            Dict::of(&["receive"]),
+            Dict::of(&["שלום"]),
+            Arc::new(AppControl::new_for_test()),
+            Injector::default(),
+        );
+        engine.state.lock().unwrap().keys.push(Typed {
+            key: Key::KeyA,
+            shift: false,
+        });
+        let ctrl = Key::ControlLeft;
+        engine.key_event(ctrl, true, timestamp(-200));
+        engine.key_event(ctrl, false, timestamp(200));
+        assert!(engine.state.lock().unwrap().last_action_tap.is_none());
+
+        for (press, release) in [(220, 240), (790, 810)] {
+            engine.key_event(ctrl, true, timestamp(press));
+            engine.key_event(ctrl, false, timestamp(release));
+            assert_eq!(
+                engine.state.lock().unwrap().last_action_tap,
+                Some(timestamp(release))
+            );
+        }
+    }
 
     #[test]
     fn startup_modifier_snapshot_preserves_sides_and_ignores_recent_press_bits() {

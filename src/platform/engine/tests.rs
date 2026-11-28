@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, SystemTime};
 static SELECTION: Mutex<Option<Selection>> = Mutex::new(None);
 static FOCUS: AtomicUsize = AtomicUsize::new(1);
 static SIMULATED_LAYOUT: AtomicUsize = AtomicUsize::new(0);
+static UNSUPPORTED_REPLACEMENT_LAYOUT: AtomicUsize = AtomicUsize::new(usize::MAX);
 static INPUT_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 static ALLOW_LAYOUT_SWITCH: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -33,6 +34,7 @@ struct FocusGate {
 }
 static FOCUS_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static EMPTY_INPUT_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
+static LAYOUT_READ_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static LAYOUT_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static INJECT_RETURN_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static CHECK_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
@@ -162,6 +164,11 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn input_allowed() -> bool {
         INPUT_ALLOWED.load(Ordering::SeqCst)
     }
+    fn replacement_allowed() -> bool {
+        Self::input_allowed()
+            && SIMULATED_LAYOUT.load(Ordering::SeqCst)
+                != UNSUPPORTED_REPLACEMENT_LAYOUT.load(Ordering::SeqCst)
+    }
     fn selection(_: &usize) -> Option<Selection> {
         SELECTION.lock().unwrap().clone()
     }
@@ -211,6 +218,11 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
         EMPTY_INPUT_SUPPORTED.load(Ordering::SeqCst) && screen.text.lock().unwrap().is_empty()
     }
     fn current_layout() -> Option<Language> {
+        let gate = LAYOUT_READ_GATE.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.ready.send(()).unwrap();
+            gate.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
         match SIMULATED_LAYOUT.load(Ordering::SeqCst) {
             0 => Some(Language::English),
             1 => Some(Language::Hebrew),
@@ -383,6 +395,31 @@ fn queued_native_auto_repeat_bypasses_deduplication() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn queued_modifier_events_use_kernel_tap_timing() {
+    let s = Session::new();
+    let press = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+    let key = Simulated::CTRL_LEFT;
+    let tap = |down, up| {
+        s.engine.key_press_at(1, key, down);
+        s.engine.key_release_at(1, key, up);
+    };
+
+    // Dispatch immediately, just as a stalled listener drains its event queue.
+    tap(press, press + TAP_MAX + Duration::from_millis(1));
+    assert!(s.engine.lock().last_action_tap.is_none());
+
+    let first = press + Duration::from_secs(1);
+    let second = first + Duration::from_secs(1);
+    let tap_length = Duration::from_millis(20);
+    tap(first, first + tap_length);
+    assert_eq!(s.engine.lock().last_action_tap, Some(first + tap_length));
+    tap(second, second + tap_length);
+    assert_eq!(s.engine.lock().last_action_tap, Some(second + tap_length));
+    assert!(!s.engine.lock().is_replacing);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn overlapping_devices_keep_physical_keys_held_until_the_last_release() {
     let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
     for key in [Simulated::SHIFT_LEFT, Simulated::CTRL_LEFT, 'x', ' '] {
@@ -392,7 +429,8 @@ fn overlapping_devices_keep_physical_keys_held_until_the_last_release() {
         s.engine.key_press_at(1, key, timestamp);
         s.engine
             .key_press_at(2, key, timestamp + Duration::from_millis(10));
-        s.engine.key_release_from(1, key);
+        s.engine
+            .key_release_at(1, key, timestamp + Duration::from_millis(20));
         assert!(s.engine.lock().held_keys.contains(&key));
         let generation = s.engine.lock().generation;
         assert!(s
@@ -400,7 +438,8 @@ fn overlapping_devices_keep_physical_keys_held_until_the_last_release() {
             .replay_snapshot(&[key], generation, Duration::ZERO)
             .is_none());
         assert!(s.engine.lock().last_action_tap.is_none());
-        s.engine.key_release_from(2, key);
+        s.engine
+            .key_release_at(2, key, timestamp + Duration::from_millis(30));
         assert!(!s.engine.lock().held_keys.contains(&key));
     }
     // Disconnecting one keyboard cannot release a key still held on another.
@@ -418,7 +457,8 @@ fn overlapping_devices_keep_physical_keys_held_until_the_last_release() {
         reading::<Simulated>(&s.engine.lock().keys, Language::English),
         "A"
     );
-    s.engine.key_release_from(2, 'a');
+    s.engine
+        .key_release_at(2, 'a', timestamp + Duration::from_millis(10));
     s.engine
         .input_device_removed(2, &HashSet::from([Simulated::SHIFT_LEFT, 'x']));
     assert!(s.engine.lock().held_keys.is_empty());
@@ -456,8 +496,8 @@ fn device_attach_seeds_held_keys_without_typing_or_modifier_taps() {
     {
         let mut st = s.engine.lock();
         st.held_keys.insert('x');
-        st.action_down = Some(Instant::now());
-        st.completion_down = Some(Instant::now());
+        st.action_down = Some(SystemTime::now());
+        st.completion_down = Some(SystemTime::now());
     }
     s.engine.input_device_added(1, &held);
     {
@@ -663,9 +703,9 @@ fn native_modifier_snapshots_recover_missed_transitions_without_rearming_taps() 
                 key: 'r',
                 shift: false,
             });
-            st.action_down = Some(Instant::now());
-            st.completion_down = Some(Instant::now());
-            st.last_action_tap = Some(Instant::now());
+            st.action_down = Some(SystemTime::now());
+            st.completion_down = Some(SystemTime::now());
+            st.last_action_tap = Some(SystemTime::now());
             st.layout_hotkey = true;
             st.generation
         };
@@ -705,8 +745,8 @@ fn native_modifier_snapshots_recover_missed_transitions_without_rearming_taps() 
             shift: true,
         });
         st.no_fix = false;
-        st.action_down = Some(Instant::now());
-        st.completion_down = Some(Instant::now());
+        st.action_down = Some(SystemTime::now());
+        st.completion_down = Some(SystemTime::now());
         (
             st.generation,
             st.revision,
@@ -1432,9 +1472,27 @@ fn first_word_after_click_or_new_focus_corrects_without_a_warmup_word() {
             }
         }
     }
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    FOCUS.store(1, Ordering::SeqCst);
+    // With app rules, capture already samples focus as each letter arrives.
+    // A field change must discard an unfinished word from the previous editor.
+    let s = Session::new();
+    *lock_forgiving(&s.engine.control.excluded_apps) = vec!["excluded.exe".into()];
+    s.type_text("stale");
+    *s.engine.injector.text.lock().unwrap() = String::new();
+    FOCUS.store(2, Ordering::SeqCst);
+    s.type_text("r");
+    assert_eq!(
+        reading::<Simulated>(&s.engine.lock().keys, Language::English),
+        "r"
+    );
+    s.type_text("ecieve ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "receive ");
+
     // Clicking still cancels an older pending edit. It must not poison
     // the first word captured after that canceled worker has stopped.
-    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
     FOCUS.store(1, Ordering::SeqCst);
     let s = Session::new();
     s.type_text("recieve ");
@@ -2672,8 +2730,8 @@ fn unplugging_cancels_pending_work_and_releases_device_keys() {
             key: 'a',
             shift: false,
         });
-        st.action_down = Some(Instant::now());
-        st.completion_down = Some(Instant::now());
+        st.action_down = Some(SystemTime::now());
+        st.completion_down = Some(SystemTime::now());
         st.generation
     };
     s.engine
@@ -2683,6 +2741,113 @@ fn unplugging_cancels_pending_work_and_releases_device_keys() {
     assert!(st.keys.is_empty() && st.no_fix);
     assert_eq!(st.held_keys, HashSet::from(['x']));
     assert!(st.action_down.is_none() && st.completion_down.is_none());
+}
+
+#[test]
+fn layout_queries_leave_the_engine_available_for_input_cancellation() {
+    const CHILD: &str = "RECAST_LAYOUT_READ_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::engine::tests::layout_queries_leave_the_engine_available_for_input_cancellation",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let s = Session::new();
+    s.type_while_checking("recieve");
+    let (ready, waiting) = mpsc::sync_channel(0);
+    let (release, proceed) = mpsc::sync_channel(0);
+    *LAYOUT_READ_GATE.lock().unwrap() = Some(FocusGate { ready, proceed });
+    let engine = Arc::clone(&s.engine);
+    let worker = thread::spawn(move || engine.key_press(' '));
+    waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+    let available = s.engine.state.try_lock().is_ok();
+    if available {
+        s.engine.mouse_click();
+    }
+    release.send(()).unwrap();
+    worker.join().unwrap();
+    assert!(
+        available,
+        "native layout query must not hold the engine lock"
+    );
+    assert!(s.engine.lock().word_checks.is_empty());
+    assert!(!s.engine.lock().is_replacing);
+}
+
+#[test]
+fn word_rule_editor_preserves_physical_modifiers_without_arming_gestures() {
+    let s = Session::new();
+    s.engine
+        .control
+        .word_rules_open
+        .store(true, Ordering::Relaxed);
+    s.engine.key_press(Simulated::CAPS_LOCK);
+    s.engine.key_release(Simulated::CAPS_LOCK);
+    s.engine.key_press(Simulated::CTRL_LEFT);
+    {
+        let st = s.engine.lock();
+        assert!(st.caps_lock);
+        assert!(st.held_keys.contains(&Simulated::CTRL_LEFT));
+        assert!(st.action_down.is_none());
+        assert!(st.completion_down.is_none());
+    }
+    s.engine
+        .control
+        .word_rules_open
+        .store(false, Ordering::Relaxed);
+    s.engine.key_press('a');
+    s.engine.key_release('a');
+    s.engine.key_release(Simulated::CTRL_LEFT);
+    let st = s.engine.lock();
+    assert!(st.held_keys.is_empty());
+    assert!(st.keys.is_empty());
+    assert!(st.last_action_tap.is_none());
+}
+
+#[test]
+fn layout_chord_discards_words_split_across_layouts() {
+    const CHILD: &str = "RECAST_LAYOUT_CHORD_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::engine::tests::layout_chord_discards_words_split_across_layouts",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let s = SessionWithPolicy::<true, false>::new();
+    SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+    s.type_text("re");
+    s.engine.key_press(Simulated::CTRL_LEFT);
+    s.engine.key_press(Simulated::SHIFT_LEFT);
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    s.engine.key_release(Simulated::SHIFT_LEFT);
+    s.engine.key_release(Simulated::CTRL_LEFT);
+    s.type_text("cieve ");
+    assert!(!s.engine.lock().is_replacing);
+    assert_eq!(s.text(), "רקcieve ");
+    s.type_text("recieve ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "רקcieve receive ");
 }
 
 #[test]
@@ -3897,6 +4062,31 @@ fn completions_and_learning_require_retained_choices() {
     assert_eq!(s.text(), "qzc");
     assert_eq!(crate::personal::personal_count("qzcustomname"), Some(2));
 
+    let mut rules =
+        crate::complete::RuleEditor::open(crate::complete::RuleKind::Abbreviations).unwrap();
+    rules.text = "qzmacro = sunshine\n".into();
+    rules.save().unwrap();
+    for _ in 0..2 {
+        let s = Session::new();
+        s.type_text("qzmacro ");
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), "sunshine ");
+        s.type_text("x");
+    }
+    assert_eq!(crate::personal::personal_correction("qzmacro"), None);
+    for _ in 0..2 {
+        crate::personal::record_confusion("qzmacro", "sunshine");
+    }
+    crate::config::Config::update_live(|cfg| cfg.complete_enabled = false);
+    let s = Session::new();
+    s.type_text("qzmacro ");
+    assert!(!s.engine.lock().is_replacing);
+    assert_eq!(s.text(), "qzmacro ");
+    crate::config::Config::update_live(|cfg| cfg.complete_enabled = true);
+    rules.text.clear();
+    rules.save().unwrap();
+
     // A prefix edit must also be restored exactly by completion undo.
     let s = Session::new();
     s.type_text("keyob");
@@ -4990,6 +5180,62 @@ fn verified_undo_preserves_the_source_layout_of_buffered_text() {
     s.finish();
     assert_eq!(s.text(), "שלום עודmore");
     assert_eq!(s.engine.control.undo_count(), 0);
+
+    // The live layout may differ from the layout of the earlier correction.
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    let s = Session::new();
+    s.type_text("recieve ");
+    s.pending();
+    s.finish();
+    SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+    s.type_text(&crate::keymap::convert_selection("עוד"));
+    s.undo();
+    s.pending();
+    s.type_text(&crate::keymap::convert_selection(" קצת"));
+    s.finish();
+    assert_eq!(s.text(), "recieve עוד קצת");
+    assert_eq!(s.engine.control.undo_count(), 1);
+    assert_eq!(Simulated::current_layout(), Some(Language::Hebrew));
+    crate::complete::unlist("recieve");
+
+    // A keycode-only backend must decline while the original layout is inactive.
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    let s = SessionWithPolicy::<true, false>::new();
+    s.type_text("recieve ");
+    s.pending();
+    s.finish();
+    SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "receive ");
+    assert_eq!(s.engine.control.undo_count(), 0);
+
+    // A verified edit can restore a completion prefix while the user keeps a
+    // different layout selected. Its old key positions are no longer usable.
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    let s = Session::new();
+    s.type_text("keyb");
+    s.tap(Simulated::SHIFT_RIGHT);
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "keyboard");
+    SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "keyb");
+    assert!(s.engine.lock().keys.is_empty());
+    assert!(s.engine.lock().no_fix);
+
+    let typo = crate::keymap::convert_selection("תודדה ");
+    s.type_text(&typo);
+    assert!(!s.engine.lock().is_replacing);
+    assert_eq!(s.text(), "keybתודדה ");
+    s.type_text(&typo);
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "keybתודדה תודה ");
 }
 
 #[test]
@@ -5135,6 +5381,41 @@ fn automatic_search_cancels_unsafe_suffixes_and_preserves_finished_words() {
         SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
         INPUT_ALLOWED.store(true, Ordering::SeqCst);
     }
+    // Non-text edits must not re-anchor a queued check on an identical
+    // earlier word, even if a verified suffix matches there.
+    for input in [Simulated::BACKSPACE, Simulated::CAPS_LOCK] {
+        let s = Session::new();
+        *s.engine.injector.text.lock().unwrap() = "recieve ".into();
+        s.engine.control.pause_for(Duration::from_secs(60));
+        s.type_text("recieve ");
+        s.engine.control.resume();
+        let (ready, reached) = mpsc::sync_channel(0);
+        let (proceed, resume) = mpsc::channel();
+        *CHECK_GATE.lock().unwrap() = Some(FocusGate {
+            ready,
+            proceed: resume,
+        });
+        s.type_while_checking("recieve ");
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        for _ in 0.."recieve ".len() {
+            if input == Simulated::BACKSPACE {
+                s.backspace();
+            } else {
+                s.tap(input);
+            }
+        }
+        let expected = s.text();
+        proceed.send(()).unwrap();
+        s.checks_ready();
+        let replacing = s.engine.lock().is_replacing;
+        if replacing {
+            s.pending();
+            s.finish();
+        }
+        assert_eq!(s.text(), expected, "{input:?}");
+        assert!(!replacing, "{input:?}");
+    }
+
     for earlier in ["recieve", "keyboard"] {
         let s = Session::new();
         let (ready, reached) = mpsc::sync_channel(0);
@@ -5537,7 +5818,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
     s.finish();
     s.tap(Simulated::CTRL_LEFT);
     s.engine.lock().last_action_tap =
-        Some(Instant::now() - DOUBLE_TAP_WINDOW - Duration::from_millis(1));
+        Some(SystemTime::now() - DOUBLE_TAP_WINDOW - Duration::from_millis(1));
     s.tap(Simulated::CTRL_LEFT);
     assert!(!s.engine.lock().is_replacing);
     assert_eq!(s.text(), "receive ");
@@ -6174,12 +6455,15 @@ fn typing_correction_undo_and_interrupted_replacements() {
         .store(true, Ordering::Relaxed);
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, None)
+            .0
             .starts_with("Paused in editor")
     );
     // The existing status poll notices leaving even without a keystroke.
     FOCUS.store(2, Ordering::SeqCst);
     assert!(
-        crate::platform::status_for::<Simulated>(&s.engine.control, None).starts_with("Active")
+        crate::platform::status_for::<Simulated>(&s.engine.control, None)
+            .0
+            .starts_with("Active")
     );
     assert!(s.engine.control.paused_app().is_none());
     FOCUS.store(1, Ordering::SeqCst);
@@ -6222,31 +6506,39 @@ fn typing_correction_undo_and_interrupted_replacements() {
     let application = ("Text Editor".into(), "editor".into());
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, Some(&application))
+            .0
             .starts_with("Active in Text Editor · Layout only —")
     );
     let stale_application = ("Other App".into(), "other".into());
-    assert!(
-        crate::platform::status_for::<Simulated>(&s.engine.control, Some(&stale_application))
-            .starts_with("Active in Editor · Layout only —")
+    let (summary, app) =
+        crate::platform::status_for::<Simulated>(&s.engine.control, Some(&stale_application));
+    assert!(summary.starts_with("Active in Editor · Layout only —"));
+    assert_eq!(app.as_deref(), Some("Editor"));
+    assert_eq!(
+        s.engine.control.app_mode(app.as_deref()),
+        Some(crate::config::AppMode::LayoutOnly)
     );
     SIMULATED_LAYOUT.store(2, Ordering::SeqCst);
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, None)
+            .0
             .starts_with("Keyboard layout unavailable")
     );
     SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
     FOCUS.store(0, Ordering::SeqCst);
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, None)
+            .0
             .starts_with("Text focus unavailable —")
     );
-    assert!(
-        crate::platform::status_for::<Simulated>(&s.engine.control, Some(&application))
-            .starts_with("Enabled in Text Editor · Layout only —")
-    );
+    let (summary, app) =
+        crate::platform::status_for::<Simulated>(&s.engine.control, Some(&application));
+    assert!(summary.starts_with("Enabled in Text Editor · Layout only —"));
+    assert_eq!(app.as_deref(), Some("editor"));
     lock_forgiving(&s.engine.control.layout_only_apps).clear();
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, Some(&application))
+            .0
             .starts_with("Enabled in Text Editor · Full correction —")
     );
     s.type_text(" recieve ");
@@ -6257,6 +6549,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
     *lock_forgiving(&s.engine.control.excluded_apps) = vec!["editor".into()];
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, Some(&application))
+            .0
             .starts_with("Paused in Text Editor —")
     );
     lock_forgiving(&s.engine.control.excluded_apps).clear();
@@ -6265,6 +6558,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
     s.engine.control.pause_in_app("secret.exe");
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, Some(&application))
+            .0
             .starts_with("Paused in secret.exe")
     );
     assert_eq!(s.engine.control.paused_app().as_deref(), Some("secret.exe"));
@@ -6274,22 +6568,27 @@ fn typing_correction_undo_and_interrupted_replacements() {
     // Single-tap undo uses the same focus and modifier-chord guards.
     INPUT_ALLOWED.store(false, Ordering::SeqCst);
     assert!(
-        crate::platform::status_for::<Simulated>(&s.engine.control, None).contains("Secure Input")
+        crate::platform::status_for::<Simulated>(&s.engine.control, None)
+            .0
+            .contains("Secure Input")
     );
     INPUT_ALLOWED.store(true, Ordering::SeqCst);
     s.engine.control.pause_for(Duration::from_secs(60));
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, None)
+            .0
             .starts_with("Paused · 1 min remaining —")
     );
     let disabled = AppControl::new_with_config_and_state(crate::config::Config::default(), false);
     disabled.pause_for(Duration::from_secs(60));
     assert!(crate::platform::status_for::<Simulated>(&disabled, None)
+        .0
         .starts_with("Disabled until you enable it —"));
     s.engine.control.resume();
     *lock_forgiving(&s.engine.control.excluded_apps) = vec!["editor".into()];
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, None)
+            .0
             .starts_with("Paused in Editor —")
     );
 
@@ -6832,6 +7131,27 @@ fn typing_correction_undo_and_interrupted_replacements() {
         FOCUS.store(1, Ordering::SeqCst);
         INPUT_ALLOWED.store(true, Ordering::SeqCst);
     }
+    // With no tracked word, selection rescue still needs both taps in one field.
+    let s = Session::new();
+    *s.engine.injector.text.lock().unwrap() = "AKUO".into();
+    *SELECTION.lock().unwrap() = Some(Selection {
+        start: 0,
+        length: 4,
+        text: "AKUO".into(),
+    });
+    s.tap(Simulated::CTRL_LEFT);
+    FOCUS.store(2, Ordering::SeqCst);
+    s.tap(Simulated::CTRL_LEFT);
+    assert!(!s.engine.lock().is_replacing);
+    assert_eq!(s.text(), "AKUO");
+    s.tap(Simulated::CTRL_LEFT);
+    s.tap(Simulated::CTRL_LEFT);
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "שלום");
+    FOCUS.store(1, Ordering::SeqCst);
+    *SELECTION.lock().unwrap() = None;
+
     for interruption in ["none", "click", "typing", "focus", "selection"] {
         let s = Session::new();
         let original = "prefix AKUO GUKO 🙂 suffix";
@@ -6859,6 +7179,13 @@ fn typing_correction_undo_and_interrupted_replacements() {
         s.finish();
         if interruption == "none" {
             assert_eq!(s.text(), "prefix שלום עולם 🙂 suffix");
+            let converted = SELECTION.lock().unwrap().take();
+            s.tap(Simulated::CTRL_LEFT);
+            s.tap(Simulated::CTRL_LEFT);
+            s.idle();
+            // A temporarily unreadable selection must keep its exact undo.
+            assert_eq!(s.text(), "prefix שלום עולם 🙂 suffix");
+            *SELECTION.lock().unwrap() = converted;
             s.tap(Simulated::CTRL_LEFT);
             s.tap(Simulated::CTRL_LEFT);
             s.pending();
@@ -6909,7 +7236,8 @@ fn typing_correction_undo_and_interrupted_replacements() {
         s.type_text("keyb");
         // A held key, a repeated press, or a chord must not complete.
         s.engine.key_press(completion_key);
-        s.engine.lock().completion_down = Some(Instant::now() - TAP_MAX - Duration::from_millis(1));
+        s.engine.lock().completion_down =
+            Some(SystemTime::now() - TAP_MAX - Duration::from_millis(1));
         s.engine.key_release(completion_key);
         assert!(!s.engine.lock().is_replacing);
         s.engine.key_press(completion_key);
@@ -6933,7 +7261,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
         let s = Session::new();
         s.type_text("do ");
         s.engine.key_press(action_key);
-        s.engine.lock().action_down = Some(Instant::now() - TAP_MAX - Duration::from_millis(1));
+        s.engine.lock().action_down = Some(SystemTime::now() - TAP_MAX - Duration::from_millis(1));
         s.engine.key_release(action_key);
         s.tap(action_key);
         assert!(!s.engine.lock().is_replacing);
@@ -7655,6 +7983,16 @@ fn preparation_and_unedited_failure_do_not_leave_layout_only_corrections() {
         ));
         assert!(!s.engine.lock().no_fix);
     }
+    // The OS can switch to a matching language whose key mapping is unsupported.
+    UNSUPPORTED_REPLACEMENT_LAYOUT.store(1, Ordering::SeqCst);
+    let s = Session::new();
+    s.type_text("akuo ");
+    s.idle();
+    assert_eq!(s.text(), "akuo ");
+    assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), 0);
+    assert!(s.engine.injector.erasures.lock().unwrap().is_empty());
+    UNSUPPORTED_REPLACEMENT_LAYOUT.store(usize::MAX, Ordering::SeqCst);
+
     // Typing while layout confirmation blocks must cancel before any injector runs.
     PREPARE_ALLOWED.store(true, Ordering::SeqCst);
     for (source, word) in [(0, "akuo "), (1, "hello ")] {

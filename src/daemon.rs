@@ -16,7 +16,7 @@ use nix::{
 // the event tap has to own the main run loop.
 #[cfg(target_os = "linux")]
 use nix::{
-    sys::wait::waitpid,
+    sys::wait::{waitpid, WaitStatus},
     unistd::{chdir, fork, setsid, ForkResult},
 };
 
@@ -26,9 +26,14 @@ pub fn daemonize() {
     // First fork: parent exits, child continues.
     match unsafe { fork() } {
         Ok(ForkResult::Parent { child }) => {
-            // Parent: wait for child to avoid zombies, then exit.
-            let _ = waitpid(child, None);
-            process::exit(0);
+            // Reap the intermediate child and propagate daemonization errors.
+            loop {
+                match waitpid(child, None) {
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Ok(WaitStatus::Exited(_, code)) => process::exit(code),
+                    _ => process::exit(1),
+                }
+            }
         }
         Ok(ForkResult::Child) => {
             // Child: continue.
@@ -45,6 +50,12 @@ pub fn daemonize() {
         process::exit(1);
     }
 
+    // Release the launching directory while we can still report failure.
+    if let Err(e) = chdir("/") {
+        eprintln!("chdir failed: {e}");
+        process::exit(1);
+    }
+
     // Second fork: ensure we are not a session leader.
     match unsafe { fork() } {
         Ok(ForkResult::Parent { .. }) => {
@@ -58,12 +69,6 @@ pub fn daemonize() {
             eprintln!("Second fork failed: {e}");
             process::exit(1);
         }
-    }
-
-    // Change working directory to root to avoid holding any directory in use.
-    if let Err(e) = chdir("/") {
-        eprintln!("chdir failed: {e}");
-        process::exit(1);
     }
 
     // Detach stdio from the launching terminal: redirect stdin/stdout/stderr
@@ -86,13 +91,71 @@ pub fn write_pidfile() -> std::io::Result<()> {
             "Unable to locate cache directory",
         )
     })?;
+    let _lock = lock_pidfile(&path)?;
     crate::settings::write_atomic(&path, &format!("{}\n", process::id()))
+}
+
+/// Lock a stable sidecar, since writing the pidfile replaces its inode.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn lock_pidfile(path: &std::path::Path) -> std::io::Result<fs::File> {
+    use nix::fcntl::{flock, FlockArg};
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+
+    fs::create_dir_all(
+        path.parent()
+            .ok_or_else(|| std::io::Error::other("Missing cache directory"))?,
+    )?;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path.with_extension("lock"))?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("Invalid pidfile lock"));
+    }
+    loop {
+        match flock(file.as_raw_fd(), FlockArg::LockExclusive) {
+            Ok(()) => return Ok(file),
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 /// Where the running instance records its PID.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn pidfile_path() -> Option<std::path::PathBuf> {
     Some(dirs::cache_dir()?.join("recast").join("pid"))
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_pidfile(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    const MAX_PIDFILE_BYTES: u64 = 64;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid pidfile",
+        ));
+    }
+    let mut contents = String::new();
+    file.take(MAX_PIDFILE_BYTES + 1)
+        .read_to_string(&mut contents)?;
+    if contents.len() as u64 > MAX_PIDFILE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid pidfile: too large",
+        ));
+    }
+    Ok(contents)
 }
 
 /// Whether `pid` is a live process that is *this* program.
@@ -217,11 +280,17 @@ pub fn forget_pidfile(pid: u32) {
     let Some(path) = pidfile_path() else {
         return;
     };
-    let named: Option<u32> = fs::read_to_string(&path)
-        .ok()
-        .and_then(|c| c.trim().parse().ok());
-    if named == Some(pid) {
-        let _ = fs::remove_file(&path);
+    let _ = remove_pidfile_if(&path, pid);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_pidfile_if(path: &std::path::Path, pid: u32) -> std::io::Result<()> {
+    let _lock = lock_pidfile(path)?;
+    match read_pidfile(path) {
+        Ok(contents) if contents.trim().parse() == Ok(pid) => fs::remove_file(path),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -305,7 +374,7 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
             "Unable to locate cache directory",
         )
     })?;
-    let contents = match fs::read_to_string(&pidfile) {
+    let contents = match read_pidfile(&pidfile) {
         Ok(contents) => contents,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Stopped::NotRunning);
@@ -319,12 +388,19 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
     // difference between stopping our daemon and killing whatever inherited
     // its PID.
     if pid == process::id() || !is_our_process(pid) {
-        forget_pidfile(pid);
+        remove_pidfile_if(&pidfile, pid)?;
         return Ok(Stopped::Stale);
     }
     #[cfg(target_os = "macos")]
-    if stop_launch_agent(pid)? {
-        return confirm_stopped(pid);
+    {
+        if stop_launch_agent(pid)? {
+            return confirm_stopped(pid);
+        }
+        // The process may have exited while launchctl checked the GUI domain.
+        if !is_our_process(pid) {
+            remove_pidfile_if(&pidfile, pid)?;
+            return Ok(Stopped::Stale);
+        }
     }
     // SIGTERM directly. This used to fork and exec `/bin/kill` — a whole
     // process, a PATH lookup and a wait, to make one syscall we can make here.
@@ -337,7 +413,7 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
         // ago; ESRCH here means it exited in between. Nothing to stop, and the
         // pidfile is now stale.
         Err(nix::errno::Errno::ESRCH) => {
-            forget_pidfile(pid);
+            remove_pidfile_if(&pidfile, pid)?;
             Ok(Stopped::Stale)
         }
         Err(e) => Err(std::io::Error::other(format!(
@@ -373,6 +449,34 @@ pub fn stop_daemon() -> std::io::Result<Stopped> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn stale_cleanup_waits_for_a_new_pidfile_and_preserves_it() {
+        let dir = crate::complete::config_dir()
+            .unwrap()
+            .join("pidfile-lock-test");
+        let path = dir.join("pid");
+        let writer = lock_pidfile(&path).unwrap();
+        crate::settings::write_atomic(&path, "123\n").unwrap();
+        let (finished, wait) = std::sync::mpsc::channel();
+        let stale_path = path.clone();
+        let cleanup = std::thread::spawn(move || {
+            remove_pidfile_if(&stale_path, 123).unwrap();
+            finished.send(()).unwrap();
+        });
+        assert_eq!(
+            wait.recv_timeout(std::time::Duration::from_millis(50)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        );
+        crate::settings::write_atomic(&path, "456\n").unwrap();
+        drop(writer);
+        cleanup.join().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "456\n");
+        remove_pidfile_if(&path, 456).unwrap();
+        assert!(!path.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

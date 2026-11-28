@@ -2,6 +2,49 @@ use std::process::Command;
 
 #[cfg(unix)]
 #[test]
+fn write_config_can_retry_after_an_incomplete_write() {
+    use nix::libc;
+    use std::os::unix::process::CommandExt;
+
+    let binary = isolated_binary("write-config-retry");
+    let dir = binary.parent().unwrap();
+    let config = if cfg!(target_os = "macos") {
+        dir.join("Library/Application Support/recast/config.toml")
+    } else {
+        dir.join("recast/config.toml")
+    };
+    let command = || {
+        let mut command = Command::new(&binary);
+        command
+            .arg("--write-config")
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir);
+        command
+    };
+    let mut limited = command();
+    unsafe {
+        limited.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    assert_eq!(limited.output().unwrap().status.code(), Some(1));
+    assert!(!config.exists(), "failed write left a partial config");
+    assert!(command().output().unwrap().status.success());
+    assert!(std::fs::metadata(config).unwrap().len() > 64);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn status_keeps_correction_disabled_with_a_utf8_bom() {
     let binary = isolated_binary("enabled-state");
     let dir = binary.parent().unwrap();
@@ -133,6 +176,17 @@ fn stop_reports_pidfile_read_errors() {
         !stop().status.success(),
         "invalid UTF-8 must report a read error"
     );
+    let oversized = format!("{}0\n", " ".repeat(128));
+    std::fs::write(&pidfile, &oversized).unwrap();
+    let output = stop();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid pidfile: too large"));
+    assert_eq!(std::fs::read_to_string(&pidfile).unwrap(), oversized);
+    std::fs::remove_file(&pidfile).unwrap();
+    nix::unistd::mkfifo(&pidfile, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let output = stop();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid pidfile"));
     std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
 }
@@ -242,19 +296,63 @@ fn isolated_binary(name: &str) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
+struct HeldChild(std::process::Child);
+
+#[cfg(unix)]
+#[test]
+fn hold_cli_peer() {
+    use std::io::Write;
+
+    if std::env::var_os("RECAST_TEST_HOLD_CLI_PEER").is_some() {
+        println!("ReCast peer fixture ready");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(unix)]
+impl HeldChild {
+    fn named_like(binary: &std::path::Path) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+
+        // Peer detection uses the executable file name. Hold a disposable
+        // process with that name without starting ReCast's keyboard listener.
+        let dir = binary.parent().unwrap().join("peer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let executable = dir.join(binary.file_name().unwrap());
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", "hold_cli_peer", "--nocapture"])
+            .env("RECAST_TEST_HOLD_CLI_PEER", "1")
+            .stdout(std::process::Stdio::piped());
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::signal(nix::libc::SIGTERM, nix::libc::SIG_IGN) == nix::libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = Self(command.spawn().unwrap());
+        let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap() == "ReCast peer fixture ready"));
+        child
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeldChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{Duration, Instant};
-
-    struct HeldChild(std::process::Child);
-    impl Drop for HeldChild {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let binary = isolated_binary("clear");
     let dir = std::env::temp_dir().join(format!("recast-clear-{}", std::process::id()));
     let config = if cfg!(target_os = "macos") {
@@ -266,43 +364,7 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
     std::fs::create_dir_all(&personal).unwrap();
     let frequency = personal.join("freq.txt");
     std::fs::write(&frequency, "retainedprivateword\t7\n").unwrap();
-    // Keep a same-name peer alive without starting keyboard capture or
-    // touching a developer's running daemon. Its config read blocks on a FIFO.
-    let config_file = config.join("config.toml");
-    nix::unistd::mkfifo(
-        &config_file,
-        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-    )
-    .unwrap();
-    let mut held = HeldChild(
-        Command::new("sh")
-            .args(["-c", "trap '' TERM; exec \"$@\"", "recast-test"])
-            .arg(&binary)
-            .arg("--status")
-            .env("HOME", &dir)
-            .env("XDG_CONFIG_HOME", &dir)
-            .env("RECAST_LAYOUT_BACKEND", "none")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let writer = loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(&config_file)
-        {
-            Ok(writer) => break writer,
-            Err(error) if error.raw_os_error() == Some(nix::libc::ENXIO) => {
-                assert!(held.0.try_wait().unwrap().is_none());
-                assert!(Instant::now() < deadline, "fixture did not read config");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("opening config FIFO: {error}"),
-        }
-    };
+    let mut held = HeldChild::named_like(&binary);
     let clear = || {
         Command::new(&binary)
             .arg("--clear-personal-data")
@@ -347,7 +409,6 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
     assert_eq!(std::fs::read_to_string(&pidfile).unwrap(), pid_record);
     assert!(held.0.try_wait().unwrap().is_none());
     drop(held);
-    drop(writer);
     let cleared = clear();
     assert!(
         cleared.status.success(),
@@ -362,68 +423,11 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
 #[cfg(unix)]
 #[test]
 fn status_does_not_discover_another_isolated_cli_binary() {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{Duration, Instant};
-
-    struct HeldChild(std::process::Child);
-    impl Drop for HeldChild {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let held_binary = isolated_binary("held");
     let viewer_binary = isolated_binary("view");
-    let dir = std::env::temp_dir().join(format!("recast-cli-peers-{}", std::process::id()));
-    let held_home = dir.join("held");
-    let viewer_home = dir.join("viewer");
-    let config = if cfg!(target_os = "macos") {
-        held_home.join("Library/Application Support/recast/config.toml")
-    } else {
-        held_home.join("recast/config.toml")
-    };
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let viewer_home = viewer_binary.parent().unwrap().join("home");
     std::fs::create_dir_all(&viewer_home).unwrap();
-    nix::unistd::mkfifo(
-        &config,
-        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-    )
-    .unwrap();
-    let mut held = HeldChild(
-        Command::new(&held_binary)
-            .arg("--status")
-            .env("HOME", &held_home)
-            .env("XDG_CONFIG_HOME", &held_home)
-            .env("RECAST_LAYOUT_BACKEND", "none")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-
-    // Opening the FIFO writer proves the child is reading its configuration.
-    // Hold it open without sending data so the child stays alive throughout
-    // the second status query, without starting either keyboard listener.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let writer = loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(&config)
-        {
-            Ok(writer) => break writer,
-            Err(error) if error.raw_os_error() == Some(nix::libc::ENXIO) => {
-                assert!(
-                    held.0.try_wait().unwrap().is_none(),
-                    "fixture exited before reading config"
-                );
-                assert!(Instant::now() < deadline, "fixture did not read config");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("opening config FIFO: {error}"),
-        }
-    };
+    let mut held = HeldChild::named_like(&held_binary);
     let output = Command::new(&viewer_binary)
         .arg("--status")
         .env("HOME", &viewer_home)
@@ -440,8 +444,6 @@ fn status_does_not_discover_another_isolated_cli_binary() {
     assert!(stdout.contains("not the running daemon"), "{stdout}");
     assert!(held.0.try_wait().unwrap().is_none());
     drop(held);
-    drop(writer);
-    std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(held_binary.parent().unwrap()).unwrap();
     std::fs::remove_dir_all(viewer_binary.parent().unwrap()).unwrap();
 }
@@ -840,6 +842,26 @@ fn cli_reports_version_help_and_bad_options() {
             output.stderr
         };
         assert!(String::from_utf8_lossy(&text).contains(expected));
+    }
+}
+
+#[test]
+fn standalone_commands_reject_other_flags_in_either_order() {
+    for (command, extra) in [
+        ("--status", "--unknown-check"),
+        ("--version", "--unknown-check"),
+        ("-h", "--unknown-check"),
+        ("--stop", "--status"),
+        ("-s", "--foreground"),
+    ] {
+        for args in [[command, extra], [extra, command]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_recast"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{args:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("without other options"));
+        }
     }
 }
 

@@ -175,6 +175,12 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Join injectable payloads without losing the original separator keys.
     fn append_retype(retype: &mut Self::Retype, tail: Self::Retype);
 
+    /// Append literal text to a payload that requires a verified native edit.
+    fn append_verified_text(retype: &mut Self::Retype, text: &str) -> Option<()> {
+        Self::append_retype(retype, Self::retype_text(text)?);
+        Some(())
+    }
+
     /// The word buffer to leave behind once this is on screen: the last word of
     /// it, since an abbreviation expansion may carry spaces and only the tail
     /// is still in progress.

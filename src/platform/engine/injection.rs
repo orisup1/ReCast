@@ -269,8 +269,11 @@ impl<P: Platform> Engine<P> {
             && (!P::requires_focus() || focus.is_some())
     }
 
-    pub(super) fn rescue_selection(self: &Arc<Self>, mut st: MutexGuard<'_, AppState<P>>) {
-        let undo = st.last_action.take();
+    pub(super) fn rescue_selection(
+        self: &Arc<Self>,
+        mut st: MutexGuard<'_, AppState<P>>,
+        focus: P::Focus,
+    ) {
         let generation = st.generation;
         st.retype = None;
         st.is_replacing = true;
@@ -279,20 +282,31 @@ impl<P: Platform> Engine<P> {
         let engine = Arc::clone(self);
         thread::spawn(move || {
             let _gate = ReplaceGuard::new(&engine.state, P::injecting_flag(&engine.injector));
-            let Some(focus) = P::focus() else {
-                return;
-            };
             if !engine.replacement_valid(generation) {
                 return;
             }
             let Some(selected) = P::selection(&focus) else {
                 return;
             };
-            let text = match undo {
-                Some(LastAction::Selection { before, after }) if after == selected => before,
-                Some(LastAction::Selection { .. }) => return,
-                _ => crate::keymap::convert_selection(&selected.text),
+            let original = {
+                let mut st = engine.lock();
+                if st.generation != generation {
+                    return;
+                }
+                match &st.last_action {
+                    Some(LastAction::Selection { before, after }) if *after == selected => {
+                        Some(before.clone())
+                    }
+                    Some(LastAction::Selection { .. }) => {
+                        st.last_action = None;
+                        return;
+                    }
+                    _ => None,
+                }
             };
+            // Keep the exact undo text on transient native failures. Every
+            // retry still has to match the converted selection before writing.
+            let text = original.unwrap_or_else(|| crate::keymap::convert_selection(&selected.text));
             if text == selected.text
                 || text.len() > MAX_SELECTION_BYTES
                 || !engine.replacement_valid(generation)
@@ -372,10 +386,17 @@ impl<P: Platform> Engine<P> {
             return;
         }
         let previous_layout = P::current_layout();
+        if plan
+            .verify
+            .is_some_and(|source| Some(source) != previous_layout)
+        {
+            self.abort_before_injection(generation, retry, gate);
+            return;
+        }
         if !self.confirm_replacement_layout(commit.as_ref(), generation)
             || !plan.preserves_buffered_layout(&self.buffered(), previous_layout, target_layout)
         {
-            self.restore_unedited_layout(generation, previous_layout);
+            self.restore_unedited_layout(generation, previous_layout, target_layout);
             self.abort_before_injection(generation, retry, gate);
             return;
         }
@@ -390,7 +411,7 @@ impl<P: Platform> Engine<P> {
             );
         let Some(buffered) = P::inject(self, plan, generation) else {
             if !P::injection_started(&self.injector) {
-                self.restore_unedited_layout(generation, previous_layout);
+                self.restore_unedited_layout(generation, previous_layout, target_layout);
                 self.abort_before_injection(generation, retry, gate);
                 return;
             }
@@ -460,6 +481,7 @@ impl<P: Platform> Engine<P> {
                     {
                         pending_learning = Some(PendingLearning {
                             from: Some(from),
+                            record_pair: rule != Some("abbreviation"),
                             to,
                             phrase_boundary,
                             manual_pair: None,
@@ -533,6 +555,7 @@ impl<P: Platform> Engine<P> {
             st.pending_learning = if let Some(cycle) = &st.cycle {
                 cycle.candidates.get(cycle.index).map(|to| PendingLearning {
                     from: None,
+                    record_pair: false,
                     to: to.clone(),
                     phrase_boundary: false,
                     manual_pair: self.completion_correction(
@@ -766,11 +789,35 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    fn restore_unedited_layout(&self, generation: u64, previous: Option<Language>) {
-        if !P::injection_started(&self.injector) && self.replacement_valid(generation) {
-            if let Some(previous) = previous.filter(|lang| P::current_layout() != Some(*lang)) {
-                let _ = P::switch_layout_to(previous);
-            }
+    fn restore_unedited_layout(
+        &self,
+        generation: u64,
+        previous: Option<Language>,
+        target: Option<Language>,
+    ) {
+        let (Some(previous), Some(target)) = (previous, target) else {
+            return;
+        };
+        if previous == target
+            || P::injection_started(&self.injector)
+            || !self.control.is_enabled()
+            || P::current_layout() != Some(target)
+        {
+            return;
+        }
+        // The target mapping itself can be why injection was rejected. For
+        // layout-only rollback, require the initiating focus and policy.
+        let focus = P::focus();
+        let mode = self.focus_mode(focus.as_ref());
+        let focus_known = focus.is_some() || !P::requires_focus();
+        let st = self.lock();
+        if st.generation == generation
+            && st.focus == focus
+            && focus_known
+            && mode.is_some_and(|mode| mode != crate::config::AppMode::Off && mode == st.mode)
+        {
+            drop(st);
+            let _ = P::switch_layout_to(previous);
         }
     }
 

@@ -547,11 +547,10 @@ impl AppControl {
         {
             let mut paused = lock_forgiving(&self.paused_app);
             if let Some(id) = paused.as_ref() {
-                let app = app.filter(|app| !app.is_empty());
-                if own_focus || app.is_none() {
+                if own_focus {
                     return None;
                 }
-                if app.unwrap().eq_ignore_ascii_case(id) {
+                if app.filter(|app| !app.is_empty())?.to_lowercase() == *id {
                     return Some(crate::config::AppMode::Off);
                 }
                 *paused = None;
@@ -852,6 +851,26 @@ mod tests {
         let log = c.history();
         assert_eq!(log[0].from, "b");
         assert_eq!(log[1].from, "a");
+    }
+
+    #[test]
+    fn temporary_app_pause_matches_unicode_application_ids() {
+        use crate::config::AppMode;
+
+        let control = control();
+        control.pause_in_app("Äpp.exe");
+        assert_eq!(control.effective_app_mode(None, false), None);
+        assert_eq!(control.effective_app_mode(Some("recast"), true), None);
+        assert_eq!(
+            control.effective_app_mode(Some("ÄPP.EXE"), false),
+            Some(AppMode::Off)
+        );
+        assert_eq!(control.paused_app().as_deref(), Some("äpp.exe"));
+        assert_eq!(
+            control.effective_app_mode(Some("other.exe"), false),
+            Some(AppMode::Full)
+        );
+        assert!(control.paused_app().is_none());
     }
 
     #[test]

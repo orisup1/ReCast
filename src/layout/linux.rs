@@ -241,6 +241,7 @@ impl Backend {
             // more direct than an index — and, unlike an index, it is right
             // even when a device has its own layout list.
             Backend::Hyprland => hypr::current(),
+            Backend::Sway => sway::current(),
             Backend::Gnome if !gnome::uses_x11() => {
                 let snapshot = super::desktop::request(serde_json::json!({"action":"layout"}))?;
                 compatible_keymap(
@@ -259,8 +260,7 @@ impl Backend {
 
     fn current_index(self) -> Option<usize> {
         match self {
-            Backend::Hyprland => None,
-            Backend::Sway => sway::current_index(),
+            Backend::Hyprland | Backend::Sway => None,
             Backend::Kde => kde::current_index(),
             Backend::Gnome => gnome::current_index(),
             Backend::X11 => x11::current_index(),
@@ -1190,14 +1190,23 @@ mod sway {
     ///
     /// Read off the same keyboard the names came from: a device with its own
     /// shorter list indexes into that list, not into this one.
+    #[cfg(test)]
     pub fn parse_index(inputs_json: &str) -> Option<usize> {
         let (names, block) = preferred_keyboard(inputs_json)?;
-        let index = block
+        active_index(&block).filter(|&index| index < names.len())
+    }
+
+    fn active_index(block: &serde_json::Value) -> Option<usize> {
+        block
             .get("xkb_active_layout_index")?
             .as_u64()?
             .try_into()
-            .ok()?;
-        (index < names.len()).then_some(index)
+            .ok()
+    }
+
+    pub(super) fn parse_layout(inputs_json: &str) -> Option<Language> {
+        let (names, block) = preferred_keyboard(inputs_json)?;
+        super::compatible_keymap(names.get(active_index(&block)?)?)
     }
 
     fn inputs() -> Option<String> {
@@ -1208,8 +1217,8 @@ mod sway {
         parse_names(&inputs()?)
     }
 
-    pub fn current_index() -> Option<usize> {
-        parse_index(&inputs()?)
+    pub fn current() -> Option<Language> {
+        parse_layout(&inputs()?)
     }
 
     fn injector_state(json: &str, lang: Language) -> Option<(String, usize, bool)> {
@@ -2420,6 +2429,18 @@ mod tests {
             Some(vec!["English (US)".to_string(), "Hebrew".to_string()])
         );
         assert_eq!(sway::parse_index(INPUTS), Some(1));
+        assert_eq!(sway::parse_layout(INPUTS), Some(Language::Hebrew));
+        // Hotplug can change both the selected keyboard and its layout order.
+        let after_hotplug = INPUTS
+            .replace(
+                r#""xkb_layout_names": ["English (US)", "Hebrew"]"#,
+                r#""xkb_layout_names": ["Hebrew", "English (US)"]"#,
+            )
+            .replace(
+                r#""xkb_active_layout_name": "Hebrew""#,
+                r#""xkb_active_layout_name": "English (US)""#,
+            );
+        assert_eq!(sway::parse_layout(&after_hotplug), Some(Language::English));
     }
 
     #[test]

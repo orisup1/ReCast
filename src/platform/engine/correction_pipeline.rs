@@ -23,16 +23,13 @@ pub(super) struct WordCheck<P: Platform> {
     layout: Option<Language>,
     generation: u64,
     presses: u64,
+    text_presses: u64,
     retyped_from: Option<String>,
 }
 
 impl<P: Platform> AppState<P> {
-    pub(super) fn remember_retype(
-        &mut self,
-        config: &crate::config::Config,
-        layout: impl FnOnce() -> Option<Language>,
-    ) {
-        if self.retype.is_none()
+    pub(super) fn can_remember_retype(&self, config: &crate::config::Config) -> bool {
+        self.retype.is_none()
             && !self.no_fix
             && config.personal_enabled
             && config.spell_enabled
@@ -40,15 +37,16 @@ impl<P: Platform> AppState<P> {
             && !self.practice
             && self.mode == crate::config::AppMode::Full
             && self.keys.len() >= config.spell_min_len.max(4)
-        {
-            self.retype = layout().and_then(|layout| {
-                retype_reading::<P>(&self.keys, layout).map(|original| Retype {
-                    original,
-                    layout,
-                    backspaced: false,
-                })
-            });
-        }
+    }
+
+    pub(super) fn remember_retype(&mut self, layout: Option<Language>) {
+        self.retype = layout.and_then(|layout| {
+            retype_reading::<P>(&self.keys, layout).map(|original| Retype {
+                original,
+                layout,
+                backspaced: false,
+            })
+        });
     }
 
     fn enqueue_word_check(&mut self, check: WordCheck<P>) {
@@ -96,6 +94,7 @@ impl<P: Platform> AppState<P> {
                     layout,
                     generation: self.generation,
                     presses: self.press_revision.wrapping_sub(following as u64),
+                    text_presses: self.text_presses.wrapping_sub(following as u64),
                     retyped_from: None,
                 });
             }
@@ -164,9 +163,9 @@ impl<P: Platform> Engine<P> {
     }
 
     /// Space checks a finished word; Enter accepts an offer and clears context.
-    pub(super) fn word_finished(
-        self: &Arc<Self>,
-        mut st: MutexGuard<'_, AppState<P>>,
+    pub(super) fn word_finished<'a>(
+        self: &'a Arc<Self>,
+        mut st: MutexGuard<'a, AppState<P>>,
         key: P::Key,
         shift: bool,
         focus: Option<P::Focus>,
@@ -182,9 +181,24 @@ impl<P: Platform> Engine<P> {
         }
         // A correction stays undoable while the user types into the next
         // word; the terminator joins the tracked suffix.
-        if P::is_terminator(key) && !P::is_line_break(key) {
-            st.push_fix_suffix_key(Typed { key, shift });
-        }
+        let line_break = P::is_line_break(key);
+        let needs_layout = if line_break {
+            !st.keys.is_empty() && st.pending_learning.is_some()
+        } else {
+            !st.keys.is_empty() || matches!(st.last_action, Some(LastAction::Fixed(_)))
+        };
+        let layout = if needs_layout {
+            let Some((next, layout)) = self.refresh_layout(st) else {
+                return;
+            };
+            st = next;
+            if !line_break {
+                st.push_fix_suffix_key(Typed { key, shift }, layout);
+            }
+            layout
+        } else {
+            None
+        };
         if st.keys.is_empty() {
             // An overlong token empties the buffer but keeps its give-up flag.
             st.keys.clear();
@@ -232,7 +246,7 @@ impl<P: Platform> Engine<P> {
                     keys: st.keys.to_vec(),
                     terminator: Some(key),
                     trailing_spaces: Vec::new(),
-                    layout: P::current_layout(),
+                    layout,
                 });
             }
             st.keys.clear();
@@ -253,7 +267,7 @@ impl<P: Platform> Engine<P> {
 
         if let Some(pending) = st.pending_learning.take() {
             if pending.from.is_none() {
-                if let Some(lang) = P::current_layout() {
+                if let Some(lang) = layout {
                     let chosen = pending
                         .to
                         .rsplit(char::is_whitespace)
@@ -303,19 +317,20 @@ impl<P: Platform> Engine<P> {
                 keys: st.keys.to_vec(),
                 terminator: Some(key),
                 trailing_spaces: Vec::new(),
-                layout: P::current_layout(),
+                layout,
             });
             st.keys.clear();
             st.phrase.clear();
             return;
         }
-        let layout = P::current_layout();
         let retyped_from = st
             .retype
             .take()
             .filter(|retype| retype.backspaced && Some(retype.layout) == layout)
             .map(|retype| retype.original);
-        st.remember_retype(config, || layout);
+        if st.can_remember_retype(config) {
+            st.remember_retype(layout);
+        }
         if st.last_action.is_none() {
             st.last_action = Some(LastAction::Unchanged {
                 keys: st.keys.to_vec(),
@@ -335,6 +350,7 @@ impl<P: Platform> Engine<P> {
             layout,
             generation: st.generation,
             presses: st.press_revision,
+            text_presses: st.text_presses,
             retyped_from,
         };
         st.enqueue_word_check(check);
@@ -398,6 +414,7 @@ impl<P: Platform> Engine<P> {
             layout,
             generation,
             presses,
+            text_presses,
             retyped_from,
         } = check;
         #[cfg(test)]
@@ -428,7 +445,13 @@ impl<P: Platform> Engine<P> {
         // Words reconstructed by editing fall back to the deletion tail.
         // Verified edits below decline shapes they cannot match natively.
         let following_of = |st: &AppState<P>| -> Option<(Vec<Typed<P::Key>>, bool)> {
-            let delta = st.press_revision.wrapping_sub(presses) as usize;
+            let delta = st.press_revision.wrapping_sub(presses);
+            // A modifier advances the press revision without moving the caret.
+            // Never let an earlier copy of a word satisfy a shifted text offset.
+            if delta != st.text_presses.wrapping_sub(text_presses) {
+                return None;
+            }
+            let delta = delta as usize;
             // Fallback for words whose on-screen keys were reconstructed
             // (backspace recovery, kept words after a correction): the
             // deletion tail still describes them exactly.
@@ -519,6 +542,7 @@ impl<P: Platform> Engine<P> {
                         layout,
                         generation,
                         presses,
+                        text_presses,
                         retyped_from,
                     });
                 }
@@ -596,9 +620,11 @@ impl<P: Platform> Engine<P> {
         if let Some(mut rep) = rep {
             let mut undo = undo_of::<P>(&keys, &rep, Some(key));
             undo.rule = rule;
-            undo.learning_pair = note
-                .as_ref()
-                .map(|(from, to, _)| (from.clone(), to.clone()));
+            if rule != Some("abbreviation") {
+                undo.learning_pair = note
+                    .as_ref()
+                    .map(|(from, to, _)| (from.clone(), to.clone()));
+            }
             // +1 for the terminator the user physically typed, which is erased
             // along with the word and pressed again afterwards.
             let erase = rep.erase + 1 + following.len();
@@ -815,7 +841,16 @@ impl<P: Platform> Engine<P> {
             }
             return;
         }
-        let Some(active_lang) = P::current_layout() else {
+        let generation = st.generation;
+        drop(st);
+        let active_lang = P::current_layout();
+        st = self.lock();
+        // Repeated taps may arrive while the query is in flight. Text changes
+        // already cancel the suggestion generation.
+        if st.generation != generation || st.is_replacing {
+            return;
+        }
+        let Some(active_lang) = active_lang else {
             // No text changed. Keep the prefix and cycle so another tap can retry.
             return;
         };
@@ -1394,44 +1429,51 @@ impl<P: Platform> Engine<P> {
     /// the suffix contains more than spaces, the edit only happens if text before the
     /// caret still matches exactly — see the `verify` contract on
     /// [`super::Plan`].
-    pub(super) fn undo_fix(
-        self: &Arc<Self>,
-        mut st: MutexGuard<'_, AppState<P>>,
+    pub(super) fn undo_fix<'a>(
+        self: &'a Arc<Self>,
+        st: MutexGuard<'a, AppState<P>>,
         fix: LastFix<P>,
         mut retry: RetryContext<P>,
     ) {
-        retry.layout = Some(fix.visible_layout);
+        let Some((mut st, layout)) = self.refresh_layout(st) else {
+            return;
+        };
+        let Some(layout) = layout else {
+            st.last_action = Some(LastAction::Fixed(fix));
+            return;
+        };
+        retry.layout = Some(layout);
         retry.clear_phrase_on_commit = true;
         retry.finish_completion_on_commit = true;
         st.cycle = None;
         let suffix = fix.suffix.clone();
         let suffix_chars = suffix.chars().count();
-        // The suffix must be expressed verbatim — never approximated.
-        let suffix_tail = if !suffix.is_empty() {
-            match P::retype_completion(&suffix, fix.visible_layout) {
-                Some(tail) => Some(tail),
-                None => {
-                    st.last_action = Some(LastAction::Fixed(fix));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        let mut restore = fix.restore;
+        let extended = suffix.chars().any(|ch| ch != ' ');
+        // If the user switched layouts since the fix, physical replay can
+        // corrupt the original. Verify using the layout of new buffered keys.
+        let verify = (extended || layout != fix.visible_layout).then_some(layout);
+        let mut restore = fix.restore.clone();
         if let Some(key) = fix.terminator {
             restore.push(Typed { key, shift: false });
         }
         let erase = fix.on_screen + suffix_chars;
         let expected = format!("{}{}", fix.expected, suffix);
         let mut retype = P::retype_original(&restore, fix.restore_layout);
-        if let Some(tail) = suffix_tail {
-            P::append_retype(&mut retype, tail);
+        let appended = if suffix.is_empty() {
+            Some(())
+        } else if verify.is_some() {
+            P::append_verified_text(&mut retype, &suffix)
+        } else {
+            P::retype_completion(&suffix, fix.visible_layout)
+                .map(|tail| P::append_retype(&mut retype, tail))
+        };
+        if appended.is_none() {
+            st.last_action = Some(LastAction::Fixed(fix));
+            return;
         }
-        let extended = suffix.chars().any(|ch| ch != ' ');
-        let verify = extended.then_some(fix.visible_layout);
-        let keep = if extended {
-            // The restored word/layout can change the meaning of tracked key positions.
+        let different_layout = fix.restore_layout != fix.layout.unwrap_or(layout);
+        let keep = if extended || (different_layout && !fix.keep.is_empty()) {
+            // Keep only keys that describe the full word in the active layout.
             // A trailing Space already establishes a safe boundary for fresh typing.
             st.keys.clear();
             st.no_fix = !suffix.ends_with(' ');

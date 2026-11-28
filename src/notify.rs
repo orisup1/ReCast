@@ -62,8 +62,13 @@ pub fn dialog_with_destination(
         let _: () = msg_send![alert, setInformativeText: text];
         for (index, button) in buttons.iter().enumerate() {
             let label = NSString::alloc(nil).init_str(button);
-            let button: id = msg_send![alert, addButtonWithTitle: label];
-            let _: () = msg_send![button, setTag: (1000 + index) as isize];
+            let native_button: id = msg_send![alert, addButtonWithTitle: label];
+            let _: () = msg_send![native_button, setTag: (1000 + index) as isize];
+            if *button == "Quit" {
+                let escape = NSString::alloc(nil).init_str("\u{1b}");
+                let _: () = msg_send![native_button, setKeyEquivalent: escape];
+                let _: () = msg_send![escape, release];
+            }
             let _: () = msg_send![label, release];
         }
         if let Some(destination) = destination {
@@ -93,7 +98,10 @@ pub fn dialog_with_destination(
         let _: () = msg_send![text, release];
         let _: () = msg_send![alert, release];
         let _: () = msg_send![pool, drain];
-        (result - 1000).max(0) as usize
+        result
+            .checked_sub(1000)
+            .and_then(|index| usize::try_from(index).ok())
+            .unwrap_or(buttons.len())
     }
 }
 
@@ -140,56 +148,124 @@ pub fn first_correction_hint() {
     if cfg!(test) || HANDLED.swap(true, Ordering::Relaxed) {
         return;
     }
-    std::thread::spawn(|| {
+    let _ = std::thread::Builder::new().spawn(|| {
         if crate::prefs::welcomed() {
             return;
         }
-        crate::prefs::mark_welcomed();
-        notify(
+        submit_notice(
             "ReCast just corrected a word",
             &format!(
                 "Keep typing normally. To undo, {}. More options in Help > Typing shortcuts.",
                 crate::practice::restore_instruction(&crate::config::Config::global())
             ),
+            true,
         );
     });
 }
 
 /// Show a desktop notification. Best-effort on every platform: a missing
 /// notification daemon is not a reason to do anything else differently.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn notify(title: &str, body: &str) {
+    submit_notice(title, body, false);
+}
+
+fn submit_notice(title: &str, body: &str, welcome: bool) {
     #[cfg(target_os = "linux")]
-    {
-        let _ = std::process::Command::new("notify-send")
-            .args(["-a", "ReCast", title, body])
-            .status();
-    }
+    let result = std::process::Command::new("notify-send")
+        .args(["-a", "ReCast", title, body])
+        .status();
     #[cfg(target_os = "macos")]
-    {
-        // AppleScript string literals have no escape for a bare quote that
-        // survives `-e`, so the text is stripped of the two characters that
-        // could end the literal early rather than escaped into it.
-        let clean = |s: &str| s.replace(['"', '\\'], "");
-        let _ = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(format!(
-                "display notification \"{}\" with title \"{}\"",
-                clean(body),
-                clean(title)
-            ))
-            .status();
+    let result = std::process::Command::new("osascript")
+        .args([
+            "-e",
+            "on run argv\n display notification (item 2 of argv) with title (item 1 of argv)\nend run",
+            "--",
+            title,
+            body,
+        ])
+        .status();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if welcome && result.is_ok_and(|status| status.success()) {
+        crate::prefs::mark_welcomed();
     }
     #[cfg(target_os = "windows")]
     {
         // The tray thread presents these without opening or focusing a window.
         if let Ok(mut pending) = WINDOWS_NOTICES.lock() {
             if pending.len() < 8 {
-                pending.push_back((title.to_string(), body.to_string()));
+                pending.push_back(Notice {
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    welcome,
+                });
             }
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-pub static WINDOWS_NOTICES: std::sync::Mutex<std::collections::VecDeque<(String, String)>> =
+pub struct Notice {
+    pub title: String,
+    pub body: String,
+    pub welcome: bool,
+}
+
+#[cfg(target_os = "windows")]
+pub static WINDOWS_NOTICES: std::sync::Mutex<std::collections::VecDeque<Notice>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn welcome_marker_requires_an_accepted_notification() {
+    const CHILD: &str = "RECAST_TEST_NOTIFY_EXIT";
+    const TITLE: &str = r#"ReCast "test""#;
+    const BODY: &str = "Open the file \"Work\\Notes\".\nThen try again.";
+    if let Some(code) = std::env::var_os(CHILD) {
+        assert!(!crate::prefs::welcomed());
+        submit_notice(TITLE, BODY, true);
+        assert_eq!(crate::prefs::welcomed(), code == "0");
+        if code == "0" {
+            std::fs::remove_dir_all(crate::complete::config_dir().unwrap()).unwrap();
+        }
+        return;
+    }
+
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::complete::config_dir().unwrap().join("notify-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let command = dir.join(if cfg!(target_os = "macos") {
+        "osascript"
+    } else {
+        "notify-send"
+    });
+    std::fs::write(
+        &command,
+        format!(
+            "#!/bin/sh\nwhile [ \"$#\" -gt 2 ]; do shift; done\n\
+             [ \"$1\" = \"$RECAST_TEST_NOTICE_TITLE\" ] && [ \"$2\" = \"$RECAST_TEST_NOTICE_BODY\" ] || exit 2\n\
+             exit \"${CHILD}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for code in ["1", "0"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "notify::welcome_marker_requires_an_accepted_notification",
+            ])
+            .env("PATH", &dir)
+            .env(CHILD, code)
+            .env("RECAST_TEST_NOTICE_TITLE", TITLE)
+            .env("RECAST_TEST_NOTICE_BODY", BODY)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
