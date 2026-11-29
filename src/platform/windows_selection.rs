@@ -135,23 +135,22 @@ pub(super) fn replace_expected_suffix(
     let caret = start as usize;
     let text = edit_text(focus)?;
     let begin = suffix_start(&text, caret, &units)?;
+    let replacement_len = replacement_wide.len() - 1;
+    let new_caret = begin + replacement_len;
+    if text.len() - units.len() + replacement_len > MAX_SELECTION_BYTES {
+        return None;
+    }
     if (caret < text.len() && unsafe { IsWindowUnicode(focus as _) } == 0)
         || selection_offsets(focus)? != (start, end)
         || !valid()
     {
         return None;
     }
-    let new_caret = begin + replacement.encode_utf16().count();
     start_edit();
     message(focus, EM_SETSEL as u32, begin, caret as isize)?;
-    // The editor can change its text during selection without sending input.
-    let suffix_matches = writable(focus)
-        && edit_text(focus).is_some_and(|text| {
-            (caret == text.len() || unsafe { IsWindowUnicode(focus as _) } != 0)
-                && suffix_start(&text, caret, &units) == Some(begin)
-        });
+    let text_matches = writable(focus) && edit_text(focus).as_ref() == Some(&text);
     let (selected_start, selected_end) = selection_offsets(focus)?;
-    if !suffix_matches
+    if !text_matches
         || !valid()
         || Windows::focus() != Some(focus)
         || selected_start as usize != begin
@@ -165,13 +164,25 @@ pub(super) fn replace_expected_suffix(
         }
         return None;
     }
+    let mut expected_text = text;
+    expected_text.splice(
+        begin..caret,
+        replacement_wide[..replacement_len].iter().copied(),
+    );
     message(
         focus,
         EM_REPLACESEL as u32,
         1,
         replacement_wide.as_ptr() as isize,
     )?;
-    (selection_offsets(focus)? == (new_caret as u32, new_caret as u32)).then_some(())
+    // The control can normalize the replacement while leaving the caret at
+    // the expected offset. Verify the text before recording a successful edit.
+    (Windows::focus() == Some(focus)
+        && writable(focus)
+        && edit_text(focus).as_ref() == Some(&expected_text)
+        && selection_offsets(focus)? == (new_caret as u32, new_caret as u32)
+        && valid())
+    .then_some(())
 }
 
 pub(super) fn selection(focus: usize) -> Option<Selection> {
@@ -328,6 +339,27 @@ mod tests {
     #[test]
     #[ignore = "opens a disposable native Windows Edit control and takes focus"]
     fn native_selection_round_trip() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use winapi::shared::minwindef::{LPARAM, LRESULT, UINT, WPARAM};
+        use winapi::shared::windef::HWND;
+        use winapi::um::commctrl::{DefSubclassProc, SetWindowSubclass};
+
+        static NORMALIZE_NEXT: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn normalize(
+            hwnd: HWND,
+            message: UINT,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _: usize,
+            _: usize,
+        ) -> LRESULT {
+            if message == EM_REPLACESEL as u32 && NORMALIZE_NEXT.swap(false, Ordering::Relaxed) {
+                let wide: Vec<_> = "FIXD\0".encode_utf16().collect();
+                return DefSubclassProc(hwnd, message, wparam, wide.as_ptr() as isize);
+            }
+            DefSubclassProc(hwnd, message, wparam, lparam)
+        }
+
         let (send, receive) = std::sync::mpsc::channel();
         let ui = std::thread::spawn(move || unsafe {
             let class: Vec<u16> = "EDIT\0".encode_utf16().collect();
@@ -347,6 +379,7 @@ mod tests {
                 std::ptr::null_mut(),
             );
             assert!(!hwnd.is_null());
+            assert_ne!(SetWindowSubclass(hwnd, Some(normalize), 1, 0), 0);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
             SendMessageW(hwnd, EM_SETSEL as u32, 5, 9);
@@ -377,6 +410,15 @@ mod tests {
             let wide: Vec<_> = value.encode_utf16().chain(Some(0)).collect();
             message(focus, WM_SETTEXT, 0, wide.as_ptr() as isize).unwrap();
         };
+        NORMALIZE_NEXT.store(true, Ordering::Relaxed);
+        assert!(replace_expected_suffix(focus, "akuo", "fixd", || true, || {}).is_none());
+        assert_eq!(selection_offsets(focus), Some((9, 9)));
+        assert_eq!(
+            String::from_utf16(&edit_text(focus).unwrap()).unwrap(),
+            "left FIXD right"
+        );
+        set_text("left akuo right");
+        message(focus, EM_SETSEL as u32, 9, 9).unwrap();
         assert!(replace_expected_suffix(
             focus,
             "akuo",

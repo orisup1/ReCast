@@ -10,6 +10,7 @@ use crate::dictionary::{
     declined_by_list, Fix,
 };
 use crate::types::{FixKind, Language};
+use std::collections::HashSet;
 use std::sync::{Arc, MutexGuard};
 
 pub(super) struct WordCheck<P: Platform> {
@@ -1051,13 +1052,17 @@ impl<P: Platform> Engine<P> {
                         .filter_map(|typed| candidate_char(typed, lang.other()))
                         .collect();
                     let alternate_prefix = alternate_prefix.to_lowercase();
+                    // Shared identifiers can be typed in either layout.
+                    // Offer the visible text once, using the active layout.
+                    let local: HashSet<_> = candidates.iter().map(String::as_str).collect();
                     let alternate: Vec<_> = typeable_offers(lang.other())
                         .into_iter()
                         .filter(|word| {
-                            crate::dictionary::completion_matches_prefix(
-                                &alternate_prefix,
-                                &word.to_lowercase(),
-                            )
+                            !local.contains(word.as_str())
+                                && crate::dictionary::completion_matches_prefix(
+                                    &alternate_prefix,
+                                    &word.to_lowercase(),
+                                )
                         })
                         .collect();
                     if !alternate_prefix.is_empty() && !alternate.is_empty() {

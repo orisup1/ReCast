@@ -3720,7 +3720,7 @@ mod rule_editor_tests {
         let temp = user_path("ignore.txt")
             .unwrap()
             .with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temp, "occupied").unwrap();
+        std::fs::create_dir(&temp).unwrap();
         assert!(set_word_ignored("hostname", true).is_err());
         assert!(!ignored("hostname"));
         assert!(set_word_ignored("שלום", false).is_err());
@@ -3914,11 +3914,11 @@ mod rule_editor_tests {
         let temp = user_path("ignore.txt")
             .unwrap()
             .with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temp, "occupied").unwrap();
+        std::fs::create_dir(&temp).unwrap();
         editor.text.clear();
         assert!(editor.save().is_err());
         assert!(ignored("שלום"));
-        std::fs::remove_file(temp).unwrap();
+        std::fs::remove_dir(temp).unwrap();
         #[cfg(unix)]
         {
             let path = user_path("ignore.txt").unwrap();

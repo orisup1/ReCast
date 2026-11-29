@@ -1546,6 +1546,28 @@ fn explicit_requests_and_continued_typing_work_across_native_boundaries() {
         assert_eq!(s.text(), prefix);
         crate::complete::set_word_ignored(word, false).unwrap();
     }
+    crate::complete::set_word_ignored("123456", true).unwrap();
+    for (layout, lang) in [(0, Language::English), (1, Language::Hebrew)] {
+        SIMULATED_LAYOUT.store(layout, Ordering::SeqCst);
+        let s = Session::new();
+        s.type_text("123");
+        s.tap(Simulated::SHIFT_RIGHT);
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), "123456");
+        {
+            let state = s.engine.lock();
+            let cycle = state.cycle.as_ref().unwrap();
+            assert_eq!(cycle.candidates, ["123456"]);
+            assert_eq!(cycle.candidate_langs, [lang]);
+        }
+        s.tap(Simulated::SHIFT_RIGHT);
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), "123");
+    }
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    crate::complete::set_word_ignored("123456", false).unwrap();
     for previous in ["", "existing"] {
         for (prefix, key) in [
             ("keyb", Simulated::SHIFT_RIGHT),

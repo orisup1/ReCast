@@ -471,7 +471,7 @@ mod macos_autostart {
             std::fs::remove_dir(&path).unwrap();
             std::fs::write(&path, "previous registration\n").unwrap();
             let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            std::fs::write(&temp, "occupied").unwrap();
+            std::fs::create_dir(&temp).unwrap();
             assert!(!set_with(&path, exe, &logs, 501, true, |_| {
                 panic!("failed save must leave launchd untouched")
             }));
@@ -712,14 +712,14 @@ mod tests {
         let state = super::user_path(super::STATE_FILE).unwrap();
         control.set_enabled(true).unwrap();
         let temp = state.with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temp, "occupied").unwrap();
+        std::fs::create_dir(&temp).unwrap();
 
         let error = control.set_enabled(false).unwrap_err();
         assert!(error.contains("only to this session"), "{error}");
         assert!(!control.is_switched_on());
         assert!(super::load_enabled());
 
-        std::fs::remove_file(temp).unwrap();
+        std::fs::remove_dir(temp).unwrap();
         control.set_enabled(false).unwrap();
         assert!(!super::load_enabled());
         std::fs::remove_dir_all(state.parent().unwrap()).unwrap();

@@ -100,7 +100,7 @@ pub(crate) fn read_optional_user_text(path: &std::path::Path) -> std::io::Result
 /// Save a menu setting before applying it, so a failed save cannot look successful.
 pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> Result<(), String> {
     let env_key = format!("RECAST_{}", key.to_uppercase());
-    if std::env::var_os(&env_key).is_some() {
+    if std::env::var(&env_key).is_ok() {
         return Err(format!("{key} is controlled by an environment variable. Remove that override and relaunch to change it here."));
     }
     match key {
@@ -295,7 +295,6 @@ fn write_atomic_with(
         path.parent()
             .ok_or_else(|| std::io::Error::other("Missing settings directory"))?,
     )?;
-    let temp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -303,7 +302,24 @@ fn write_atomic_with(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&temp)?;
+    // A crashed writer can leave a snapshot behind, and its PID can be reused.
+    // Claim another name without altering the existing snapshot.
+    let mut id = std::process::id();
+    let (temp, mut file) = loop {
+        let temp = path.with_extension(format!("{id}.tmp"));
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                match std::fs::symlink_metadata(&temp) {
+                    Ok(metadata) if metadata.is_file() => (),
+                    Err(gone) if gone.kind() == std::io::ErrorKind::NotFound => (),
+                    _ => return Err(error),
+                }
+                id = id.wrapping_add(1).max(1);
+            }
+            Err(error) => return Err(error),
+        }
+    };
     let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
@@ -333,7 +349,7 @@ pub fn set_app_mode(
         "RECAST_LAYOUT_ONLY_APPS",
         "RECAST_MANUAL_ONLY_APPS",
     ] {
-        if std::env::var_os(key).is_some() {
+        if std::env::var(key).is_ok() {
             return Err(format!("{key} controls application modes. Remove the override and relaunch to change them here."));
         }
     }
@@ -559,12 +575,16 @@ pub fn parse_number(key: &str, raw: &str) -> Result<u64, String> {
 /// `spell_dist = l` (an el for a one) reads as the default 3, the loosest
 /// setting there is, from someone who was plainly trying to tighten it.
 ///
-/// Three kinds of mistake are caught: a numeric setting that is not a number, a
-/// key in the file that is not a setting at all (a typo, or a name from an
-/// older version), and a line in the file with no `=` on it. `--status` reads
-/// these out.
+/// `--status` reports invalid values, unrecognized keys, and malformed lines.
 pub fn complaints(numeric_keys: &[&str], boolean_keys: &[&str], all_keys: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
+    for key in all_keys {
+        if matches!(std::env::var(key), Err(std::env::VarError::NotUnicode(_))) {
+            out.push(format!(
+                "{key} is not valid Unicode. Using config.toml or the default."
+            ));
+        }
+    }
     if let Some((raw, source)) = lookup("RECAST_PREFER") {
         if crate::config::LanguagePreference::parse(&raw).is_none() {
             out.push(format!(
@@ -1183,6 +1203,32 @@ mod tests {
         std::env::set_var("RECAST_CORRECTION_SHORTCUT", "left_shift");
         assert!(set_live(&control, "correction_shortcut", "none").is_err());
         std::env::remove_var("RECAST_CORRECTION_SHORTCUT");
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let invalid = std::ffi::OsStr::from_bytes(&[0xff]);
+            for key in ["RECAST_SPELL", "RECAST_EXCLUDE_APPS"] {
+                std::env::set_var(key, invalid);
+            }
+            let warnings = complaints(&[], &[], crate::config::ALL_KEYS);
+            for key in ["RECAST_SPELL", "RECAST_EXCLUDE_APPS"] {
+                assert!(warnings
+                    .iter()
+                    .any(|warning| warning.starts_with(&format!("{key} is not valid Unicode"))));
+            }
+            set_live(&control, "spell", "false").unwrap();
+            assert!(!crate::config::Config::global().spell_enabled);
+            set_live(&control, "spell", "true").unwrap();
+            set_app_mode(&control, "InvalidOverrideEditor", AppMode::Off).unwrap();
+            assert_eq!(
+                control.app_mode(Some("InvalidOverrideEditor")),
+                Some(AppMode::Off)
+            );
+            for key in ["RECAST_SPELL", "RECAST_EXCLUDE_APPS"] {
+                std::env::remove_var(key);
+            }
+        }
         std::fs::write(file_path().unwrap(), [0xff]).unwrap();
         assert!(set_app_mode(&control, "Editor", AppMode::Full).is_err());
         assert_eq!(control.app_mode(Some("Editor")), Some(AppMode::Off));
@@ -1256,6 +1302,24 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn saves_can_retry_after_a_pid_is_reused() {
+        let dir = std::env::temp_dir().join(format!("recast-save-retry-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let stalled = path.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::write(&stalled, "previous snapshot").unwrap();
+
+        save_value(&path, "spell", "false").unwrap();
+        assert_eq!(load_file(&path).settings["spell"], "false");
+        assert_eq!(
+            std::fs::read_to_string(&stalled).unwrap(),
+            "previous snapshot"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

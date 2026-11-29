@@ -974,7 +974,7 @@ fn clear_dir(dir: &std::path::Path) -> Result<(), String> {
             }
         }
     }
-    // The atomic writer includes its PID in snapshot names. A crashed process
+    // The atomic writer uses a numeric ID in snapshot names. A crashed process
     // can leave those behind, so clear snapshots from previous runs as well.
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => Some(entries),
