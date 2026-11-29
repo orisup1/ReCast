@@ -260,6 +260,41 @@ class BuildOrderingTests(unittest.TestCase):
                     )
                     self.assertEqual("LaunchAgent installed" in result.stdout, success)
 
+    def test_macos_service_uninstall_keeps_plist_when_launchd_fails(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            plist = root / "Library/LaunchAgents/org.recast.plist"
+            plist.parent.mkdir(parents=True)
+            launchctl = root / "launchctl"
+            launchctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> launchctl.log\n'
+                                 'case "$1" in\n'
+                                 '  print) exit "$PRINT_STATUS" ;;\n'
+                                 '  bootout) exit "$BOOTOUT_STATUS" ;;\n'
+                                 'esac\n')
+            launchctl.chmod(0o755)
+            log = root / "launchctl.log"
+            service = f"gui/{os.getuid()}/org.recast"
+            for print_status, bootout_status, success in [(0, 5, False), (1, 0, False),
+                                                          (112, 0, True), (113, 0, True), (0, 0, True)]:
+                with self.subTest(print_status=print_status, bootout_status=bootout_status):
+                    log.unlink(missing_ok=True)
+                    plist.write_text("previous registration")
+                    result = subprocess.run(
+                        ["make", "-f", str(makefile), "service-uninstall-macos", f"HOME={root}"],
+                        cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                                       "PRINT_STATUS": str(print_status), "BOOTOUT_STATUS": str(bootout_status)},
+                        capture_output=True, text=True,
+                    )
+                    self.assertEqual(result.returncode == 0, success, result.stderr)
+                    self.assertEqual(plist.exists(), not success)
+                    self.assertEqual("LaunchAgent stopped and removed" in result.stdout, success)
+                    commands = [f"print {service}"]
+                    if print_status == 0:
+                        commands.append(f"bootout {service}")
+                    self.assertEqual(log.read_text().splitlines(), commands)
+
     def test_parallel_service_failure_does_not_change_group_membership(self):
         makefile = Path(__file__).resolve().parents[1] / "Makefile"
         with tempfile.TemporaryDirectory() as directory:

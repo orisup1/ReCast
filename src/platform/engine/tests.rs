@@ -2435,6 +2435,22 @@ fn suggestion_taps_allow_typing_rollover_but_not_chords() {
             }
         }
     }
+
+    crate::config::Config::update_live(|config| {
+        config.completion_shortcut = "right_shift".into();
+        config.correction_shortcut = "left_shift".into();
+    });
+    let s = Session::new();
+    s.type_text("keyb");
+    s.engine.key_press(Simulated::SHIFT_RIGHT);
+    // A release from a missed press cannot finish the other modifier's tap.
+    s.engine.key_release(Simulated::SHIFT_LEFT);
+    assert!(s.engine.lock().completion_down.is_some());
+    s.engine.key_release(Simulated::SHIFT_RIGHT);
+    s.suggestions_ready();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "keyboard");
 }
 
 #[test]

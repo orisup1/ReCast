@@ -313,15 +313,39 @@ pub enum Stopped {
 /// and enabled state so it can start again at the next login.
 #[cfg(target_os = "macos")]
 pub fn stop_launch_agent(pid: u32) -> std::io::Result<bool> {
-    stop_launch_agent_with(pid, unsafe { nix::libc::getuid() }, |args| {
-        let output = std::process::Command::new("/bin/launchctl")
-            .args(args)
-            .output()?;
-        Ok(output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
-    })
+    stop_launch_agent_with(pid, unsafe { nix::libc::getuid() }, run_launchctl)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_gui_launch_agent(pid: u32) -> bool {
+    let target = launch_agent_target(unsafe { nix::libc::getuid() });
+    launch_agent_matches(pid, &target, run_launchctl).unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+fn run_launchctl(args: &[&str]) -> std::io::Result<Option<String>> {
+    let output = std::process::Command::new("/bin/launchctl")
+        .args(args)
+        .output()?;
+    Ok(output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_target(uid: u32) -> String {
+    format!("gui/{uid}/org.recast")
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent_matches(
+    pid: u32,
+    target: &str,
+    run: impl FnOnce(&[&str]) -> std::io::Result<Option<String>>,
+) -> std::io::Result<bool> {
+    let listing = run(&["print", target])?;
+    Ok(listing.as_deref().and_then(launch_agent_pid) == Some(pid))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -330,11 +354,8 @@ fn stop_launch_agent_with(
     uid: u32,
     mut run: impl FnMut(&[&str]) -> std::io::Result<Option<String>>,
 ) -> std::io::Result<bool> {
-    let target = format!("gui/{uid}/org.recast");
-    let Some(listing) = run(&["print", &target])? else {
-        return Ok(false);
-    };
-    if launch_agent_pid(&listing) != Some(pid) {
+    let target = launch_agent_target(uid);
+    if !launch_agent_matches(pid, &target, &mut run)? {
         return Ok(false);
     }
     if run(&["bootout", &target])?.is_none() {

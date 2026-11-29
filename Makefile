@@ -248,10 +248,19 @@ service-macos: install
 	@echo "  status: launchctl list | grep $(LAUNCHD_LABEL)"
 	@echo "  logs:   tail -f \"$$LAUNCHD_LOG_DIR/recast.err.log\""
 
+# `launchctl print` returns 112 for a missing domain and 113 for a missing job.
 service-uninstall-macos:
-	-launchctl unload "$$LAUNCHD_PLIST" 2>/dev/null
-	@rm -f "$$LAUNCHD_PLIST"
-	@echo "launchd LaunchAgent stopped and removed"
+	@set -e; \
+	  service="gui/$$(id -u)/$(LAUNCHD_LABEL)"; \
+	  status=0; \
+	  launchctl print "$$service" >/dev/null 2>&1 || status=$$?; \
+	  case "$$status" in \
+	    0) launchctl bootout "$$service" ;; \
+	    112|113) ;; \
+	    *) echo "Could not inspect LaunchAgent $$service (launchctl exited $$status)." >&2; exit "$$status" ;; \
+	  esac; \
+	  rm -f "$$LAUNCHD_PLIST"; \
+	  echo "launchd LaunchAgent stopped and removed"
 
 service-unsupported:
 	@echo "Service target is not supported on $(OS_NAME)." >&2

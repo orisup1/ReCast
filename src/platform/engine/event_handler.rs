@@ -631,7 +631,8 @@ impl<P: Platform> Engine<P> {
     ) {
         let config = crate::config::Config::global();
         let mut st = self.lock();
-        if !track(&mut st) {
+        // A release without a recorded hold cannot complete an armed tap.
+        if !track(&mut st) || !st.held_keys.remove(&key) {
             return;
         }
         st.sync_shortcuts(&config);
@@ -640,7 +641,6 @@ impl<P: Platform> Engine<P> {
         if P::is_modifier(key) && (!is_shift || st.layout_hotkey) {
             st.revision = st.revision.wrapping_add(1);
         }
-        st.held_keys.remove(&key);
         // A layout hotkey has been let go of. Drop the cached layout rather than
         // let the next word be anchored on what was true before it — the 300 ms
         // TTL is otherwise long enough to decide a word or two against the wrong

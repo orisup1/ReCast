@@ -257,13 +257,8 @@ mod imp {
     use nix::sys::signal::{self, Signal};
     use nix::unistd::Pid;
     use std::ffi::c_void;
-    use std::process::Command;
 
-    pub const STOP_SERVICE: &str = "launchctl unload -w ~/Library/LaunchAgents/org.recast.plist";
-
-    /// The label of the LaunchAgent written by "Start at login" (`prefs`) and
-    /// by `make service`.
-    const LABEL: &str = "org.recast";
+    pub const STOP_SERVICE: &str = r#"launchctl bootout "gui/$(id -u)/org.recast""#;
 
     const PROC_ALL_PIDS: u32 = 1;
 
@@ -319,25 +314,8 @@ mod imp {
     /// also a child of launchd and is perfectly safe to replace, so the parent
     /// PID cannot tell these apart and the label can.
     pub fn restarts_on_any_exit(pid: u32) -> bool {
-        let Ok(out) = Command::new("/bin/launchctl")
-            .arg("list")
-            .arg(LABEL)
-            .output()
-        else {
-            return false;
-        };
-        if !out.status.success() {
-            return false; // no such job: nothing is supervising anything
-        }
-        let listing = String::from_utf8_lossy(&out.stdout);
-        listing.lines().any(|line| {
-            let line = line.trim();
-            line.starts_with("\"PID\"")
-                && line
-                    .rsplit('=')
-                    .next()
-                    .is_some_and(|v| v.trim().trim_end_matches(';').trim() == pid.to_string())
-        })
+        // The launcher may be outside the login session's bootstrap namespace.
+        crate::daemon::is_gui_launch_agent(pid)
     }
 
     /// launchd is the only supervisor here, and a supervised instance is never

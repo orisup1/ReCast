@@ -384,6 +384,20 @@ fn completions_from(
         return ranked_completions(candidates, ranking.offset, ranking.all);
     }
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
+    let candidate_len = |word: &str| {
+        let word_len = word.chars().count();
+        (word_len > len && word_len <= crate::types::MAX_WORD_KEYS && ranking.exclude != Some(word))
+            .then_some(word_len)
+    };
+    let valid_saved = |word: &str| {
+        word.chars().all(|c| {
+            if english {
+                c.is_ascii_graphic()
+            } else {
+                ('א'..='ת').contains(&c) || matches!(c, '\'' | '"' | '׳' | '״')
+            }
+        })
+    };
     // Exact and edited matches compete in the same pool. A typo needs much
     // stronger frequency evidence to beat an equally useful exact match.
     // Editing a three-letter prefix is too ambiguous to compete with an exact
@@ -391,14 +405,14 @@ fn completions_from(
     let exact = if len < 4 {
         let mut exact = false;
         freq.for_each_with_prefix(prefix, |word, rank| {
-            exact |= word.chars().count() > len && rank <= max_rank && dict.contains(word);
+            exact |= rank <= max_rank && candidate_len(word).is_some() && dict.contains(word);
         });
-        exact |= saved
-            .iter()
-            .any(|word| word.starts_with(prefix) && word.chars().count() > len);
+        exact |= saved.iter().any(|word| {
+            word.starts_with(prefix) && candidate_len(word).is_some() && valid_saved(word)
+        });
         if english {
             technical_words().for_each_with_prefix(prefix, |word| {
-                exact |= word.len() > len && dict.contains(word);
+                exact |= candidate_len(word).is_some() && dict.contains(word);
             });
         }
         exact
@@ -412,11 +426,10 @@ fn completions_from(
     };
     prefixes.insert(prefix.to_owned());
     let mut consider = |word: &str, rank: u32, explicit: bool, fallback: bool, penalty: f64| {
-        let word_len = word.chars().count();
-        if word_len <= len
-            || word_len > crate::types::MAX_WORD_KEYS
-            || ranking.exclude == Some(word)
-            || candidates.contains_key(word)
+        let Some(word_len) = candidate_len(word) else {
+            return;
+        };
+        if candidates.contains_key(word)
             || (!explicit && !fallback && (rank > max_rank || !dict.contains(word)))
         {
             return;
@@ -449,14 +462,7 @@ fn completions_from(
         });
     }
     for word in saved {
-        let valid = word.chars().all(|c| {
-            if english {
-                c.is_ascii_graphic()
-            } else {
-                ('א'..='ת').contains(&c) || matches!(c, '\'' | '"' | '׳' | '״')
-            }
-        });
-        if valid && prefixes.iter().any(|p| word.starts_with(p)) {
+        if valid_saved(word) && prefixes.iter().any(|p| word.starts_with(p)) {
             consider(word, freq.rank(word).unwrap_or(1_000), true, false, 0.1);
         }
     }
@@ -2453,6 +2459,39 @@ mod tests {
             assert!(offers(typo, d, f).is_empty(), "two-letter typo {typo}");
             assert!(completions_with(prefix, d, f, 3, 100_000).is_empty());
             assert!(completions_with(prefix, d, f, 2, 75_000).is_empty());
+        }
+    }
+
+    #[test]
+    fn ineligible_exact_matches_do_not_block_short_prefix_recovery() {
+        let d = dict(&["tehran", "term"]);
+        let f = freq(&[("tehran", 500), ("term", 1_000)]);
+        let complete = |d, f, saved: &[String], exclude| {
+            completions_from(
+                "teh",
+                d,
+                f,
+                2,
+                10_000,
+                saved,
+                Ranking {
+                    exclude,
+                    ..Ranking::default()
+                },
+            )
+        };
+        assert_eq!(complete(d, f, &[], None), ["tehran"]);
+        assert_eq!(complete(d, f, &[], Some("tehran")), ["term"]);
+
+        let d = dict(&["term"]);
+        let f = freq(&[("term", 1_000)]);
+        let oversized = format!("teh{}", "a".repeat(crate::types::MAX_WORD_KEYS));
+        for word in [oversized.as_str(), "tehשלום", "tehran"] {
+            assert_eq!(
+                complete(d, f, &[word.into()], Some("tehran")),
+                ["term"],
+                "{word}"
+            );
         }
     }
 
