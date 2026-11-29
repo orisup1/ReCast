@@ -2326,6 +2326,31 @@ fn action_taps_allow_typing_rollover_but_not_chords() {
     s.tap(Simulated::CTRL_LEFT);
     assert!(!s.engine.lock().is_replacing);
     assert_eq!(s.text(), "qzx");
+
+    crate::config::Config::update_live(|config| {
+        config.action_shortcut = "ctrl".into();
+        config.undo_shortcut = "none".into();
+    });
+    let s = Session::new();
+    *s.engine.injector.text.lock().unwrap() = "AKUO".into();
+    *SELECTION.lock().unwrap() = Some(Selection {
+        start: 0,
+        length: 4,
+        text: "AKUO".into(),
+    });
+    s.tap(Simulated::CTRL_LEFT);
+    s.engine.key_press(Simulated::CTRL_LEFT);
+    s.engine.key_press(Simulated::CTRL_RIGHT);
+    s.engine.key_release(Simulated::CTRL_RIGHT);
+    s.engine.key_release(Simulated::CTRL_LEFT);
+    assert!(s.engine.lock().last_action_tap.is_none());
+    s.tap(Simulated::CTRL_LEFT);
+    assert!(!s.engine.lock().is_replacing);
+    assert_eq!(s.text(), "AKUO");
+    s.tap(Simulated::CTRL_LEFT);
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "שלום");
 }
 
 #[test]

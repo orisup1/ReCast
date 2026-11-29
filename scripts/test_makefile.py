@@ -157,7 +157,7 @@ class BuildOrderingTests(unittest.TestCase):
                 stub.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {tool}.log\n")
                 stub.chmod(0o755)
             id_tool = root / "id"
-            id_tool.write_text("#!/bin/sh\necho input\n")
+            id_tool.write_text("#!/bin/sh\nif [ \"$1\" = -u ]; then echo 501; else echo input; fi\n")
             id_tool.chmod(0o755)
             prefix = root / "Tools & <Games> 100%"
             user_home = root / "Home & <Test>"
@@ -220,6 +220,45 @@ class BuildOrderingTests(unittest.TestCase):
                     self.assertEqual(result.returncode == 0, not failure, result.stderr)
                     self.assertEqual(unit.exists(), bool(failure))
                     self.assertEqual(log.read_text().splitlines() if log.exists() else [], commands)
+
+    def test_macos_service_install_reports_failed_launchd_operations(self):
+        makefile = Path(__file__).resolve().parents[1] / "Makefile"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "Cargo.toml").write_text('version = "0.0.0"\n')
+            binary = root / "target/release/recast"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            launchctl = root / "launchctl"
+            launchctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> launchctl.log\n'
+                                 '[ "$1" != "$FAIL_LAUNCHCTL" ]\n')
+            launchctl.chmod(0o755)
+            log = root / "launchctl.log"
+            uid = os.getuid()
+            plist = root / "Library/LaunchAgents/org.recast.plist"
+            for failure, commands in (("bootout", ["print", "bootout"]),
+                                      ("bootstrap", ["print", "bootout", "enable", "bootstrap"]),
+                                      ("print", ["print", "enable", "bootstrap"]),
+                                      ("", ["print", "bootout", "enable", "bootstrap"])):
+                with self.subTest(failure=failure):
+                    log.unlink(missing_ok=True)
+                    plist.parent.mkdir(parents=True, exist_ok=True)
+                    plist.write_text("previous registration")
+                    result = subprocess.run(
+                        ["make", "-f", str(makefile), "service-macos", "SRC=", f"HOME={root}"],
+                        cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
+                                       "FAIL_LAUNCHCTL": failure}, capture_output=True, text=True,
+                    )
+                    success = failure in ("", "print")
+                    self.assertEqual(result.returncode == 0, success, result.stderr)
+                    if failure == "bootout":
+                        self.assertEqual(plist.read_text(), "previous registration")
+                    self.assertEqual(
+                        log.read_text().splitlines(),
+                        [f"{action} gui/{uid} {plist}" if action == "bootstrap"
+                         else f"{action} gui/{uid}/org.recast" for action in commands],
+                    )
+                    self.assertEqual("LaunchAgent installed" in result.stdout, success)
 
     def test_parallel_service_failure_does_not_change_group_membership(self):
         makefile = Path(__file__).resolve().parents[1] / "Makefile"

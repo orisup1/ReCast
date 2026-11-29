@@ -759,7 +759,8 @@ fn apostrophe_completions(
             (ranking.all
                 && suffix == "s"
                 && crate::dictionary::english_form(&word).is_some()
-                && dict.contains(stem))
+                && dict.contains(stem)
+                && !saved.contains(&word))
             .then_some(100_000)
         }) else {
             continue;
@@ -1861,6 +1862,30 @@ mod tests {
             ),
             ["ג'ו׳נסון"]
         );
+    }
+
+    #[test]
+    fn full_pool_keeps_saved_possessives_out_of_dictionary_fallback() {
+        let d = dict(&["doctor"]);
+        let f = freq(&[("doctors", 6_000), ("doctor's-office", 20_000)]);
+        let saved = ["doctor's", "doctor's-office"].map(str::to_owned);
+        for all in [false, true] {
+            assert_eq!(
+                completions_from(
+                    "doctor'",
+                    d,
+                    f,
+                    2,
+                    5_000,
+                    &saved,
+                    Ranking {
+                        all,
+                        ..Ranking::default()
+                    },
+                ),
+                ["doctor's", "doctor's-office"]
+            );
+        }
     }
 
     #[test]

@@ -276,7 +276,7 @@ impl<P: Platform> Engine<P> {
             ((is_completion || is_correction) && suggestion_bare).then_some(timestamp);
         let action_bare = bare || (typing_rollover && !st.is_replacing);
         st.action_down = (is_action && action_bare).then_some(timestamp);
-        if !is_action {
+        if st.action_down.is_none() {
             st.last_action_tap = None;
         }
         if st.suggestion_worker && !st.is_replacing && is_action {

@@ -943,6 +943,33 @@ fn status_reports_numeric_fallbacks_and_application_exclusions() {
             assert!(stderr.contains(complaint), "{stderr}");
         }
     }
+    for (correction, expected, complaint) in [
+        (
+            "invalid",
+            "tap Right Shift",
+            "correction_shortcut is invalid — using right_shift.",
+        ),
+        (
+            "left_shift",
+            "correction shortcut disabled",
+            "Correction shortcut conflicts",
+        ),
+    ] {
+        let output = Command::new(&binary)
+            .arg("--status")
+            .env("RECAST_LAYOUT_BACKEND", "none")
+            .env("RECAST_ACTION_SHORTCUT", "left_shift")
+            .env("RECAST_COMPLETION_SHORTCUT", "none")
+            .env("RECAST_CORRECTION_SHORTCUT", correction)
+            .env("RECAST_UNDO_SHORTCUT", "none")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains(expected), "{stdout}");
+        assert!(stderr.contains(complaint), "{stderr}");
+    }
     std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
 }
 

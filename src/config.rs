@@ -204,10 +204,10 @@ impl Config {
         self.completion_shortcut = get("RECAST_COMPLETION_SHORTCUT")
             .filter(|value| valid_completion_shortcut(value))
             .unwrap_or_else(|| "right_shift".into());
-        let configured_correction = get("RECAST_CORRECTION_SHORTCUT");
+        let configured_correction =
+            get("RECAST_CORRECTION_SHORTCUT").filter(|value| valid_completion_shortcut(value));
         self.correction_shortcut = configured_correction
             .as_deref()
-            .filter(|value| valid_completion_shortcut(value))
             .unwrap_or("left_shift")
             .into();
         // Keep the explicit action/undo bindings; disable ambiguous completion.

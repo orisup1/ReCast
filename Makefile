@@ -214,9 +214,15 @@ service-uninstall-linux:
 # ─── macOS: launchd LaunchAgent ───────────────────────────────────────────
 service-macos: install
 	@mkdir -p "$$LAUNCHD_DIR" "$$LAUNCHD_LOG_DIR"
-	@case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
-	  xml_bin=$$(printf '%s' "$$bin_path" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g') && \
-	  xml_logs=$$(printf '%s' "$$LAUNCHD_LOG_DIR" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g') && \
+	@set -e; \
+	  domain="gui/$$(id -u)"; \
+	  service="$$domain/$(LAUNCHD_LABEL)"; \
+	  if launchctl print "$$service" >/dev/null 2>&1; then \
+	    launchctl bootout "$$service"; \
+	  fi; \
+	  case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
+	  xml_bin=$$(printf '%s' "$$bin_path" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'); \
+	  xml_logs=$$(printf '%s' "$$LAUNCHD_LOG_DIR" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'); \
 	  printf '%s\n' \
 	  '<?xml version="1.0" encoding="UTF-8"?>' \
 	  '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -233,11 +239,11 @@ service-macos: install
 	  "    <key>StandardErrorPath</key><string>$$xml_logs/recast.err.log</string>" \
 	  '</dict>' \
 	  '</plist>' \
-	  > "$$LAUNCHD_PLIST"
-	-launchctl unload "$$LAUNCHD_PLIST" 2>/dev/null
-	launchctl load -w "$$LAUNCHD_PLIST"
+	  > "$$LAUNCHD_PLIST"; \
+	  launchctl enable "$$service"; \
+	  launchctl bootstrap "$$domain" "$$LAUNCHD_PLIST"
 	@echo
-	@echo "launchd LaunchAgent installed and started."
+	@echo "launchd LaunchAgent installed."
 	@echo "  plist:  $$LAUNCHD_PLIST"
 	@echo "  status: launchctl list | grep $(LAUNCHD_LABEL)"
 	@echo "  logs:   tail -f \"$$LAUNCHD_LOG_DIR/recast.err.log\""

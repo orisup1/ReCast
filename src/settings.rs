@@ -579,28 +579,28 @@ pub fn complaints(numeric_keys: &[&str], boolean_keys: &[&str], all_keys: &[&str
         }
     }
 
-    for (key, default, valid) in [
+    let mut shortcuts = crate::config::Config::from_env();
+    for (key, effective, valid) in [
         (
             "RECAST_ACTION_SHORTCUT",
-            "ctrl",
+            shortcuts.action_shortcut.as_str(),
             crate::config::valid_action_shortcut as fn(&str) -> bool,
         ),
         (
             "RECAST_COMPLETION_SHORTCUT",
-            "right_shift",
+            shortcuts.completion_shortcut.as_str(),
             crate::config::valid_completion_shortcut,
         ),
         (
             "RECAST_CORRECTION_SHORTCUT",
-            "left_shift",
+            shortcuts.correction_shortcut.as_str(),
             crate::config::valid_completion_shortcut,
         ),
     ] {
         if get(key).is_some_and(|value| !valid(&value)) {
-            out.push(format!("{} is invalid — using {default}.", file_key(key)));
+            out.push(format!("{} is invalid — using {effective}.", file_key(key)));
         }
     }
-    let mut shortcuts = crate::config::Config::from_env();
     let correction_disabled = shortcuts.correction_shortcut == "none";
     shortcuts.completion_shortcut = get("RECAST_COMPLETION_SHORTCUT")
         .filter(|value| crate::config::valid_completion_shortcut(value))
