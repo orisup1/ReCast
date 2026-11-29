@@ -166,10 +166,9 @@ fn wait_for_edit(
         if matches(&current, selection) {
             return Ok((current, selection));
         }
-        if start.elapsed() >= timing.held_release_timeout {
+        if !crate::timing::pause_for_poll(start, timing.held_release_timeout, timing.held_poll) {
             return Err(EditObservationError::TimedOut);
         }
-        crate::timing::pause(timing.held_poll);
     }
 }
 
@@ -211,7 +210,8 @@ fn retry_text_snapshot(
         // A busy editor can time out between publishing text and its selection.
         // Recheck focus and read both again. A setter may already have applied.
         Err(AX_ERROR_CANNOT_COMPLETE) => {
-            crate::timing::pause(crate::timing::injection().held_poll);
+            let timing = crate::timing::injection();
+            crate::timing::pause(timing.held_poll.min(timing.held_release_timeout));
             read().ok()
         }
         result => result.ok(),

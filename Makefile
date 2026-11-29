@@ -163,8 +163,15 @@ service-uninstall: $(SERVICE_UNINSTALL_TARGET)
 service-linux: install
 	$(MAKE) setup-input-group
 	@mkdir -p "$$SYSTEMD_DIR"
-	@case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
-	  unit_bin=$$(printf '%s' "$$bin_path" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g') && \
+	@set -e; \
+	  if [ -d "$$SYSTEMD_UNIT" ]; then \
+	    echo "Cannot replace directory $$SYSTEMD_UNIT with the service unit." >&2; exit 1; \
+	  fi; \
+	  staged=$$(mktemp "$$SYSTEMD_DIR/.recast-unit.XXXXXXXX"); \
+	  trap 'rm -f "$$staged"' EXIT; \
+	  trap 'exit 1' HUP INT TERM; \
+	  case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
+	  unit_bin=$$(printf '%s' "$$bin_path" | sed 's/\\/\\\\/g; s/"/\\"/g; s/%/%%/g'); \
 	  printf '%s\n' \
 	  '[Unit]' \
 	  'Description=recast keyboard layout corrector' \
@@ -179,7 +186,9 @@ service-linux: install
 	  '' \
 	  '[Install]' \
 	  'WantedBy=graphical-session.target' \
-	  > "$$SYSTEMD_UNIT"
+	  > "$$staged"; \
+	  chmod 644 "$$staged"; \
+	  mv -f "$$staged" "$$SYSTEMD_UNIT"
 	systemctl --user daemon-reload
 	systemctl --user enable recast.service
 	systemctl --user restart recast.service
@@ -216,15 +225,12 @@ service-uninstall-linux:
 service-macos: install
 	@mkdir -p "$$LAUNCHD_DIR" "$$LAUNCHD_LOG_DIR"
 	@set -e; \
-	  domain="gui/$$(id -u)"; \
-	  service="$$domain/$(LAUNCHD_LABEL)"; \
-	  status=0; \
-	  launchctl print "$$service" >/dev/null 2>&1 || status=$$?; \
-	  case "$$status" in \
-	    0) launchctl bootout "$$service" ;; \
-	    113) ;; \
-	    *) echo "Could not inspect LaunchAgent $$service (launchctl exited $$status)." >&2; exit "$$status" ;; \
-	  esac; \
+	  if [ -d "$$LAUNCHD_PLIST" ]; then \
+	    echo "Cannot replace directory $$LAUNCHD_PLIST with the LaunchAgent." >&2; exit 1; \
+	  fi; \
+	  staged=$$(mktemp "$$LAUNCHD_DIR/.recast-agent.XXXXXXXX"); \
+	  trap 'rm -f "$$staged"' EXIT; \
+	  trap 'exit 1' HUP INT TERM; \
 	  case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
 	  xml_bin=$$(printf '%s' "$$bin_path" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'); \
 	  xml_logs=$$(printf '%s' "$$LAUNCHD_LOG_DIR" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'); \
@@ -244,7 +250,18 @@ service-macos: install
 	  "    <key>StandardErrorPath</key><string>$$xml_logs/recast.err.log</string>" \
 	  '</dict>' \
 	  '</plist>' \
-	  > "$$LAUNCHD_PLIST"; \
+	  > "$$staged"; \
+	  chmod 644 "$$staged"; \
+	  domain="gui/$$(id -u)"; \
+	  service="$$domain/$(LAUNCHD_LABEL)"; \
+	  status=0; \
+	  launchctl print "$$service" >/dev/null 2>&1 || status=$$?; \
+	  case "$$status" in \
+	    0) launchctl bootout "$$service" ;; \
+	    113) ;; \
+	    *) echo "Could not inspect LaunchAgent $$service (launchctl exited $$status)." >&2; exit "$$status" ;; \
+	  esac; \
+	  mv -f "$$staged" "$$LAUNCHD_PLIST"; \
 	  launchctl enable "$$service"; \
 	  launchctl bootstrap "$$domain" "$$LAUNCHD_PLIST"
 	@echo

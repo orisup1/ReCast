@@ -163,6 +163,13 @@ class BuildOrderingTests(unittest.TestCase):
             user_home = root / "Home & <Test>"
             custom_config = root / "settings dir"
             relative_config = "relative settings /nested"
+            plist = user_home / "Library/LaunchAgents/org.recast.plist"
+            unit = custom_config / "systemd/user/recast.service"
+            for registration in (plist, unit):
+                previous = root / f"previous-{registration.name}"
+                previous.write_text("previous registration")
+                registration.parent.mkdir(parents=True)
+                registration.symlink_to(previous)
             for target, config in (("service-macos", custom_config), ("service-linux", custom_config),
                                    ("service-linux", relative_config)):
                 subprocess.run(
@@ -171,15 +178,17 @@ class BuildOrderingTests(unittest.TestCase):
                     cwd=root, env={**os.environ, "PATH": str(root) + ":" + os.environ["PATH"]},
                     capture_output=True, text=True, check=True,
                 )
+            for registration in (plist, unit):
+                self.assertFalse(registration.is_symlink())
+                self.assertEqual((root / f"previous-{registration.name}").read_text(), "previous registration")
+                self.assertEqual(list(registration.parent.iterdir()), [registration])
             installed = str(prefix / "bin/recast")
-            plist = user_home / "Library/LaunchAgents/org.recast.plist"
             launch_agent = plistlib.loads(plist.read_bytes())
             self.assertEqual(launch_agent["ProgramArguments"], [installed])
             logs = user_home / "Library/Logs/ReCast"
             self.assertTrue(logs.is_dir())
             self.assertEqual(launch_agent["StandardOutPath"], str(logs / "recast.out.log"))
             self.assertEqual(launch_agent["StandardErrorPath"], str(logs / "recast.err.log"))
-            unit = root / "settings dir/systemd/user/recast.service"
             unit_lines = unit.read_text().splitlines()
             default_unit = user_home / ".config/systemd/user/recast.service"
             self.assertTrue(default_unit.is_file())
@@ -238,6 +247,7 @@ class BuildOrderingTests(unittest.TestCase):
             uid = os.getuid()
             plist = root / "Library/LaunchAgents/org.recast.plist"
             for print_status, failure, success, commands in (
+                (0, "directory", False, []),
                 (0, "bootout", False, ["print", "bootout"]),
                 (0, "bootstrap", False, ["print", "bootout", "enable", "bootstrap"]),
                 (1, "", False, ["print"]),
@@ -248,7 +258,10 @@ class BuildOrderingTests(unittest.TestCase):
                 with self.subTest(print_status=print_status, failure=failure):
                     log.unlink(missing_ok=True)
                     plist.parent.mkdir(parents=True, exist_ok=True)
-                    plist.write_text("previous registration")
+                    if failure == "directory":
+                        plist.mkdir()
+                    else:
+                        plist.write_text("previous registration")
                     result = subprocess.run(
                         ["make", "-f", str(makefile), "service-macos", "SRC=", f"HOME={root}"],
                         cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
@@ -256,12 +269,15 @@ class BuildOrderingTests(unittest.TestCase):
                         capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode == 0, success, result.stderr)
+                    self.assertEqual(list(plist.parent.iterdir()), [plist])
+                    if failure == "directory":
+                        plist.rmdir()
                     if failure == "bootout" or print_status in (1, 112):
                         self.assertEqual(plist.read_text(), "previous registration")
                     if print_status in (1, 112):
                         self.assertIn(f"Could not inspect LaunchAgent gui/{uid}/org.recast", result.stderr)
                     self.assertEqual(
-                        log.read_text().splitlines(),
+                        log.read_text().splitlines() if log.exists() else [],
                         [f"{action} gui/{uid} {plist}" if action == "bootstrap"
                          else f"{action} gui/{uid}/org.recast" for action in commands],
                     )

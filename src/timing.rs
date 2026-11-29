@@ -14,7 +14,7 @@
 //! These values are overridable for measurement on the target machine. Lowering
 //! fallback safety limits is not a substitute for avoiding unnecessary waits.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The timing policy for injecting a correction.
 ///
@@ -147,7 +147,13 @@ pub const DEFAULTS: Injection = Injection {
     terminator_release_timeout: Duration::from_millis(600),
     held_poll: Duration::from_micros(100),
     device_settle: Duration::from_millis(300),
+    #[cfg(target_os = "macos")]
+    layout_confirm: Duration::from_millis(300),
+    #[cfg(not(target_os = "macos"))]
     layout_confirm: Duration::from_millis(180),
+    #[cfg(target_os = "macos")]
+    layout_poll: Duration::from_millis(2),
+    #[cfg(not(target_os = "macos"))]
     layout_poll: Duration::from_micros(500),
     // Measured against a reader deliberately held behind, 50 corrections of a
     // sixteen-letter word at each setting:
@@ -261,6 +267,17 @@ pub fn pause(gap: Duration) {
     }
 }
 
+/// Wait for the next check, clamping the sleep to the time left.
+/// Returns false if the timeout has already elapsed.
+pub fn pause_for_poll(started: Instant, timeout: Duration, interval: Duration) -> bool {
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return false;
+    }
+    pause(interval.min(remaining));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -299,5 +316,15 @@ mod tests {
         // not "sleep for the smallest amount the OS will give you".
         assert!(Duration::ZERO.is_zero());
         pause(Duration::ZERO);
+    }
+
+    #[test]
+    fn a_long_poll_interval_does_not_extend_the_timeout() {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(10);
+        let interval = Duration::from_secs(5);
+        pause_for_poll(start, timeout, interval);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!pause_for_poll(start, timeout, interval));
     }
 }

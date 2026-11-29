@@ -158,7 +158,7 @@ pub fn switch_layout_to(lang: Language) -> LayoutSwitch {
         // Poll for the input subsystem to apply the change instead of a fixed
         // pessimistic sleep. Returns as soon as the layout flips.
         let gaps = crate::timing::injection();
-        let deadline = std::time::Instant::now() + gaps.layout_confirm;
+        let start = std::time::Instant::now();
         loop {
             if focused_target() != Some(focus) {
                 return LayoutSwitch::Failed;
@@ -169,10 +169,9 @@ pub fn switch_layout_to(lang: Language) -> LayoutSwitch {
                 set_layout_cache(lang);
                 return LayoutSwitch::Switched;
             }
-            if std::time::Instant::now() >= deadline {
+            if !crate::timing::pause_for_poll(start, gaps.layout_confirm, gaps.layout_poll) {
                 return LayoutSwitch::Failed;
             }
-            crate::timing::pause(gaps.layout_poll);
         }
     }
 }

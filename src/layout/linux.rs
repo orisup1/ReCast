@@ -464,16 +464,15 @@ pub fn switch_layout_to(lang: Language) -> LayoutSwitch {
     // and Windows have polled for this all along; Linux fired and hoped, which
     // is why corrections involving a layout change failed intermittently.
     let gaps = crate::timing::injection();
-    let deadline = Instant::now() + gaps.layout_confirm;
+    let start = Instant::now();
     loop {
         if query_layout() == Some(lang) {
             set_layout_cache(lang);
             return LayoutSwitch::Switched;
         }
-        if Instant::now() >= deadline {
+        if !crate::timing::pause_for_poll(start, gaps.layout_confirm, gaps.layout_poll) {
             return LayoutSwitch::Failed;
         }
-        crate::timing::pause(gaps.layout_poll);
     }
 }
 
@@ -944,7 +943,8 @@ mod hypr {
         {
             return false;
         }
-        let deadline = Instant::now() + crate::timing::injection().layout_confirm;
+        let gaps = crate::timing::injection();
+        let start = Instant::now();
         loop {
             if devices()
                 .and_then(|json| injector_state(&json, lang))
@@ -952,10 +952,9 @@ mod hypr {
             {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if !crate::timing::pause_for_poll(start, gaps.layout_confirm, gaps.layout_poll) {
                 return false;
             }
-            crate::timing::pause(crate::timing::injection().layout_poll);
         }
     }
 
@@ -1279,7 +1278,8 @@ mod sway {
         if !reply.contains("\"success\":true") && !reply.contains("\"success\": true") {
             return false;
         }
-        let deadline = Instant::now() + crate::timing::injection().layout_confirm;
+        let gaps = crate::timing::injection();
+        let start = Instant::now();
         loop {
             if inputs()
                 .and_then(|json| injector_state(&json, lang))
@@ -1287,10 +1287,9 @@ mod sway {
             {
                 return true;
             }
-            if Instant::now() >= deadline {
+            if !crate::timing::pause_for_poll(start, gaps.layout_confirm, gaps.layout_poll) {
                 return false;
             }
-            crate::timing::pause(crate::timing::injection().layout_poll);
         }
     }
 

@@ -152,6 +152,7 @@ const AUTOSTART_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn cached_autostart_enabled(
     cached: &mut Option<(std::time::Instant, bool)>,
+    fallback: bool,
     now: impl Fn() -> std::time::Instant,
     query: impl FnOnce() -> Result<Option<bool>, ()>,
 ) -> bool {
@@ -162,7 +163,7 @@ fn cached_autostart_enabled(
     }
     let enabled = match query() {
         Ok(state) => state == Some(true),
-        Err(()) => cached.is_some_and(|(_, enabled)| enabled),
+        Err(()) => cached.map_or(fallback, |(_, enabled)| enabled),
     };
     // Timestamp completion so a slow query does not expire its own result.
     *cached = Some((now(), enabled));
@@ -205,7 +206,8 @@ mod macos_autostart {
         let Ok(mut cached) = cached_state().lock() else {
             return true;
         };
-        super::cached_autostart_enabled(&mut cached, std::time::Instant::now, || {
+        // The plist indicates registration when launchd has not answered yet.
+        super::cached_autostart_enabled(&mut cached, true, std::time::Instant::now, || {
             let domain = format!("gui/{}", unsafe { nix::libc::getuid() });
             let disabled = Command::new("/bin/launchctl")
                 .args(["print-disabled", &domain])
@@ -213,13 +215,12 @@ mod macos_autostart {
                 .ok()
                 .filter(|out| out.status.success())
                 .and_then(|out| launch_agent_disabled(&String::from_utf8_lossy(&out.stdout)));
-            // Keep the previous file-based answer if launchd cannot be queried.
-            Ok(Some(disabled != Some(true)))
+            disabled.map(|disabled| Some(!disabled)).ok_or(())
         })
     }
 
     fn launch_agent_disabled(listing: &str) -> Option<bool> {
-        let mut lines = listing.lines().map(str::trim);
+        let mut lines = listing.trim_start().lines().map(str::trim);
         if lines.next()? != "disabled services = {" {
             return None;
         }
@@ -264,8 +265,9 @@ mod macos_autostart {
                     .is_ok_and(|status| status.success())
             },
         );
-        if let Ok(mut cached) = cached_state().lock() {
-            *cached = changed.then(|| (std::time::Instant::now(), enable));
+        if changed {
+            *crate::types::lock_forgiving(cached_state()) =
+                Some((std::time::Instant::now(), enable));
         }
         changed
     }
@@ -362,7 +364,9 @@ mod macos_autostart {
         #[test]
         fn disabled_overrides_match_only_the_recast_service() {
             assert_eq!(
-                launch_agent_disabled("disabled services = {\n \"org.recast\" => disabled\n}\n"),
+                launch_agent_disabled(
+                    "\n\tdisabled services = {\n\t\t\"org.recast\" => disabled\n\t}\n"
+                ),
                 Some(true)
             );
             assert_eq!(
@@ -513,6 +517,7 @@ mod tests {
         let read = |cache: &mut Option<(Instant, bool)>| {
             cached_autostart_enabled(
                 cache,
+                false,
                 || clock.get(),
                 || {
                     queries.set(queries.get() + 1);
@@ -563,6 +568,33 @@ mod tests {
             !read(&mut cache),
             "a successful query can confirm task removal"
         );
+    }
+
+    #[test]
+    fn launch_agent_cache_keeps_confirmed_disable_when_query_fails() {
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut cache = None;
+        assert!(cached_autostart_enabled(
+            &mut cache,
+            true,
+            || start,
+            || Err(())
+        ));
+        let disabled_at = start + AUTOSTART_CACHE_TTL;
+        assert!(!cached_autostart_enabled(
+            &mut cache,
+            true,
+            || disabled_at,
+            || Ok(Some(false))
+        ));
+        assert!(!cached_autostart_enabled(
+            &mut cache,
+            true,
+            || disabled_at + AUTOSTART_CACHE_TTL,
+            || Err(())
+        ));
     }
 
     #[test]
@@ -906,7 +938,7 @@ try {
         }
         // Limit per-frame queries while still noticing external task changes.
         let mut cached = crate::types::lock_forgiving(&TASK_ENABLED);
-        super::cached_autostart_enabled(&mut cached, Instant::now, || scheduled_task(None))
+        super::cached_autostart_enabled(&mut cached, false, Instant::now, || scheduled_task(None))
     }
 
     pub fn set(enable: bool) -> bool {

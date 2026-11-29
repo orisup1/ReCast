@@ -25,6 +25,23 @@ fn fresh_layout() -> Option<types::Language> {
     macos::query_layout()
 }
 
+// Use the real timing policy with defaults, independent of the user's settings.
+#[cfg(target_os = "macos")]
+mod settings {
+    pub fn get(_: &str) -> Option<String> {
+        None
+    }
+
+    pub fn parse_number(_: &str, raw: &str) -> Result<u64, std::num::ParseIntError> {
+        raw.parse()
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unused_imports)] // This standalone harness does not run timing's unit tests.
+#[path = "../src/timing.rs"]
+mod timing;
+
 #[cfg(target_os = "macos")]
 #[path = "../src/layout/macos.rs"]
 mod macos;

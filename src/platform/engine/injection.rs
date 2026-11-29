@@ -159,10 +159,9 @@ impl<P: Platform> Engine<P> {
                 let st = self.lock();
                 keys.iter().any(|k| st.held_keys.contains(k))
             };
-            if !held || start.elapsed() >= ceiling {
+            if !held || !crate::timing::pause_for_poll(start, ceiling, poll) {
                 return;
             }
-            crate::timing::pause(poll);
         }
     }
 
@@ -180,6 +179,7 @@ impl<P: Platform> Engine<P> {
         generation: u64,
         ceiling: Duration,
     ) -> Option<MutexGuard<'_, AppState<P>>> {
+        let poll = crate::timing::injection().held_poll;
         let start = Instant::now();
         loop {
             let st = self.lock();
@@ -190,10 +190,9 @@ impl<P: Platform> Engine<P> {
                 return Some(st);
             }
             drop(st);
-            if start.elapsed() >= ceiling {
+            if !crate::timing::pause_for_poll(start, ceiling, poll) {
                 return None;
             }
-            crate::timing::pause(crate::timing::injection().held_poll);
         }
     }
 
@@ -219,10 +218,9 @@ impl<P: Platform> Engine<P> {
                 return Some(st.buffered_keys.to_vec());
             }
             drop(st);
-            if start.elapsed() >= ceiling {
+            if !crate::timing::pause_for_poll(start, ceiling, poll) {
                 return None;
             }
-            crate::timing::pause(poll);
         }
     }
 
