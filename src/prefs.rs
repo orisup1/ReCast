@@ -160,7 +160,10 @@ fn cached_autostart_enabled(
             return enabled;
         }
     }
-    let enabled = query().is_ok_and(|state| state == Some(true));
+    let enabled = match query() {
+        Ok(state) => state == Some(true),
+        Err(()) => cached.is_some_and(|(_, enabled)| enabled),
+    };
     // Timestamp completion so a slow query does not expire its own result.
     *cached = Some((now(), enabled));
     enabled
@@ -543,6 +546,23 @@ mod tests {
         clock.set(clock.get() + AUTOSTART_CACHE_TTL);
         assert!(read(&mut cache), "a query failure must expire too");
         assert_eq!(queries.get(), before + 1);
+
+        task.set(Err(()));
+        clock.set(clock.get() + AUTOSTART_CACHE_TTL);
+        assert!(
+            read(&mut cache),
+            "a query error does not disable a known task"
+        );
+        task.set(Ok(None));
+        assert!(
+            read(&mut cache),
+            "failed queries still observe the retry interval"
+        );
+        clock.set(clock.get() + AUTOSTART_CACHE_TTL);
+        assert!(
+            !read(&mut cache),
+            "a successful query can confirm task removal"
+        );
     }
 
     #[test]

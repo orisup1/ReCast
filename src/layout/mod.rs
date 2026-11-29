@@ -281,6 +281,17 @@ pub fn language_of_keymap(keymap: &str) -> Option<Language> {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn has_layout_pair(names: &[String]) -> bool {
+    [Language::English, Language::Hebrew]
+        .into_iter()
+        .all(|language| {
+            names
+                .iter()
+                .any(|name| language_of_keymap(name) == Some(language))
+        })
+}
+
 /// Track consecutive layout query failures. When the layout backend cannot
 /// determine the current layout (returns None), we increment a counter. After
 /// a threshold, we warn the user once that they may need to set
@@ -476,6 +487,14 @@ mod tests {
         // Variants keep their base language.
         assert_eq!(language_of_keymap("il(biblical)"), Some(Language::Hebrew));
         assert_eq!(language_of_keymap("us(dvorak)"), Some(Language::English));
+    }
+
+    #[test]
+    fn layout_diagnostics_require_both_languages() {
+        for names in [["us", "English (US)"], ["il", "Hebrew"], ["us", "ru"]] {
+            assert!(!has_layout_pair(&names.map(str::to_owned)), "{names:?}");
+        }
+        assert!(has_layout_pair(&["us", "il"].map(str::to_owned)));
     }
 
     #[test]

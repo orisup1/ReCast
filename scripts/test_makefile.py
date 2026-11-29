@@ -231,28 +231,35 @@ class BuildOrderingTests(unittest.TestCase):
             binary.touch()
             launchctl = root / "launchctl"
             launchctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> launchctl.log\n'
+                                 'if [ "$1" = print ]; then exit "$PRINT_STATUS"; fi\n'
                                  '[ "$1" != "$FAIL_LAUNCHCTL" ]\n')
             launchctl.chmod(0o755)
             log = root / "launchctl.log"
             uid = os.getuid()
             plist = root / "Library/LaunchAgents/org.recast.plist"
-            for failure, commands in (("bootout", ["print", "bootout"]),
-                                      ("bootstrap", ["print", "bootout", "enable", "bootstrap"]),
-                                      ("print", ["print", "enable", "bootstrap"]),
-                                      ("", ["print", "bootout", "enable", "bootstrap"])):
-                with self.subTest(failure=failure):
+            for print_status, failure, success, commands in (
+                (0, "bootout", False, ["print", "bootout"]),
+                (0, "bootstrap", False, ["print", "bootout", "enable", "bootstrap"]),
+                (1, "", False, ["print"]),
+                (112, "", False, ["print"]),
+                (113, "", True, ["print", "enable", "bootstrap"]),
+                (0, "", True, ["print", "bootout", "enable", "bootstrap"]),
+            ):
+                with self.subTest(print_status=print_status, failure=failure):
                     log.unlink(missing_ok=True)
                     plist.parent.mkdir(parents=True, exist_ok=True)
                     plist.write_text("previous registration")
                     result = subprocess.run(
                         ["make", "-f", str(makefile), "service-macos", "SRC=", f"HOME={root}"],
                         cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
-                                       "FAIL_LAUNCHCTL": failure}, capture_output=True, text=True,
+                                       "PRINT_STATUS": str(print_status), "FAIL_LAUNCHCTL": failure},
+                        capture_output=True, text=True,
                     )
-                    success = failure in ("", "print")
                     self.assertEqual(result.returncode == 0, success, result.stderr)
-                    if failure == "bootout":
+                    if failure == "bootout" or print_status in (1, 112):
                         self.assertEqual(plist.read_text(), "previous registration")
+                    if print_status in (1, 112):
+                        self.assertIn(f"Could not inspect LaunchAgent gui/{uid}/org.recast", result.stderr)
                     self.assertEqual(
                         log.read_text().splitlines(),
                         [f"{action} gui/{uid} {plist}" if action == "bootstrap"

@@ -324,10 +324,6 @@ pub fn describe_backend() -> String {
     let b = backend();
     match b.names() {
         Some(names) if !names.is_empty() => {
-            let known = names
-                .iter()
-                .filter(|n| language_of_keymap(n).is_some())
-                .count();
             let mut out = format!("{} — layouts: {}", b.label(), names.join(", "));
             if names
                 .iter()
@@ -344,7 +340,7 @@ pub fn describe_backend() -> String {
                     "  ! Focus unavailable: install AT-SPI/PyGObject and enable RECAST_DESKTOP_HELPER=1."
                 });
             }
-            if known < 2 {
+            if !super::has_layout_pair(&names) {
                 out.push_str(
                     "  ! ReCast needs an English and a Hebrew layout configured; \
                      it can only switch between layouts you already have.",

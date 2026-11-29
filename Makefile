@@ -212,14 +212,19 @@ service-uninstall-linux:
 	  echo "systemd --user service stopped and removed"
 
 # ─── macOS: launchd LaunchAgent ───────────────────────────────────────────
+# An absent job (113) allows a first install. The GUI domain must exist.
 service-macos: install
 	@mkdir -p "$$LAUNCHD_DIR" "$$LAUNCHD_LOG_DIR"
 	@set -e; \
 	  domain="gui/$$(id -u)"; \
 	  service="$$domain/$(LAUNCHD_LABEL)"; \
-	  if launchctl print "$$service" >/dev/null 2>&1; then \
-	    launchctl bootout "$$service"; \
-	  fi; \
+	  status=0; \
+	  launchctl print "$$service" >/dev/null 2>&1 || status=$$?; \
+	  case "$$status" in \
+	    0) launchctl bootout "$$service" ;; \
+	    113) ;; \
+	    *) echo "Could not inspect LaunchAgent $$service (launchctl exited $$status)." >&2; exit "$$status" ;; \
+	  esac; \
 	  case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
 	  xml_bin=$$(printf '%s' "$$bin_path" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'); \
 	  xml_logs=$$(printf '%s' "$$LAUNCHD_LOG_DIR" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'); \
