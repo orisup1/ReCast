@@ -113,7 +113,7 @@ impl<P: Platform> Engine<P> {
         st.action_down = None;
         st.completion_down = None;
         st.layout_hotkey = false;
-        st.last_key = None;
+        st.recent_presses.clear();
         crate::layout::invalidate();
     }
 
@@ -135,7 +135,7 @@ impl<P: Platform> Engine<P> {
         st.completion_down = None;
         st.action_down = None;
         st.layout_hotkey = false;
-        st.last_key = None;
+        st.recent_presses.clear();
         crate::layout::invalidate();
     }
 
@@ -147,14 +147,14 @@ impl<P: Platform> Engine<P> {
     /// A key went down.
     #[cfg(test)]
     pub fn key_press(self: &Arc<Self>, key: P::Key) {
-        self.press(key, false, SystemTime::now(), |_| {});
+        self.press(key, SystemTime::now(), |_| false);
     }
 
     /// Use native event time even when capture or replay is delayed.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn key_event(self: &Arc<Self>, key: P::Key, pressed: bool, timestamp: SystemTime) {
         if pressed {
-            self.press(key, false, timestamp, |_| {});
+            self.press(key, timestamp, |_| false);
         } else {
             self.release(key, timestamp, |_| true);
         }
@@ -163,8 +163,9 @@ impl<P: Platform> Engine<P> {
     /// Preserve the kernel timestamp when queued evdev events are delivered.
     #[cfg(target_os = "linux")]
     pub fn key_press_at(self: &Arc<Self>, device: usize, key: P::Key, timestamp: SystemTime) {
-        self.press(key, false, timestamp, |st| {
+        self.press(key, timestamp, |st| {
             st.device_keys.entry(device).or_default().insert(key);
+            st.duplicate_press(device, key, false, timestamp, P::DEDUP_WINDOW)
         });
     }
 
@@ -172,28 +173,28 @@ impl<P: Platform> Engine<P> {
     /// Their delivery spacing must not be mistaken for duplicate device reports.
     #[cfg(target_os = "linux")]
     pub fn key_repeat_at(self: &Arc<Self>, device: usize, key: P::Key, timestamp: SystemTime) {
-        self.press(key, true, timestamp, |st| {
+        self.press(key, timestamp, |st| {
             st.device_keys.entry(device).or_default().insert(key);
+            st.duplicate_press(device, key, true, timestamp, P::DEDUP_WINDOW)
         });
     }
 
     fn press(
         self: &Arc<Self>,
         key: P::Key,
-        repeat: bool,
         timestamp: SystemTime,
-        track: impl FnOnce(&mut AppState<P>),
+        track: impl FnOnce(&mut AppState<P>) -> bool,
     ) {
         let config = crate::config::Config::global();
         let mut st = self.lock();
-        track(&mut st);
+        let duplicate = track(&mut st);
         st.sync_shortcuts(&config);
         if !config.personal_enabled {
             st.phrase.forget_learning();
             st.retype = None;
         }
 
-        if st.duplicate_press(key, repeat, timestamp, P::DEDUP_WINDOW) {
+        if duplicate {
             return;
         }
         let is_shift = key == P::SHIFT_LEFT || key == P::SHIFT_RIGHT;

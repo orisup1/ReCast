@@ -86,6 +86,7 @@ pub enum Outcome {
     EndedService(&'static str),
     /// Deliberately left running: a service manager would start it again the
     /// moment it died. Carries the command that really stops it.
+    #[cfg(target_os = "macos")]
     Supervised(&'static str),
     /// Asked to stop, forced to stop, and still there. Nothing more to try.
     Survived,
@@ -97,22 +98,17 @@ pub enum Outcome {
 ///
 /// Called after startup preflight and before opening a second listener, so
 /// only the existing copy can correct text during the checks.
-pub fn replace_running() -> Vec<(u32, Outcome)> {
+pub fn replace_running() -> std::io::Result<Vec<(u32, Outcome)>> {
     let others = imp::peers();
     if others.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    // Decided before a single signal is sent. Once the fight starts there is no
-    // way to win it, and the answer for one supervised instance is the answer
-    // for the whole launch: do not.
-    let supervised: Vec<(u32, Outcome)> = others
-        .iter()
-        .filter(|&&pid| imp::restarts_on_any_exit(pid))
-        .map(|&pid| (pid, Outcome::Supervised(imp::STOP_SERVICE)))
-        .collect();
-    if !supervised.is_empty() {
-        return supervised;
+    // Identify the KeepAlive job before sending any signals. Use the GUI
+    // domain even when this launcher is outside its bootstrap namespace.
+    #[cfg(target_os = "macos")]
+    if let Some(pid) = crate::daemon::gui_launch_agent_pid()?.filter(|pid| others.contains(pid)) {
+        return Ok(vec![(pid, Outcome::Supervised(imp::STOP_SERVICE))]);
     }
 
     // Asked before anything dies: on Linux the answer is read out of
@@ -137,7 +133,7 @@ pub fn replace_running() -> Vec<(u32, Outcome)> {
         left = wait_for_exit(&left, FORCE_GRACE);
     }
 
-    others
+    Ok(others
         .iter()
         .zip(notes)
         .map(|(&pid, note)| {
@@ -154,7 +150,7 @@ pub fn replace_running() -> Vec<(u32, Outcome)> {
             };
             (pid, outcome)
         })
-        .collect()
+        .collect())
 }
 
 /// The subset of `pids` still alive when `grace` runs out.
@@ -185,8 +181,6 @@ mod imp {
     use nix::sys::signal::{self, Signal};
     use nix::unistd::Pid;
 
-    pub const STOP_SERVICE: &str = "systemctl --user stop recast";
-
     /// Every other live process that is this program, run by this user.
     ///
     /// Scan `/proc` to find every copy, including releases that recorded no PID
@@ -207,14 +201,6 @@ mod imp {
                 crate::daemon::is_our_process(pid).then_some(pid)
             })
             .collect()
-    }
-
-    /// systemd is configured with `Restart=on-failure` (see the Makefile), and
-    /// a process that exits on SIGTERM has not failed — so it stays down, and
-    /// there is no fight to avoid. Always false, and the interesting half of
-    /// the answer is in [`service_note`].
-    pub fn restarts_on_any_exit(_pid: u32) -> bool {
-        false
     }
 
     /// How to start the service again, if the instance about to be stopped is
@@ -306,18 +292,6 @@ mod imp {
             .collect()
     }
 
-    /// Whether launchd is holding this PID up.
-    ///
-    /// The agent sets `KeepAlive=true`, so it comes back from any exit at all —
-    /// including a polite one. launchd is asked directly instead of the answer
-    /// being guessed from the process tree: a ReCast started from Finder is
-    /// also a child of launchd and is perfectly safe to replace, so the parent
-    /// PID cannot tell these apart and the label can.
-    pub fn restarts_on_any_exit(pid: u32) -> bool {
-        // The launcher may be outside the login session's bootstrap namespace.
-        crate::daemon::is_gui_launch_agent(pid)
-    }
-
     /// launchd is the only supervisor here, and a supervised instance is never
     /// stopped in the first place — so nothing that gets stopped needs a note.
     pub fn service_note(_pid: u32) -> Option<&'static str> {
@@ -359,10 +333,6 @@ mod imp {
     use winapi::um::winnt::{
         HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SYNCHRONIZE,
     };
-
-    /// Windows has no supervisor for ReCast — "start at login" is the per-user
-    /// `Run` key, which launches it once and then forgets about it.
-    pub const STOP_SERVICE: &str = "";
 
     /// Our own executable's file name, lowercased. Windows paths are
     /// case-insensitive and `PROCESSENTRY32W` reports whatever case the process
@@ -441,10 +411,6 @@ mod imp {
         }
         unsafe { CloseHandle(snapshot) };
         found
-    }
-
-    pub fn restarts_on_any_exit(_pid: u32) -> bool {
-        false
     }
 
     pub fn service_note(_pid: u32) -> Option<&'static str> {
@@ -577,6 +543,7 @@ mod tests {
     }
 
     /// A supervised outcome preserves the command the caller needs to show.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_refusal_says_what_to_do_about_it() {
         let refused = Outcome::Supervised("launchctl unload -w ...");

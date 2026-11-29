@@ -4,6 +4,7 @@ use super::{Engine, Plan, Typed};
 use crate::types::Language;
 use std::hash::Hash;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 /// Keep explicit accessibility edits and their undo payload bounded.
@@ -240,11 +241,12 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Other platforms still cancel rather than risk injecting Ctrl+Backspace.
     const QUEUE_UNDO_DURING_REPLACEMENT: bool = false;
 
-    /// How long the same key repeating counts as one physical press.
+    /// Maximum separation between two evdev reports of the same press.
     ///
     /// `Some` on Linux only, where one press arrives on several evdev nodes.
     /// macOS and Windows have a single event stream and need no such guard —
     /// applying one there would swallow genuine auto-repeat.
+    #[cfg(target_os = "linux")]
     const DEDUP_WINDOW: Option<Duration> = None;
 
     /// Whether a refused layout switch abandons an undo.

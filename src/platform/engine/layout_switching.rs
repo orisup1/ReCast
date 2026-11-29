@@ -64,7 +64,6 @@ impl<P: Platform> Engine<P> {
             st.action_down = None;
             st.completion_down = None;
             st.layout_hotkey = false;
-            st.last_key = None;
             drop(st);
             crate::layout::invalidate();
         }

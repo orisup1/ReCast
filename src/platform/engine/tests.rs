@@ -345,7 +345,7 @@ fn queued_native_letters_and_spaces_use_source_timestamps_for_deduplication() {
     // The physical presses were spaced apart by an ordinary typing interval.
     for (index, key) in "address   ".chars().enumerate() {
         let timestamp = start + Duration::from_millis(index as u64 * 20);
-        if !state.duplicate_press(key, false, timestamp, window) {
+        if !state.duplicate_press(1, key, false, timestamp, window) {
             captured.push(key);
         }
     }
@@ -357,7 +357,10 @@ fn mirrored_native_presses_deduplicate_across_releases_and_reader_order() {
     let mut state = AppState::<Simulated>::new();
     let window = Some(Duration::from_millis(5));
     let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-    assert!(!state.duplicate_press('s', false, timestamp, window));
+    assert!(!state.duplicate_press(1, 's', false, timestamp, window));
+    let later = timestamp + Duration::from_millis(20);
+    assert!(!state.duplicate_press(1, 'a', false, later, window));
+    assert!(!state.duplicate_press(1, 's', false, later, window));
     state.held_keys.insert('s');
     state.held_keys.remove(&'s');
     // Another device reader may deliver its duplicate after the release,
@@ -367,7 +370,7 @@ fn mirrored_native_presses_deduplicate_across_releases_and_reader_order() {
         timestamp + Duration::from_millis(1),
         timestamp - Duration::from_millis(1),
     ] {
-        assert!(state.duplicate_press('s', false, mirrored, window));
+        assert!(state.duplicate_press(2, 's', false, mirrored, window));
         assert!(
             state.held_keys.contains(&'s'),
             "a delayed press still owns its physical hold"
@@ -375,7 +378,9 @@ fn mirrored_native_presses_deduplicate_across_releases_and_reader_order() {
         state.held_keys.remove(&'s');
     }
     let next_press = timestamp + Duration::from_millis(5);
-    assert!(!state.duplicate_press('s', false, next_press, window));
+    assert!(!state.duplicate_press(2, 's', false, next_press, window));
+    // Rapid presses from one reader are still independent events.
+    assert!(!state.duplicate_press(2, 's', false, next_press + Duration::from_millis(1), window));
 }
 
 #[test]
@@ -383,14 +388,14 @@ fn queued_native_auto_repeat_bypasses_deduplication() {
     let mut state = AppState::<Simulated>::new();
     let window = Some(Duration::from_millis(5));
     let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-    assert!(!state.duplicate_press('s', false, timestamp, window));
+    assert!(!state.duplicate_press(1, 's', false, timestamp, window));
     for _ in 0..3 {
-        assert!(!state.duplicate_press('s', true, timestamp, window));
+        assert!(!state.duplicate_press(2, 's', true, timestamp, window));
     }
     let next_press = timestamp + Duration::from_millis(20);
-    assert!(!state.duplicate_press('s', false, next_press, window));
+    assert!(!state.duplicate_press(2, 's', false, next_press, window));
     // Single-stream platforms do not apply a deduplication window.
-    assert!(!state.duplicate_press('s', false, timestamp, None));
+    assert!(!state.duplicate_press(2, 's', false, timestamp, None));
 }
 
 #[cfg(target_os = "linux")]

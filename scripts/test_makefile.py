@@ -241,15 +241,32 @@ class BuildOrderingTests(unittest.TestCase):
             launchctl = root / "launchctl"
             launchctl.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> launchctl.log\n'
                                  'if [ "$1" = print ]; then exit "$PRINT_STATUS"; fi\n'
+                                 'if [ "$1" = bootstrap ] && grep -q "^previous registration$" "$3"; then\n'
+                                 '  [ "$FAIL_LAUNCHCTL" != restore ]; exit $?\n'
+                                 'fi\n'
+                                 'if [ "$1" = bootstrap ]; then\n'
+                                 '  case "$FAIL_LAUNCHCTL" in restore|restore-file|no-plist|first-install) exit 1;; esac\n'
+                                 'fi\n'
                                  '[ "$1" != "$FAIL_LAUNCHCTL" ]\n')
             launchctl.chmod(0o755)
+            move = root / "mv"
+            move.write_text('#!/bin/sh\nif [ "$FAIL_LAUNCHCTL" = restore-file ] && '
+                            '[ "${2##*/}" = previous.plist ]; then exit 1; fi\n'
+                            'exec /bin/mv "$@"\n')
+            move.chmod(0o755)
             log = root / "launchctl.log"
             uid = os.getuid()
             plist = root / "Library/LaunchAgents/org.recast.plist"
             for print_status, failure, success, commands in (
                 (0, "directory", False, []),
                 (0, "bootout", False, ["print", "bootout"]),
-                (0, "bootstrap", False, ["print", "bootout", "enable", "bootstrap"]),
+                (0, "enable", False, ["print", "bootout", "enable", "bootstrap"]),
+                (0, "bootstrap", False, ["print", "bootout", "enable", "bootstrap", "bootstrap"]),
+                (0, "restore", False, ["print", "bootout", "enable", "bootstrap", "bootstrap"]),
+                (0, "restore-file", False, ["print", "bootout", "enable", "bootstrap"]),
+                (0, "no-plist", False, ["print", "bootout", "enable", "bootstrap"]),
+                (113, "bootstrap", False, ["print", "enable", "bootstrap"]),
+                (113, "first-install", False, ["print", "enable", "bootstrap"]),
                 (1, "", False, ["print"]),
                 (112, "", False, ["print"]),
                 (113, "", True, ["print", "enable", "bootstrap"]),
@@ -260,20 +277,33 @@ class BuildOrderingTests(unittest.TestCase):
                     plist.parent.mkdir(parents=True, exist_ok=True)
                     if failure == "directory":
                         plist.mkdir()
+                    elif failure in ("no-plist", "first-install"):
+                        plist.unlink(missing_ok=True)
                     else:
                         plist.write_text("previous registration")
                     result = subprocess.run(
                         ["make", "-f", str(makefile), "service-macos", "SRC=", f"HOME={root}"],
                         cwd=root, env={**os.environ, "PATH": f"{root}:{os.environ['PATH']}",
-                                       "PRINT_STATUS": str(print_status), "FAIL_LAUNCHCTL": failure},
+                                       "PRINT_STATUS": str(print_status),
+                                       "FAIL_LAUNCHCTL": failure},
                         capture_output=True, text=True,
                     )
                     self.assertEqual(result.returncode == 0, success, result.stderr)
-                    self.assertEqual(list(plist.parent.iterdir()), [plist])
-                    if failure == "directory":
+                    if failure == "restore-file":
+                        backups = list(plist.parent.glob(".recast-agent.*/previous.plist"))
+                        self.assertEqual(len(backups), 1)
+                        self.assertEqual(backups[0].read_text(), "previous registration")
+                        self.assertIn(str(backups[0]), result.stderr)
+                        shutil.rmtree(backups[0].parent)
+                    elif failure in ("no-plist", "first-install"):
+                        self.assertFalse(plist.exists())
+                    elif failure == "directory":
                         plist.rmdir()
-                    if failure == "bootout" or print_status in (1, 112):
+                    elif not success:
                         self.assertEqual(plist.read_text(), "previous registration")
+                    self.assertEqual(list(plist.parent.glob(".recast-agent.*")), [])
+                    if failure in ("restore", "no-plist"):
+                        self.assertIn("Could not restart the previous LaunchAgent", result.stderr)
                     if print_status in (1, 112):
                         self.assertIn(f"Could not inspect LaunchAgent gui/{uid}/org.recast", result.stderr)
                     self.assertEqual(

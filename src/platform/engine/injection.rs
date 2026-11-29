@@ -753,7 +753,8 @@ impl<P: Platform> Engine<P> {
                     st.deletion_tail = Some(preserved);
                 }
             }
-            st.last_key = None;
+            #[cfg(target_os = "linux")]
+            st.recent_presses.clear();
             if let Some((focus, layout)) = replay_context {
                 st.recheck_replayed_words(&finished, check_first_word, focus, layout);
             }

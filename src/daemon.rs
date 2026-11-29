@@ -317,9 +317,9 @@ pub fn stop_launch_agent(pid: u32) -> std::io::Result<bool> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn is_gui_launch_agent(pid: u32) -> bool {
+pub(crate) fn gui_launch_agent_pid() -> std::io::Result<Option<u32>> {
     let target = launch_agent_target(unsafe { nix::libc::getuid() });
-    launch_agent_matches(pid, &target, run_launchctl).unwrap_or(false)
+    query_launch_agent_pid(&target, run_launchctl)
 }
 
 #[cfg(target_os = "macos")]
@@ -327,10 +327,28 @@ fn run_launchctl(args: &[&str]) -> std::io::Result<Option<String>> {
     let output = std::process::Command::new("/bin/launchctl")
         .args(args)
         .output()?;
-    Ok(output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned()))
+    launchctl_output(args, output)
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_output(
+    args: &[&str],
+    output: std::process::Output,
+) -> std::io::Result<Option<String>> {
+    if output.status.success() {
+        return Ok(Some(String::from_utf8_lossy(&output.stdout).into_owned()));
+    }
+    // launchctl distinguishes a missing domain (112) and service (113) from
+    // a failed query. Only the first two rule out a supervised instance.
+    if matches!(args, ["print", _]) && matches!(output.status.code(), Some(112 | 113)) {
+        return Ok(None);
+    }
+    Err(std::io::Error::other(format!(
+        "launchctl {} failed ({}): {}",
+        args.join(" "),
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim(),
+    )))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -339,13 +357,12 @@ fn launch_agent_target(uid: u32) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn launch_agent_matches(
-    pid: u32,
+fn query_launch_agent_pid(
     target: &str,
     run: impl FnOnce(&[&str]) -> std::io::Result<Option<String>>,
-) -> std::io::Result<bool> {
+) -> std::io::Result<Option<u32>> {
     let listing = run(&["print", target])?;
-    Ok(listing.as_deref().and_then(launch_agent_pid) == Some(pid))
+    Ok(listing.as_deref().and_then(launch_agent_pid))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -355,7 +372,7 @@ fn stop_launch_agent_with(
     mut run: impl FnMut(&[&str]) -> std::io::Result<Option<String>>,
 ) -> std::io::Result<bool> {
     let target = launch_agent_target(uid);
-    if !launch_agent_matches(pid, &target, &mut run)? {
+    if query_launch_agent_pid(&target, &mut run)? != Some(pid) {
         return Ok(false);
     }
     if run(&["bootout", &target])?.is_none() {
@@ -643,5 +660,37 @@ mod tests {
                 std::io::ErrorKind::PermissionDenied
             );
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn failed_launchctl_inspection_is_distinct_from_an_absent_job() {
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::{ExitStatus, Output};
+
+        let output = |code| Output {
+            status: ExitStatus::from_raw(code << 8),
+            stdout: AGENT.as_bytes().to_vec(),
+            stderr: b"launchctl detail\n".to_vec(),
+        };
+        let target = launch_agent_target(501);
+        assert_eq!(
+            query_launch_agent_pid(&target, |args| launchctl_output(args, output(0))).unwrap(),
+            Some(123)
+        );
+        for code in [112, 113] {
+            assert_eq!(
+                query_launch_agent_pid(&target, |args| launchctl_output(args, output(code)))
+                    .unwrap(),
+                None
+            );
+        }
+        let error = stop_launch_agent_with(123, 501, |args| {
+            assert_eq!(args, ["print", target.as_str()]);
+            launchctl_output(args, output(1))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("launchctl detail"));
+        assert!(launchctl_output(&["bootout", &target], output(113)).is_err());
     }
 }

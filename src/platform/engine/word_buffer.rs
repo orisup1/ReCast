@@ -6,7 +6,9 @@ use crate::types::{Language, Replaceable, WordBuffer};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::collections::{HashSet, VecDeque};
-use std::time::{Duration, SystemTime};
+#[cfg(any(target_os = "linux", test))]
+use std::time::Duration;
+use std::time::SystemTime;
 
 /// Keep correction undo bounded while the cursor advances through spaces.
 pub(super) const MAX_UNDO_SPACES: usize = 32;
@@ -275,10 +277,9 @@ pub struct AppState<P: Platform> {
     /// finished, and cleared alongside the gestures whenever the cursor moves
     /// somewhere else: the run is a claim about the text being written *here*.
     pub history: History,
-    /// The last key seen and its source timestamp, for multi-node deduplication.
-    /// Only read where [`Platform::DEDUP_WINDOW`] is set, which is Linux.
-    pub(super) last_key: Option<P::Key>,
-    pub(super) last_key_at: SystemTime,
+    /// Recent physical presses, for deduplicating interleaved evdev readers.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) recent_presses: VecDeque<(P::Key, usize, SystemTime)>,
     /// Incremented whenever the cursor or text can no longer be trusted.
     pub(super) generation: u64,
     /// Text/cursor changes, command modifiers, and deliberate taps invalidate queries.
@@ -331,8 +332,8 @@ impl<P: Platform> AppState<P> {
             phrase: crate::complete::PhraseContext::default(),
             completion_use: None,
             history: History::default(),
-            last_key: None,
-            last_key_at: SystemTime::now(),
+            #[cfg(any(target_os = "linux", test))]
+            recent_presses: VecDeque::new(),
             generation: 0,
             revision: 0,
             focus: None,
@@ -346,26 +347,42 @@ impl<P: Platform> AppState<P> {
     /// Ignore mirrored device reports using their event timestamps. Delivery
     /// can be delayed or reordered between readers; processing time would make
     /// genuine repeated letters and spaces in a queued batch look duplicated.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn duplicate_press(
         &mut self,
+        device: usize,
         key: P::Key,
         repeat: bool,
         timestamp: SystemTime,
         window: Option<Duration>,
     ) -> bool {
-        if let Some(window) = window.filter(|_| !repeat) {
-            let separation = timestamp
-                .duration_since(self.last_key_at)
-                .unwrap_or_else(|error| error.duration());
-            if self.last_key == Some(key) && separation < window {
-                // A delayed mirror can arrive after another reader's release.
-                // Deduplicate text without losing this source's physical hold.
-                self.held_keys.insert(key);
-                return true;
-            }
+        let Some(window) = window.filter(|_| !repeat) else {
+            return false;
+        };
+        if self
+            .recent_presses
+            .iter()
+            .rev()
+            .any(|&(seen, source, time)| {
+                seen == key
+                    && source != device
+                    && timestamp
+                        .duration_since(time)
+                        .unwrap_or_else(|error| error.duration())
+                        < window
+            })
+        {
+            // A delayed mirror can arrive after another reader's release.
+            // Deduplicate text without losing this source's physical hold.
+            self.held_keys.insert(key);
+            return true;
         }
-        self.last_key_at = timestamp;
-        self.last_key = Some(key);
+        // One reader can dispatch a whole batch before another starts.
+        const HISTORY_LIMIT: usize = 64;
+        if self.recent_presses.len() == HISTORY_LIMIT {
+            self.recent_presses.pop_front();
+        }
+        self.recent_presses.push_back((key, device, timestamp));
         false
     }
 

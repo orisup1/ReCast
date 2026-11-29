@@ -228,8 +228,27 @@ service-macos: install
 	  if [ -d "$$LAUNCHD_PLIST" ]; then \
 	    echo "Cannot replace directory $$LAUNCHD_PLIST with the LaunchAgent." >&2; exit 1; \
 	  fi; \
-	  staged=$$(mktemp "$$LAUNCHD_DIR/.recast-agent.XXXXXXXX"); \
-	  trap 'rm -f "$$staged"' EXIT; \
+	  staged=$$(mktemp -d "$$LAUNCHD_DIR/.recast-agent.XXXXXXXX"); \
+	  previous="$$staged/previous.plist"; \
+	  restore=0; stopped=0; \
+	  cleanup() { \
+	    if [ "$$restore" -eq 1 ]; then \
+	      if [ -e "$$previous" ] || [ -L "$$previous" ]; then \
+	        if [ -d "$$LAUNCHD_PLIST" ] || ! mv -f "$$previous" "$$LAUNCHD_PLIST"; then \
+	          echo "Could not restore the previous LaunchAgent plist from $$previous." >&2; return; \
+	        fi; \
+	        if [ "$$stopped" -eq 1 ] && ! launchctl bootstrap "$$domain" "$$LAUNCHD_PLIST"; then \
+	          echo "Could not restart the previous LaunchAgent $$service." >&2; \
+	        fi; \
+	      elif ! rm -f "$$LAUNCHD_PLIST"; then \
+	        echo "Could not remove the failed LaunchAgent plist at $$LAUNCHD_PLIST." >&2; \
+	      elif [ "$$stopped" -eq 1 ]; then \
+	        echo "Could not restart the previous LaunchAgent $$service without its plist." >&2; \
+	      fi; \
+	    fi; \
+	    rm -rf "$$staged"; \
+	  }; \
+	  trap cleanup EXIT; \
 	  trap 'exit 1' HUP INT TERM; \
 	  case "$$BIN_DST" in /*) bin_path="$$BIN_DST";; *) bin_path="$$PWD/$$BIN_DST";; esac; \
 	  xml_bin=$$(printf '%s' "$$bin_path" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'); \
@@ -250,20 +269,27 @@ service-macos: install
 	  "    <key>StandardErrorPath</key><string>$$xml_logs/recast.err.log</string>" \
 	  '</dict>' \
 	  '</plist>' \
-	  > "$$staged"; \
-	  chmod 644 "$$staged"; \
+	  > "$$staged/recast.plist"; \
+	  chmod 644 "$$staged/recast.plist"; \
+	  if [ -f "$$LAUNCHD_PLIST" ] || [ -L "$$LAUNCHD_PLIST" ]; then \
+	    cp -pP "$$LAUNCHD_PLIST" "$$previous"; \
+	  elif [ -e "$$LAUNCHD_PLIST" ]; then \
+	    echo "Cannot back up non-file LaunchAgent plist $$LAUNCHD_PLIST." >&2; exit 1; \
+	  fi; \
 	  domain="gui/$$(id -u)"; \
 	  service="$$domain/$(LAUNCHD_LABEL)"; \
 	  status=0; \
 	  launchctl print "$$service" >/dev/null 2>&1 || status=$$?; \
 	  case "$$status" in \
-	    0) launchctl bootout "$$service" ;; \
+	    0) launchctl bootout "$$service"; stopped=1 ;; \
 	    113) ;; \
 	    *) echo "Could not inspect LaunchAgent $$service (launchctl exited $$status)." >&2; exit "$$status" ;; \
 	  esac; \
-	  mv -f "$$staged" "$$LAUNCHD_PLIST"; \
+	  restore=1; \
+	  mv -f "$$staged/recast.plist" "$$LAUNCHD_PLIST"; \
 	  launchctl enable "$$service"; \
-	  launchctl bootstrap "$$domain" "$$LAUNCHD_PLIST"
+	  launchctl bootstrap "$$domain" "$$LAUNCHD_PLIST"; \
+	  restore=0
 	@echo
 	@echo "launchd LaunchAgent installed."
 	@echo "  plist:  $$LAUNCHD_PLIST"

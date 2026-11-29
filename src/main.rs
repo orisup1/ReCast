@@ -379,9 +379,12 @@ fn main() {
 /// does print is something the user would otherwise have to work out from
 /// symptoms: a service that stopped or a peer that blocked startup.
 fn clear_the_way() {
-    let mut supervised = None;
+    let replaced = instance::replace_running().unwrap_or_else(|error| {
+        eprintln!("Could not inspect the running ReCast: {error}");
+        process::exit(1);
+    });
     let mut survived = false;
-    for (pid, outcome) in instance::replace_running() {
+    for (pid, outcome) in replaced {
         match outcome {
             instance::Outcome::Ended => {
                 println!("Replaced the running ReCast (pid {pid}).");
@@ -390,12 +393,14 @@ fn clear_the_way() {
                 println!("Replaced the running ReCast service (pid {pid}).");
                 println!("  The service stays stopped until you start it again: {restart}");
             }
-            // Nothing was signalled — see `instance`. Collected rather than
-            // printed in the loop so the exit happens after every one of them
-            // has been named.
+            #[cfg(target_os = "macos")]
             instance::Outcome::Supervised(stop) => {
                 eprintln!("ReCast is already running under a service manager (pid {pid}).");
-                supervised = Some(stop);
+                eprintln!(
+                    "Stopping it here would only make the service manager start it again.\n\
+                     To stop it: {stop}"
+                );
+                process::exit(1);
             }
             instance::Outcome::Survived => {
                 eprintln!("Could not stop the ReCast already running (pid {pid}).");
@@ -403,13 +408,7 @@ fn clear_the_way() {
             }
         }
     }
-    if let Some(stop) = supervised {
-        eprintln!(
-            "Stopping it here would only make the service manager start it again.\n\
-             To stop it: {stop}"
-        );
-    }
-    if supervised.is_some() || survived {
+    if survived {
         process::exit(1);
     }
 }
