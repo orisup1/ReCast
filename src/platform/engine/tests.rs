@@ -7415,6 +7415,29 @@ fn explicit_correction_is_separate_and_restores_original_text() {
         );
         return;
     }
+    // The completion shortcut's spelling fallback obeys its minimum prefix too.
+    for (typo, language) in [("recieve", Language::English), ("תודדה", Language::Hebrew)] {
+        let offers = |text: &str| {
+            crate::dictionary::all_completion_candidates(
+                &text.chars().collect::<Vec<_>>(),
+                Some,
+                |_| false,
+                match language {
+                    Language::English => crate::dictionary::en_dict(),
+                    Language::Hebrew => crate::dictionary::he_dict(),
+                },
+                Some(language),
+                None,
+            )
+        };
+        let length = typo.chars().count();
+        crate::config::Config::update_live(|cfg| cfg.complete_min_len = length);
+        assert!(!offers(typo).is_empty(), "{typo}");
+        crate::config::Config::update_live(|cfg| cfg.complete_min_len = length + 1);
+        for input in [typo.to_owned(), format!("({typo}!)")] {
+            assert!(offers(&input).is_empty(), "{input}");
+        }
+    }
     crate::config::Config::update_live(|config| {
         config.complete_enabled = false;
         config.spell_enabled = false;

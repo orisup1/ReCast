@@ -2914,7 +2914,8 @@ fn completion_offers<K: Copy>(
     let Some(current) = current else {
         return Vec::new();
     };
-    if keys.is_empty() || !Config::global().complete_enabled {
+    let config = Config::global();
+    if keys.is_empty() || !config.complete_enabled {
         return Vec::new();
     }
     let mut prefix = String::with_capacity(keys.len());
@@ -2968,7 +2969,10 @@ fn completion_offers<K: Copy>(
         }
     }
     let punctuation = &body[word.len()..];
-    if abbreviation.is_none() && !words.iter().any(|offer| offer.starts_with(word)) {
+    if abbreviation.is_none()
+        && word.chars().count() >= config.complete_min_len
+        && !words.iter().any(|offer| offer.starts_with(word))
+    {
         let suggestions = if current == Language::Hebrew {
             crate::spell::hebrew::suggestions(word, dict, freq, context)
         } else {
