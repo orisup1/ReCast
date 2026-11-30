@@ -85,7 +85,6 @@ impl<P: Platform> Engine<P> {
                 deferred_layout: Some(lang),
                 ..
             }) => Some((*lang, true)),
-            Some(Commit::Suggestion { layout }) => Some((*layout, true)),
             _ => None,
         };
         if let Some((lang, required)) = switch {

@@ -1204,7 +1204,7 @@ impl<P: Platform> Engine<P> {
                 rule: None,
                 learning_pair: None,
             })
-        } else if accept || index == 0 {
+        } else {
             let first_page = candidates
                 .iter()
                 .take(crate::complete::MAX_CANDIDATES)
@@ -1223,12 +1223,6 @@ impl<P: Platform> Engine<P> {
                 },
                 deferred_layout: (active_lang != target_lang).then_some(target_lang),
             })
-        } else if active_lang != target_lang {
-            Some(Commit::Suggestion {
-                layout: target_lang,
-            })
-        } else {
-            None
         };
 
         // The buffer has to end up holding what is on screen, or the next Space

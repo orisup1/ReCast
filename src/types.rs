@@ -672,6 +672,32 @@ impl AppControl {
         crate::notify::first_correction_hint();
     }
 
+    /// Cycling replaces the active offer. Returning from the original starts a new fix.
+    pub fn record_suggestion(
+        &self,
+        from: &str,
+        to: String,
+        previous: Option<&str>,
+        details: String,
+    ) {
+        if let Some(previous) = previous {
+            if let Ok(mut history) = self.history.lock() {
+                if let Some(last) = history.front_mut().filter(|last| {
+                    !last.undone
+                        && last.kind == FixKind::Complete
+                        && last.from == from
+                        && last.to == previous
+                }) {
+                    self.live_log.correction(previous, &to, FixKind::Complete);
+                    last.to = to;
+                    last.details = details;
+                    return;
+                }
+            }
+        }
+        self.record_fix_with_details(from, &to, FixKind::Complete, details, None);
+    }
+
     /// A fix was taken back by the undo gesture, so it stops counting as one —
     /// and is marked in the history rather than dropped from it, since "it
     /// changed this and I put it back" is exactly what the user is looking for

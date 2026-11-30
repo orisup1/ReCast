@@ -65,8 +65,6 @@ impl<P: Platform> RetryContext<P> {
 }
 
 pub(super) enum Commit {
-    /// Cycling may change language without counting another corrected word.
-    Suggestion { layout: Language },
     Fix {
         from: String,
         to: String,
@@ -376,7 +374,6 @@ impl<P: Platform> Engine<P> {
                 deferred_layout, ..
             }) => *deferred_layout,
             Some(Commit::Undo { layout, .. }) => *layout,
-            Some(Commit::Suggestion { layout }) => Some(*layout),
             None => None,
         };
         if !P::prepare_injection(self, &plan, generation, target_layout) {
@@ -459,8 +456,21 @@ impl<P: Platform> Engine<P> {
             }) => {
                 if practice {
                     crate::practice::fixed(&self.control, &from, &to, kind);
-                }
-                if !practice {
+                } else if kind == FixKind::Complete {
+                    // Only an applied offer has a history entry to revise. A preview or
+                    // a page's original-text checkpoint leaves the next choice as a new fix.
+                    let previous = retry
+                        .as_ref()
+                        .and_then(|context| context.cycle.as_ref())
+                        .filter(|cycle| !cycle.preview)
+                        .and_then(|cycle| cycle.candidates.get(cycle.index));
+                    self.control.record_suggestion(
+                        &from,
+                        to,
+                        previous.map(String::as_str),
+                        details,
+                    );
+                } else {
                     let spelling_word = if kind == FixKind::Spelling
                         && matches!(rule, Some("spelling" | "split"))
                     {
@@ -473,10 +483,7 @@ impl<P: Platform> Engine<P> {
                     if let Some(rule) = rule {
                         crate::personal::record_rule(rule, false);
                     }
-                    if mode == crate::config::AppMode::Full
-                        && kind != FixKind::Complete
-                        && rule.is_some()
-                    {
+                    if mode == crate::config::AppMode::Full && rule.is_some() {
                         pending_learning = Some(PendingLearning {
                             from: Some(from),
                             record_pair: rule != Some("abbreviation"),
@@ -516,7 +523,7 @@ impl<P: Platform> Engine<P> {
                     }
                 }
             }
-            Some(Commit::Suggestion { .. }) | None => {}
+            None => {}
         }
 
         let mut st = self.lock();

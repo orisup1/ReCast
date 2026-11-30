@@ -1854,12 +1854,18 @@ fn explicit_requests_and_continued_typing_work_across_native_boundaries() {
         s.finish();
         assert_eq!(s.text(), *expected);
         assert_eq!(Simulated::current_layout(), Some(langs[index]));
+        assert_eq!(s.engine.control.fixed_count(), 1);
+        let history = s.engine.control.history();
+        assert_eq!(history[0].to, *expected);
+        assert!(!history[0].undone);
         if (index + 1) % crate::complete::MAX_CANDIDATES == 0 || index + 1 == candidates.len() {
             s.tap(Simulated::SHIFT_RIGHT);
             s.pending();
             s.finish();
             assert_eq!(s.text(), "abc");
             assert_eq!(Simulated::current_layout(), Some(Language::English));
+            assert_eq!(s.engine.control.fixed_count(), 0);
+            assert!(s.engine.control.history()[0].undone);
         }
     }
     s.tap(Simulated::SHIFT_RIGHT);
@@ -7570,6 +7576,8 @@ fn explicit_correction_is_separate_and_restores_original_text() {
             original,
             "switching gestures must preserve {original}"
         );
+        assert_eq!(session.engine.control.fixed_count(), 0);
+        assert_eq!(session.engine.control.history().len(), 1);
     }
     // Accepting a phrase honors the explicit choice instead of correcting its tail.
     crate::config::Config::update_live(|config| {
