@@ -309,28 +309,30 @@ fn suggestions_with(
     if !cfg.spell_enabled || word.len() > MAX_LEN || dict.contains(word) {
         return Vec::new();
     }
-    if let Some((stem, suffix)) = crate::dictionary::english_form(word) {
-        return suggestions_with(stem, dict, freq, context, cfg)
-            .into_iter()
-            .map(|stem| format!("{stem}{suffix}"))
-            .filter(|form| {
-                lexicon::apostrophe_form_rank(form, dict, freq)
-                    .is_some_and(|rank| rank <= cfg.spell_max_rank)
-            })
-            .collect();
-    }
+    let (word, suffix) = if let Some((stem, suffix)) = crate::dictionary::english_form(word) {
+        if dict.contains(stem) {
+            return Vec::new();
+        }
+        (stem, Some(suffix))
+    } else {
+        (word, None)
+    };
     let Some(budget) = budget_for(word, cfg.spell_min_len, cfg.spell_max_dist) else {
         return Vec::new();
     };
     let mut search = Search::new(word, budget, cfg.spell_max_rank.min(20_000));
     search.offers = Some(Vec::new());
     search.context = context;
+    search.completion_suffix = suffix.map(|suffix| (suffix, freq, cfg.spell_max_rank));
     search.run(word, dict, freq);
     search
         .offers
         .unwrap_or_default()
         .into_iter()
-        .map(|(_, _, word)| word)
+        .map(|(_, _, mut word)| {
+            word.push_str(suffix.unwrap_or_default());
+            word
+        })
         .collect()
 }
 
@@ -913,6 +915,8 @@ struct Search<'a> {
     best: Option<(f32, u32, u32, String)>,
     runner_up: Option<(f32, u32, u32, String)>,
     offers: Option<Vec<(f32, u32, String)>>,
+    /// Check the complete apostrophe form before it can take a suggestion slot.
+    completion_suffix: Option<(&'a str, Freq, u32)>,
     manual_offers: HashSet<String>,
     /// Only the dedicated correction gesture bypasses automatic rank gates.
     manual: bool,
@@ -931,6 +935,7 @@ impl<'a> Search<'a> {
             best: None,
             runner_up: None,
             offers: None,
+            completion_suffix: None,
             manual_offers: HashSet::new(),
             manual: false,
             context: None,
@@ -1068,7 +1073,14 @@ impl<'a> Search<'a> {
             return;
         }
         if let Some(offers) = &mut self.offers {
-            if en_dict.contains(cand) {
+            if en_dict.contains(cand)
+                && self
+                    .completion_suffix
+                    .is_none_or(|(suffix, freq, max_rank)| {
+                        lexicon::apostrophe_form_rank(&format!("{cand}{suffix}"), en_dict, freq)
+                            .is_some_and(|rank| rank <= max_rank)
+                    })
+            {
                 offers.push((candidate, rank, cand.to_owned()));
                 if self.manual {
                     // Full correction pages can contain hundreds of offers.
@@ -2279,6 +2291,34 @@ mod tests {
         config.spell_max_rank = 15_000;
         let permissive = suggestions_with("recieve's", d, f, None, &config);
         assert!(permissive.iter().any(|word| word == "receive's"));
+    }
+
+    #[test]
+    fn completion_checks_apostrophe_forms_before_limiting_offers() {
+        let d = dict(&["karap", "kafap", "kagap", "kayap", "kazap"]);
+        let f = freq(&[
+            ("karap", 1),
+            ("kafap", 2),
+            ("kagap", 3),
+            ("kayap", 4),
+            ("kazap", 300),
+            ("karaps", 10_000),
+            ("kafaps", 10_001),
+            ("kagaps", 10_002),
+            ("kayaps", 10_003),
+        ]);
+        let config = Config {
+            spell_max_rank: 1_000,
+            spell_max_dist: 1,
+            ..Config::default()
+        };
+        let stems = suggestions_with("katap", d, f, None, &config);
+        assert_eq!(stems.len(), crate::complete::MAX_CANDIDATES);
+        assert!(!stems.iter().any(|stem| stem == "kazap"));
+        assert_eq!(
+            suggestions_with("katap's", d, f, None, &config),
+            ["kazap's"]
+        );
     }
 
     #[test]

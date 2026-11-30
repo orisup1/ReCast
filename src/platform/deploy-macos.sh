@@ -83,23 +83,42 @@ $SUDO codesign --verify --deep --strict "$STAGED_BUNDLE"
 # TCC tracks the live process, so confirm the installed copy has exited before
 # replacing its bundle. Match the executable file even for relative launches.
 installed_processes() {
-    lsof -nPt -a -d txt "$@" -- "$DEST_EXECUTABLE" 2>/dev/null
+    [[ -e "$DEST_EXECUTABLE" ]] || return 0
+    local listing status=0
+    local pid_list=$'^[1-9][0-9]*(\n[1-9][0-9]*)*$'
+    listing=$(lsof -nPt -a -d txt "$@" -- "$DEST_EXECUTABLE" 2>&1) || status=$?
+    # lsof exits 1 for both an empty result and an inspection error.
+    if [[ $status -eq 1 && -z "$listing" ]]; then
+        return 0
+    fi
+    if [[ $status -ne 0 || ! $listing =~ $pid_list ]]; then
+        echo "Cannot check for running ReCast with lsof (exit $status)." >&2
+        if [[ -n "$listing" ]]; then
+            printf '%s\n' "$listing" >&2
+        fi
+        return 1
+    fi
+    printf '%s\n' "$listing"
 }
-if installed_processes >/dev/null; then
+pids=$(installed_processes)
+if [[ -n "$pids" ]]; then
     echo "==> Stopping the running ReCast"
     osascript -e 'on run argv' -e 'with timeout of 2 seconds' \
         -e 'tell application (item 1 of argv) to quit' \
         -e 'end timeout' -e 'end run' "$DEST_BUNDLE" >/dev/null 2>&1 || true
     sleep 1
-    if pids=$(installed_processes); then
+    pids=$(installed_processes)
+    if [[ -n "$pids" ]]; then
         while IFS= read -r pid; do
-            if installed_processes -p "$pid" >/dev/null; then
+            still_running=$(installed_processes -p "$pid")
+            if [[ -n "$still_running" ]]; then
                 kill "$pid" 2>/dev/null || true
             fi
         done <<< "$pids"
         sleep 1
     fi
-    if installed_processes >/dev/null; then
+    pids=$(installed_processes)
+    if [[ -n "$pids" ]]; then
         echo "ReCast is still running. Quit $DEST_BUNDLE before retrying." >&2
         exit 1
     fi

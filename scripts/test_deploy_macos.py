@@ -12,7 +12,7 @@ SCRIPT = Path(__file__).resolve().parents[1] / "src/platform/deploy-macos.sh"
 
 class MacDeployTest(unittest.TestCase):
     def test_app_upgrade_keeps_previous_bundle_on_failure(self):
-        for failure in ("ditto", "codesign", "running", "lsof-missing", "mv", ""):
+        for failure in ("ditto", "codesign", "running", "lsof-missing", "lsof-error", "mv", ""):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp).resolve()
                 install_dir = root / "Applications [Test]+"
@@ -42,6 +42,9 @@ class MacDeployTest(unittest.TestCase):
                     "make": '[ "$1" = -C ] && [ "$2" = "$EXPECTED_REPO_ROOT" ]',
                     "lsof": 'for arg; do path=$arg; done\n'
                             '[ "$path" = "$DEST_BUNDLE/Contents/MacOS/recast" ] || exit 1\n'
+                            'if [ "$FAILURE" = lsof-error ]; then\n'
+                            '  echo "lsof: could not inspect executable" >&2; exit 1\n'
+                            'fi\n'
                             '[ "$FAILURE" = running ] && [ "$5" = -- ] && echo 2147483647',
                     "osascript": "false",
                     "sleep": "true",
@@ -69,6 +72,8 @@ class MacDeployTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertEqual(result.returncode, bool(failure), result.stderr)
+                if failure == "lsof-error":
+                    self.assertIn("lsof: could not inspect executable", result.stderr)
                 self.assertEqual((existing_app / "old").exists(), bool(failure))
                 self.assertEqual(
                     existing_executable.read_bytes(), b"previous" if failure else b"candidate"

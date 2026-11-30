@@ -1077,6 +1077,28 @@ mod sway {
         recv(&mut stream)
     }
 
+    fn succeeded(reply: &serde_json::Value) -> bool {
+        reply.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    fn command_succeeded(reply: &str) -> bool {
+        serde_json::from_str::<Vec<serde_json::Value>>(reply)
+            .is_ok_and(|results| !results.is_empty() && results.iter().all(succeeded))
+    }
+
+    #[test]
+    fn command_success_requires_every_result_to_succeed() {
+        assert!(command_succeeded("[{\n \"success\" : true\n}]"));
+        for reply in [
+            r#"[{"success":true},{"success":false}]"#,
+            r#"[{"debug":{"success":true}}]"#,
+            r#"{"success":true}"#,
+            "[]",
+        ] {
+            assert!(!command_succeeded(reply), "{reply}");
+        }
+    }
+
     pub fn focused_target() -> Option<super::Focus> {
         fn focused(node: &serde_json::Value) -> Option<super::Focus> {
             if node.get("focused").and_then(|v| v.as_bool()) == Some(true) {
@@ -1101,21 +1123,43 @@ mod sway {
         focused(&tree)
     }
 
-    /// A connection of its own, subscribed to input events.
-    ///
-    /// It has to be a second connection: this one blocks forever waiting to be
-    /// told something, and the one `request` uses has a timeout because a
-    /// correction is waiting on it.
+    /// Use a separate connection for input events. Once subscribed, wait for
+    /// events with no idle timeout.
     pub fn subscribe() -> Option<super::Signals> {
-        let mut stream = UnixStream::connect(socket_path()?).ok()?;
+        let stream = UnixStream::connect(socket_path()?).ok()?;
+        Some(Box::new(subscribe_on(stream, IO_TIMEOUT)?))
+    }
+
+    fn subscribe_on(mut stream: UnixStream, timeout: Duration) -> Option<Events> {
+        stream.set_read_timeout(Some(timeout)).ok()?;
+        stream.set_write_timeout(Some(timeout)).ok()?;
         send(&mut stream, SUBSCRIBE, "[\"input\"]")?;
         // sway replies to the subscription itself before any event; reading it
         // here keeps the iterator's messages aligned with actual events.
-        let reply = recv(&mut stream)?;
-        if !reply.contains("\"success\": true") && !reply.contains("\"success\":true") {
+        let reply = serde_json::from_str(&recv(&mut stream)?).ok()?;
+        if !succeeded(&reply) {
             return None;
         }
-        Some(Box::new(Events { stream }))
+        // An idle event stream is healthy once its subscription is confirmed.
+        stream.set_read_timeout(None).ok()?;
+        Some(Events { stream })
+    }
+
+    #[test]
+    fn subscription_only_waits_indefinitely_after_acknowledgment() {
+        let (client, _silent_server) = UnixStream::pair().unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done.send(subscribe_on(client, Duration::from_millis(20)).is_none())
+                .unwrap();
+        });
+        assert!(wait.recv_timeout(Duration::from_secs(2)).unwrap());
+        worker.join().unwrap();
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        send(&mut server, SUBSCRIBE, r#"{"success" : true}"#).unwrap();
+        let events = subscribe_on(client, IO_TIMEOUT).unwrap();
+        assert_eq!(events.stream.read_timeout().unwrap(), None);
     }
 
     /// Input events, narrowed to the ones that are layout changes.
@@ -1275,7 +1319,7 @@ mod sway {
         ) else {
             return false;
         };
-        if !reply.contains("\"success\":true") && !reply.contains("\"success\": true") {
+        if !command_succeeded(&reply) {
             return false;
         }
         let gaps = crate::timing::injection();
@@ -1301,8 +1345,7 @@ mod sway {
             RUN_COMMAND,
             &format!("input type:keyboard xkb_switch_layout {index}"),
         );
-        // The reply is `[{"success": true}]`, or the same with a `parse_error`.
-        reply.is_some_and(|r| r.contains("\"success\": true") || r.contains("\"success\":true"))
+        reply.is_some_and(|reply| command_succeeded(&reply))
     }
 }
 
