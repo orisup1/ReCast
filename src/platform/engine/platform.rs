@@ -1,6 +1,6 @@
 //! Capture, focus, and injection contract implemented by each operating system.
 
-use super::{Engine, Plan, Typed};
+use super::{Engine, Injection, Plan, Typed};
 use crate::types::Language;
 use std::hash::Hash;
 use std::sync::Arc;
@@ -208,14 +208,12 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// terminator if there is one, and replay any keys the user got in
     /// meanwhile.
     ///
-    /// Returns those preserved keys, which the shared caller needs: keys typed
-    /// during a replacement have moved the cursor on, and undo erases backwards
-    /// from the cursor.
+    /// Report the preserved keys and whether the editor confirmed delivery.
     fn inject(
         engine: &Engine<Self>,
         plan: Plan<Self>,
         generation: u64,
-    ) -> Option<Vec<Typed<Self::Key>>>;
+    ) -> Option<Injection<Self::Key>>;
 
     /// A native reader is still dispatching a fetched batch of physical input.
     fn capture_pending(_injector: &Self::Injector) -> bool {

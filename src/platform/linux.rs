@@ -1,4 +1,4 @@
-use super::engine::{self, Engine, Plan, Platform};
+use super::engine::{self, Engine, Injection, Plan, Platform};
 use crate::dictionary::Dict;
 use crate::keymap::{
     english_char_to_evkey_shifted, evkey_to_english_char, evkey_to_english_char_shifted,
@@ -442,7 +442,11 @@ impl Platform for Linux {
         *crate::types::lock_forgiving(&engine.injector.route) = InjectionRoute::Keycodes { source };
         engine.replacement_valid(generation)
     }
-    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Vec<Typed>> {
+    fn inject(
+        engine: &Engine<Self>,
+        plan: Plan<Self>,
+        generation: u64,
+    ) -> Option<Injection<KeyCode>> {
         inject(engine, plan, generation)
     }
 }
@@ -1042,7 +1046,11 @@ fn emit_paced(
     Some(())
 }
 
-fn inject(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<Vec<Typed>> {
+fn inject(
+    engine: &Engine<Linux>,
+    plan: Plan<Linux>,
+    generation: u64,
+) -> Option<Injection<KeyCode>> {
     let verified = matches!(
         &*crate::types::lock_forgiving(&engine.injector.route),
         InjectionRoute::Native(_)
@@ -1085,7 +1093,11 @@ fn inject(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<
     None
 }
 
-fn inject_once(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<Vec<Typed>> {
+fn inject_once(
+    engine: &Engine<Linux>,
+    plan: Plan<Linux>,
+    generation: u64,
+) -> Option<Injection<KeyCode>> {
     use evdev::{EventType, InputEvent, KeyCode as KC, SynchronizationCode};
     let Plan {
         erase,
@@ -1138,7 +1150,7 @@ fn inject_once(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Op
             },
             || engine.injector.started.store(true, Ordering::Release),
         )?;
-        return Some(buffered);
+        return Some(Injection::Queued(buffered));
     }
     if let InjectionRoute::Native(target) = route {
         let buffered = engine.buffered();
@@ -1157,7 +1169,7 @@ fn inject_once(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Op
             "text": format!("{}{}{suffix}", retype.text, if terminator.is_some() { " " } else { "" }),
         }))?;
         match response["status"].as_str()? {
-            "applied" => return Some(buffered),
+            "applied" => return Some(Injection::Verified(buffered)),
             "unsupported" => {
                 engine.injector.started.store(false, Ordering::Release);
                 // Preparation deliberately skipped physical release waits.
@@ -1262,7 +1274,7 @@ fn inject_once(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Op
         },
     )?;
 
-    Some(buffered)
+    Some(Injection::Queued(buffered))
 }
 
 fn desktop_selection(value: serde_json::Value) -> Option<engine::Selection> {

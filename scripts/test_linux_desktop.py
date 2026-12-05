@@ -100,6 +100,7 @@ class SuffixTarget(Target):
         self.selected = None
 
     def caret(self): return self.position
+    def character_count(self): return len(self.value)
     def has_selection(self): return self.selected is not None
     def set_caret(self, position):
         self.position = position
@@ -115,6 +116,35 @@ class SuffixTarget(Target):
 
 
 class SuffixTests(unittest.TestCase):
+    def test_waits_for_trigger_space_at_the_original_caret(self):
+        for typed in [' ', 'x']:
+            target = SuffixTarget('left recieve right')
+            target.position = len('left recieve')
+            def publish(_delay):
+                caret = target.caret()
+                target.value = target.value[:caret] + typed + target.value[caret:]
+                target.position += 1
+            with patch('linux_desktop.time.sleep', side_effect=publish):
+                applied = replace_suffix(target, 'recieve ', 'receive ', lambda: True)
+            self.assertEqual(applied, typed == ' ')
+            word = 'receive' if applied else 'recieve'
+            self.assertEqual(target.value, 'left ' + word + typed + ' right')
+
+    def test_typing_after_delete_does_not_move_the_caret_back(self):
+        target = SuffixTarget('left recieve ')
+        delete = target.delete
+        def continue_typing(start, end):
+            delete(start, end)
+            target.value += 'x'
+            target.position += 1
+            return True
+        target.delete = continue_typing
+        with patch.object(target, 'set_caret', wraps=target.set_caret) as move:
+            self.assertFalse(replace_suffix(target, 'recieve ', 'receive ', lambda: True))
+            move.assert_not_called()
+        self.assertEqual(target.value, 'left receive x')
+        self.assertEqual(target.caret(), len(target.value))
+
     def test_spelling_and_undo_preserve_suffix_and_surroundings(self):
         for suffix in [' Next', '   next', ' שלום🙂', '']:
             target = SuffixTarget('left recieve' + suffix)

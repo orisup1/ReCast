@@ -231,6 +231,7 @@ pub struct AppState<P: Platform> {
     pub keys: WordBuffer<Typed<P::Key>>,
     pub is_replacing: bool,
     pub(super) replacement_generation: u64,
+    pub(super) capture_after_verified_write: bool,
     pub(super) selection_replacing: bool,
     pub buffered_keys: WordBuffer<Typed<P::Key>>,
     /// Physical keys currently held down. Tracked from press/release events so
@@ -316,6 +317,7 @@ impl<P: Platform> AppState<P> {
             keys: WordBuffer::new(),
             is_replacing: false,
             replacement_generation: 0,
+            capture_after_verified_write: false,
             selection_replacing: false,
             buffered_keys: WordBuffer::new(),
             held_keys: HashSet::new(),
@@ -523,6 +525,7 @@ impl<P: Platform> Replaceable for AppState<P> {
     fn set_replacing(&mut self, replacing: bool) {
         self.is_replacing = replacing;
         if !replacing {
+            self.capture_after_verified_write = false;
             self.selection_replacing = false;
             P::injection_finished();
         }

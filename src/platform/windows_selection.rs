@@ -101,6 +101,47 @@ fn edit_text(focus: usize) -> Option<Vec<u16>> {
     Some(text)
 }
 
+fn space_inserted(before: &[u16], after: &[u16], caret: usize) -> bool {
+    let Some((left, right)) = before.split_at_checked(caret) else {
+        return false;
+    };
+    after.get(..caret) == Some(left)
+        && after.get(caret) == Some(&u16::from(b' '))
+        && after.get(caret + 1..) == Some(right)
+}
+
+fn wait_for_trigger_space(
+    focus: usize,
+    caret: usize,
+    text: &[u16],
+    valid: &impl Fn() -> bool,
+) -> Option<Vec<u16>> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    while valid() && writable(focus) {
+        let (start, end) = selection_offsets(focus)?;
+        if start != end {
+            return None;
+        }
+        let position = start as usize;
+        let updated = edit_text(focus)?;
+        if position == caret + 1 && space_inserted(text, &updated, caret) {
+            return Some(updated);
+        }
+        if position != caret
+            || updated != text
+            || !crate::timing::pause_for_poll(
+                started,
+                crate::timing::TRIGGER_SPACE_WAIT,
+                Duration::from_millis(1),
+            )
+        {
+            return None;
+        }
+    }
+    None
+}
+
 /// Replace the exact `expected` suffix standing immediately before the
 /// caret, preserving everything before and after it.
 ///
@@ -132,16 +173,27 @@ pub(super) fn replace_expected_suffix(
         // A selection is not ours to collapse.
         return None;
     }
-    let caret = start as usize;
-    let text = edit_text(focus)?;
-    let begin = suffix_start(&text, caret, &units)?;
+    let mut caret = start as usize;
+    let mut text = edit_text(focus)?;
+    let begin = if let Some(begin) = suffix_start(&text, caret, &units) {
+        begin
+    } else {
+        let (&last, word) = units.split_last()?;
+        if last != u16::from(b' ') || word.is_empty() {
+            return None;
+        }
+        let begin = suffix_start(&text, caret, word)?;
+        text = wait_for_trigger_space(focus, caret, &text, &valid)?;
+        caret += 1;
+        begin
+    };
     let replacement_len = replacement_wide.len() - 1;
     let new_caret = begin + replacement_len;
     if text.len() - units.len() + replacement_len > MAX_SELECTION_BYTES {
         return None;
     }
     if (caret < text.len() && unsafe { IsWindowUnicode(focus as _) } == 0)
-        || selection_offsets(focus)? != (start, end)
+        || selection_offsets(focus)? != (caret as u32, caret as u32)
         || !valid()
     {
         return None;
@@ -285,6 +337,22 @@ mod tests {
         let lines = wide("left\r\nשלום right");
         assert_eq!(suffix_start(&lines, 10, &wide("שלום")), None);
         assert_eq!(suffix_start(&lines, lines.len(), &wide("right")), Some(11));
+    }
+
+    #[test]
+    fn trigger_space_must_be_the_only_change_at_the_original_caret() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let before = wide("🙂 recieve right");
+        let caret = wide("🙂 recieve").len();
+        assert!(space_inserted(&before, &wide("🙂 recieve  right"), caret));
+        for changed in [
+            "🙂 recieve right",
+            "🙂 receivex right",
+            "🙂 receive  right",
+            "🙂 recieve  next",
+        ] {
+            assert!(!space_inserted(&before, &wide(changed), caret), "{changed}");
+        }
     }
 
     #[test]

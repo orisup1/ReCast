@@ -113,6 +113,14 @@ pub struct Plan<P: Platform> {
     pub verify: Option<Language>,
 }
 
+pub enum Injection<K> {
+    /// The editor confirmed the expected replacement and caret.
+    Verified(Vec<Typed<K>>),
+    /// The platform queued events whose final delivery could not be confirmed.
+    #[cfg(any(test, not(target_os = "macos")))]
+    Queued(Vec<Typed<K>>),
+}
+
 impl<P: Platform> Plan<P> {
     /// Only a verified native edit can preserve letters across a layout change.
     pub fn preserves_buffered_layout(
@@ -548,7 +556,7 @@ impl<P: Platform> Engine<P> {
         let check_kept_word = automatic
             || (plan.verify.is_some()
                 && matches!(&commit, Some(Commit::Undo { layout: None, .. })));
-        let Some(buffered) = P::inject(self, plan, generation) else {
+        let Some(injected) = P::inject(self, plan, generation) else {
             if !P::injection_started(&self.injector) {
                 self.restore_unedited_layout(generation, previous_layout, target_layout);
                 self.abort_before_injection(generation, retry, layout_stayed, gate);
@@ -560,22 +568,25 @@ impl<P: Platform> Engine<P> {
             }
             return;
         };
-        let replay_context = (!verified_layout_undo
-            && buffered.iter().any(|typed| P::is_terminator(typed.key))
-            && ((check_kept_word && !keep.is_empty())
-                || buffered.iter().any(|typed| !P::is_terminator(typed.key))))
-        .then(|| (P::focus().map(Arc::new), P::current_layout()));
+        let (mut buffered, may_extend) = match injected {
+            Injection::Verified(keys) => (keys, layout_stayed),
+            #[cfg(any(test, not(target_os = "macos")))]
+            Injection::Queued(keys) => (keys, false),
+        };
         let (practice, mode) = {
             let mut st = self.lock();
             if st.generation != generation {
                 return;
             }
-            if st.buffered_keys.len() != buffered.len() {
+            if &st.buffered_keys[..] != buffered.as_slice() {
                 // Input arriving after the native replay snapshot moves the
                 // cursor beyond our undo payload. Never restore stale text state.
                 st.invalidate_text();
                 return;
             }
+            // The editor has confirmed delivery. Keep accounting for physical
+            // typing while history and learning records are still being written.
+            st.capture_after_verified_write = may_extend;
             if st.generation == generation {
                 if let Some(retry) = &retry {
                     if retry.finish_completion_on_commit {
@@ -671,10 +682,37 @@ impl<P: Platform> Engine<P> {
         }
 
         let mut st = self.lock();
-        if st.generation == generation && st.buffered_keys.len() != buffered.len() {
-            // Bookkeeping above can block while physical input keeps arriving.
-            // The replay snapshot must still describe the cursor at commit time.
-            st.invalidate_text();
+        let replay_context = if st.generation == generation
+            && !verified_layout_undo
+            && st
+                .buffered_keys
+                .iter()
+                .any(|typed| P::is_terminator(typed.key))
+            && ((check_kept_word && !keep.is_empty())
+                || st
+                    .buffered_keys
+                    .iter()
+                    .any(|typed| !P::is_terminator(typed.key)))
+        {
+            drop(st);
+            let context = (P::focus().map(Arc::new), P::current_layout());
+            st = self.lock();
+            Some(context)
+        } else {
+            None
+        };
+        if st.generation == generation && &st.buffered_keys[..] != buffered.as_slice() {
+            if may_extend
+                && st.buffered_keys.starts_with(&buffered)
+                && replay_context.as_ref().is_none_or(|(focus, layout)| {
+                    st.focus.as_ref() == focus.as_deref() && *layout == previous_layout
+                })
+            {
+                // These keys arrived after native confirmation, while bookkeeping ran.
+                buffered.extend_from_slice(&st.buffered_keys[buffered.len()..]);
+            } else {
+                st.invalidate_text();
+            }
         }
         if st.generation == generation {
             if st

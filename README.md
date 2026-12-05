@@ -343,7 +343,8 @@ prefer verified replacement when supported, preserving surrounding text.
 On macOS, controls with a verified selection can receive replacement text as
 keyboard input. Native undo grouping and formatting depend on the host application.
 Verified correction and undo preserve text typed while their worker is waiting
-to edit. Undo uses the captured source layout to keep that text verbatim even
+to edit. Typing that arrives after native confirmation also stays tracked while
+ReCast records the correction. Undo uses the captured source layout to keep that text verbatim even
 when restoring another keyboard layout. A tracked trailing Space lets the next
 word correct normally without an extra warmup Space.
 During the destructive part of a macOS rewrite, keyboard events and mouse button

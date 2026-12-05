@@ -61,10 +61,35 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
     range and caret again before deleting. An interrupted transaction must never
     fall back to blind key replay, even if it reports failure.
     """
+    if not expected or not replacement or not valid() or target.has_selection():
+        return False
     caret = target.caret()
+    count = target.character_count()
+    if not 0 <= caret <= count:
+        return False
     start = caret - len(expected)
-    if (not expected or not replacement or start < 0 or target.has_selection()
-            or not valid() or target.text(start, caret) != expected):
+    if start < 0 or target.text(start, caret) != expected:
+        # Capture can run before the app publishes the trigger Space. Keep
+        # the original anchor and wait only for one insertion at that caret.
+        start += 1
+        if (not expected.endswith(' ') or len(expected) <= 1 or start < 0
+                or target.text(start, caret) != expected[:-1]):
+            return False
+        deadline = time.monotonic() + 0.012
+        while time.monotonic() < deadline and valid() and not target.has_selection():
+            position = target.caret()
+            current_count = target.character_count()
+            if position == caret + 1 and current_count == count + 1:
+                if target.text(start, position) != expected:
+                    return False
+                caret, count = position, current_count
+                break
+            if position != caret or current_count != count:
+                return False
+            time.sleep(0.001)
+        else:
+            return False
+    if target.character_count() != count:
         return False
     if target.caret() != caret or target.has_selection() or not valid():
         return False
@@ -88,7 +113,19 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
         if range_matches(target, start, replacement + expected, valid):
             target.delete(start, start + inserted)
         return False
-    return valid() and target.set_caret(start + inserted)
+    end = start + inserted
+    if not valid() or target.text(start, end) != replacement or target.has_selection():
+        return False
+    position = target.caret()
+    if position == end:
+        return valid()
+    # Some providers don't move the caret on deletion. Only repair a
+    # known provider position in a document whose size still matches.
+    if (position not in (caret, caret + inserted)
+            or target.character_count() != count + inserted - len(expected)
+            or not valid() or not target.set_caret(end)):
+        return False
+    return target.caret() == end and not target.has_selection() and valid()
 
 
 def children_before(parent, deadline, limit=None):
@@ -191,6 +228,9 @@ def main():
 
         def caret(self):
             return self.reader.get_caret_offset()
+
+        def character_count(self):
+            return self.reader.get_character_count()
 
         def set_caret(self, offset):
             return self.reader.set_caret_offset(offset)

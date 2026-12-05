@@ -1,8 +1,8 @@
 //! Every delay the correction path takes, in one place.
 //!
-//! Correction delivery differs by backend. Windows submits one `SendInput`
-//! transaction. macOS prefers native range edits. Its keyboard fallback confirms
-//! every Backspace before inserting Unicode text, then verifies text and caret.
+//! Windows prefers native Edit and RichEdit replacements, with one `SendInput`
+//! transaction for keyboard fallback. macOS selects a verified native range before
+//! writing through accessibility or inserting Unicode text.
 //! Linux prefers verified
 //! AT-SPI edits, then optional compositor input, then bounded `uinput` writes.
 //!
@@ -15,6 +15,10 @@
 //! fallback safety limits is not a substitute for avoiding unnecessary waits.
 
 use std::time::{Duration, Instant};
+
+/// Let an editor publish a captured Space when its preceding text still matches.
+#[cfg(target_os = "windows")]
+pub const TRIGGER_SPACE_WAIT: Duration = Duration::from_millis(12);
 
 /// The timing policy for injecting a correction.
 ///

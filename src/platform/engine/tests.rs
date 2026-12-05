@@ -267,11 +267,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn injection_started(_: &Screen) -> bool {
         EDIT_STARTED.load(Ordering::SeqCst)
     }
-    fn inject(
-        engine: &Engine<Self>,
-        plan: Plan<Self>,
-        generation: u64,
-    ) -> Option<Vec<Typed<char>>> {
+    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<char>> {
         INJECT_CALLS.fetch_add(1, Ordering::SeqCst);
         if !EDIT_STARTED.load(Ordering::SeqCst) {
             return None;
@@ -329,7 +325,11 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
             gate.ready.send(()).unwrap();
             gate.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
         }
-        Some(buffered)
+        Some(if VERIFY {
+            Injection::Verified(buffered)
+        } else {
+            Injection::Queued(buffered)
+        })
     }
 }
 
@@ -1202,14 +1202,14 @@ fn command_modifiers_cancel_pending_keycode_replacement() {
 }
 
 #[test]
-fn input_during_commit_bookkeeping_invalidates_snapshot() {
+fn input_during_commit_bookkeeping_preserves_verified_continuations() {
     // Engine simulations share configuration and focus with other tests.
     const CHILD: &str = "RECAST_COMMIT_INPUT_TEST";
     if std::env::var_os(CHILD).is_none() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "platform::engine::tests::input_during_commit_bookkeeping_invalidates_snapshot",
+                "platform::engine::tests::input_during_commit_bookkeeping_preserves_verified_continuations",
             ])
             .env(CHILD, "1")
             .output()
@@ -1223,35 +1223,55 @@ fn input_during_commit_bookkeeping_invalidates_snapshot() {
         return;
     }
 
-    let s = Session::new();
-    s.type_text("recieve ");
-    s.pending();
-    let history = s.engine.control.lock_history_for_test();
-    s.proceed.send(()).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while s.engine.control.fixed_count() == 0 {
-        assert!(
-            Instant::now() < deadline,
-            "correction did not reach bookkeeping"
-        );
-        thread::yield_now();
+    fn type_during_bookkeeping<const VERIFY: bool>(
+        suffix: &str,
+    ) -> SessionWithPolicy<true, VERIFY> {
+        let s = SessionWithPolicy::<true, VERIFY>::new();
+        s.type_text("recieve ");
+        s.pending();
+        let history = s.engine.control.lock_history_for_test();
+        s.proceed.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while s.engine.control.fixed_count() == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "correction did not reach bookkeeping"
+            );
+            thread::yield_now();
+        }
+        s.engine.injector.injecting.store(true, Ordering::SeqCst);
+        s.type_text(suffix);
+        drop(history);
+        s
     }
-    // The worker accepted its replay snapshot before blocking on history.
-    s.type_text("x");
-    drop(history);
-    s.idle();
-    assert_eq!(s.text(), "receive x");
-    assert!(s.engine.lock().no_fix);
-    assert!(s.engine.lock().last_action.is_none());
-    assert_eq!(s.engine.control.fixed_count(), 1);
-    s.undo();
-    assert!(s.ready.try_recv().is_err());
-    assert_eq!(s.text(), "receive x");
 
-    s.type_text(" recieve ");
-    s.pending();
-    s.finish();
-    assert_eq!(s.text(), "receive x receive ");
+    let partial = type_during_bookkeeping::<true>("keyboa");
+    partial.idle();
+    assert_eq!(partial.text(), "receive keyboa");
+    partial.undo();
+    partial.pending();
+    partial.finish();
+    assert_eq!(partial.text(), "recieve keyboa");
+    partial.type_text("d ");
+    partial.pending();
+    partial.finish();
+    assert_eq!(partial.text(), "recieve keyboard ");
+    crate::complete::unlist("recieve");
+
+    let finished = type_during_bookkeeping::<true>("keyboad ");
+    finished.pending();
+    finished.finish();
+    assert_eq!(finished.text(), "receive keyboard ");
+    assert_eq!(finished.engine.control.fixed_count(), 2);
+
+    // A queued keystroke batch does not prove the order of later input at the editor.
+    let queued = type_during_bookkeeping::<false>("x");
+    queued.idle();
+    assert_eq!(queued.text(), "receive x");
+    assert!(queued.engine.lock().no_fix);
+    assert!(queued.engine.lock().last_action.is_none());
+    queued.undo();
+    assert!(queued.ready.try_recv().is_err());
 }
 
 #[test]

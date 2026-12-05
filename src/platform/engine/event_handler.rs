@@ -360,8 +360,9 @@ impl<P: Platform> Engine<P> {
 
         // Cancel before any OS query: the worker must see a shortcut/deletion
         // immediately, even while the compositor is slow to answer focus.
-        let during_injection = P::injecting_flag(&self.injector)
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+        let during_injection = !st.capture_after_verified_write
+            && P::injecting_flag(&self.injector)
+                .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
         if key == P::BACKSPACE {
             if during_injection || st.captures_replacement() || chorded_shortcut {
                 st.invalidate_text();

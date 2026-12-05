@@ -1,4 +1,4 @@
-use super::engine::{self, Engine, Plan, Platform};
+use super::engine::{self, Engine, Injection, Plan, Platform};
 use super::textkeys;
 use crate::dictionary::Dict;
 use crate::types::{AppControl, Language};
@@ -198,7 +198,7 @@ impl Platform for Mac {
             empty
         }
     }
-    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Vec<Typed>> {
+    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<Key>> {
         inject(engine, plan, generation)
     }
 }
@@ -1334,7 +1334,7 @@ fn post_events(events: &[DeferredEvent]) {
     }
 }
 
-fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Vec<Typed>> {
+fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Injection<Key>> {
     let Plan {
         expected,
         erase,
@@ -1360,7 +1360,7 @@ fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Vec<
         replace_expected_suffix(engine, &focus, &expected, &replacement, generation)?;
     }
 
-    Some(buf)
+    Some(Injection::Verified(buf))
 }
 
 /// An owned accessibility element; identity is compared with CFEqual, never by

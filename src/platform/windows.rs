@@ -1,4 +1,4 @@
-use super::engine::{self, Engine, Plan, Platform};
+use super::engine::{self, Engine, Injection, Plan, Platform};
 use super::textkeys;
 use crate::dictionary::Dict;
 use crate::types::{AppControl, Language};
@@ -167,7 +167,7 @@ impl Platform for Windows {
                 .map(str::to_string)
         }
     }
-    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Vec<Typed>> {
+    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<Key>> {
         inject(engine, plan, generation)
     }
 }
@@ -611,7 +611,11 @@ fn send(inputs: &mut [INPUT]) -> Option<()> {
     (sent as usize == inputs.len()).then_some(())
 }
 
-fn inject(engine: &Engine<Windows>, plan: Plan<Windows>, generation: u64) -> Option<Vec<Typed>> {
+fn inject(
+    engine: &Engine<Windows>,
+    plan: Plan<Windows>,
+    generation: u64,
+) -> Option<Injection<Key>> {
     let focus = engine.replacement_focus(generation).flatten()?;
     let source = *crate::types::lock_forgiving(&engine.injector.source_layout);
     let mut buffered = engine.buffered();
@@ -643,7 +647,7 @@ fn inject(engine: &Engine<Windows>, plan: Plan<Windows>, generation: u64) -> Opt
             )
             .is_some()
             {
-                return Some(buffered);
+                return Some(Injection::Verified(buffered));
             }
             if Windows::injection_started(&engine.injector) {
                 return None;
@@ -679,7 +683,7 @@ fn inject(engine: &Engine<Windows>, plan: Plan<Windows>, generation: u64) -> Opt
     send(&mut inputs)?;
 
     crate::timing::pause(crate::timing::injection().settle);
-    Some(buffered)
+    Some(Injection::Queued(buffered))
 }
 
 fn replacement_inputs(
