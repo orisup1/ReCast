@@ -1043,6 +1043,10 @@ fn emit_paced(
 }
 
 fn inject(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<Vec<Typed>> {
+    let verified = matches!(
+        &*crate::types::lock_forgiving(&engine.injector.route),
+        InjectionRoute::Native(_)
+    );
     let mut buffered_len = 0;
     for _ in 0..3 {
         let attempt = Plan {
@@ -1063,18 +1067,20 @@ fn inject(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<
         }
         let buffered = engine.buffered();
         if buffered.len() <= buffered_len
-            || buffered
-                .iter()
-                .any(|typed| !Linux::is_terminator(typed.key) || Linux::is_line_break(typed.key))
+            || (!verified
+                && buffered.iter().any(|typed| {
+                    !Linux::is_terminator(typed.key) || Linux::is_line_break(typed.key)
+                }))
         {
             return None;
         }
-        // A queued Space can arrive between snapshot and the first write.
-        // Nothing was erased, so include the enlarged, layout-independent
-        // suffix and retry. Never retry after a potentially destructive call.
+        // Capture can advance before the first write. Native edits can retry
+        // with an exact longer suffix, while keycode routes can only retry spaces.
         buffered_len = buffered.len();
-        let keys: Vec<_> = buffered.iter().map(|typed| typed.key).collect();
-        engine.wait_for_release(&keys, crate::timing::injection().held_release_timeout);
+        if !verified {
+            let keys: Vec<_> = buffered.iter().map(|typed| typed.key).collect();
+            engine.wait_for_release(&keys, crate::timing::injection().held_release_timeout);
+        }
     }
     None
 }
@@ -1138,7 +1144,10 @@ fn inject_once(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Op
         let buffered = engine.buffered();
         let source = verify.or_else(Linux::current_layout)?;
         let suffix = engine::reading::<Linux>(&buffered, source);
-        if !engine.replacement_valid(generation) || engine.buffered().len() != buffered.len() {
+        if !engine.replacement_valid(generation)
+            || Linux::capture_pending(&engine.injector)
+            || engine.buffered().len() != buffered.len()
+        {
             return None;
         }
         engine.injector.started.store(true, Ordering::Release);

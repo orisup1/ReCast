@@ -88,6 +88,9 @@ impl<P: Platform> Engine<P> {
             _ => None,
         };
         if let Some((lang, required)) = switch {
+            if !self.replacement_valid(generation) {
+                return false;
+            }
             let outcome = P::switch_layout_to(lang);
             if outcome.ready() {
                 let mut st = self.lock();

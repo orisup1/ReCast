@@ -5008,6 +5008,9 @@ fn replacement_replay_does_not_recover_unknown_or_overlong_fragments() {
         s.pending();
         s.finish();
         s.type_text("next");
+        // An exact undo suffix does not establish that the current word began
+        // with the keys we captured.
+        s.engine.lock().no_fix = true;
         s.undo();
         s.pending();
         s.type_text(suffix);
@@ -5542,6 +5545,50 @@ fn automatic_search_cancels_unsafe_suffixes_and_preserves_finished_words() {
     assert_eq!(s.text(), "recieve next!");
     assert_eq!(s.engine.control.fixed_count(), 0);
 
+    let wrong_hebrew = crate::keymap::convert_selection("keyboard");
+    for (layout, original, corrected, next, gate) in [
+        (0, "akuo", "שלום", "keyboad", &CHECK_GATE),
+        (0, "akuo", "שלום", "keyboad", &PREPARE_GATE),
+        (1, wrong_hebrew.as_str(), "keyboard", "תודדה", &CHECK_GATE),
+        (1, wrong_hebrew.as_str(), "keyboard", "תודדה", &PREPARE_GATE),
+    ] {
+        SIMULATED_LAYOUT.store(layout, Ordering::SeqCst);
+        let s = Session::new();
+        let (ready, reached) = mpsc::sync_channel(0);
+        let (proceed, resume) = mpsc::channel();
+        *gate.lock().unwrap() = Some(FocusGate {
+            ready,
+            proceed: resume,
+        });
+        let original_keys = if layout == 0 { "akuo" } else { "keyboard" };
+        s.type_while_checking(&format!("{original_keys} "));
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        let physical_next = if layout == 0 {
+            next.to_owned()
+        } else {
+            crate::keymap::convert_selection(next)
+        };
+        s.type_while_checking(&physical_next);
+        proceed.send(()).unwrap();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), format!("{corrected} {next}"));
+        assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), layout);
+
+        s.undo();
+        s.pending();
+        // Finish the next word while undo is still landing.
+        s.type_while_checking(" ");
+        s.proceed.send(()).unwrap();
+        s.pending();
+        s.finish();
+        let corrected_next = if layout == 0 { "keyboard" } else { "תודה" };
+        assert_eq!(s.text(), format!("{original} {corrected_next} "));
+        assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), layout);
+        crate::complete::unlist(original);
+    }
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+
     for (lang, typo, newer) in [
         (Language::English, "recieve", "another"),
         (Language::Hebrew, "תודדה", "מילים"),
@@ -5991,16 +6038,19 @@ fn typing_correction_undo_and_interrupted_replacements() {
     s.pending();
     s.finish();
     assert_eq!(s.text(), "receive ");
-    s.type_text("  x");
+    s.type_text("  key");
     let text = s.text();
-    assert_eq!(text, "receive   x");
+    assert_eq!(text, "receive   key");
     s.undo();
     s.pending();
     s.finish();
-    assert_eq!(s.text(), "recieve   x");
-    assert!(s.engine.lock().keys.is_empty());
-    s.type_text("y ");
-    assert_eq!(s.text(), "recieve   xy ");
+    assert_eq!(s.text(), "recieve   key");
+    assert_eq!(
+        reading::<Simulated>(&s.engine.lock().keys, Language::English),
+        "key"
+    );
+    s.type_text("board ");
+    assert_eq!(s.text(), "recieve   keyboard ");
     assert!(s.ready.try_recv().is_err());
     assert!(!s.engine.lock().is_replacing);
     assert!(!matches!(
@@ -6542,12 +6592,11 @@ fn typing_correction_undo_and_interrupted_replacements() {
     *lock_forgiving(&s.engine.control.excluded_apps) = vec!["secret.exe".into()];
     s.type_text("recieve ");
     s.pending();
-    // With exclusions active, new typing cancels pending work immediately
-    // instead of delaying buffered-key accounting behind an app query.
+    // An exclusion for a different app doesn't disrupt continued typing.
     s.type_text("x");
     s.finish();
-    assert_eq!(s.text(), "recieve x");
-    assert_eq!(s.engine.control.fixed_count(), 0);
+    assert_eq!(s.text(), "receive x");
+    assert_eq!(s.engine.control.fixed_count(), 1);
 
     // Temporary app pause cancels pending injection and blocks all capture.
     let s = Session::new();
@@ -8190,7 +8239,15 @@ fn failed_preparation_keeps_queued_words_moving() {
         return;
     }
     for cancel in [
-        "none", "click", "enter", "focus", "secure", "disabled", "excluded",
+        "none",
+        "click",
+        "enter",
+        "click-complete",
+        "enter-convert",
+        "focus",
+        "secure",
+        "disabled",
+        "excluded",
     ] {
         let s = Session::new();
         let (search_ready, search_reached) = mpsc::sync_channel(0);
@@ -8217,8 +8274,8 @@ fn failed_preparation_keeps_queued_words_moving() {
         assert_eq!(s.engine.lock().word_checks.len(), 1);
         assert_eq!(s.text(), "recieve keyboad ");
         match cancel {
-            "click" => s.engine.mouse_click(),
-            "enter" => s.type_while_checking("\n"),
+            "click" | "click-complete" => s.engine.mouse_click(),
+            "enter" | "enter-convert" => s.type_while_checking("\n"),
             "focus" => FOCUS.store(2, Ordering::SeqCst),
             "secure" => INPUT_ALLOWED.store(false, Ordering::SeqCst),
             "disabled" => {
@@ -8227,6 +8284,32 @@ fn failed_preparation_keeps_queued_words_moving() {
             "excluded" => *lock_forgiving(&s.engine.control.excluded_apps) = vec!["editor".into()],
             _ => {}
         }
+        if matches!(cancel, "click" | "enter") {
+            FOCUS.store(2, Ordering::SeqCst);
+            s.type_while_checking("keyboad ");
+            let st = s.engine.lock();
+            assert!(st.is_replacing, "{cancel}");
+            assert_eq!(st.word_checks.len(), 1, "{cancel}");
+        }
+        let explicit_edit = match cancel {
+            "click-complete" => {
+                FOCUS.store(2, Ordering::SeqCst);
+                s.type_while_checking("keyb");
+                s.tap(Simulated::SHIFT_RIGHT);
+                assert_eq!(s.engine.lock().pending_suggestion, Some(false));
+                Some(("keyb", "keyboard"))
+            }
+            "enter-convert" => {
+                FOCUS.store(2, Ordering::SeqCst);
+                ALLOW_LAYOUT_SWITCH.store(true, Ordering::SeqCst);
+                s.type_while_checking("akuo");
+                s.tap(Simulated::CTRL_LEFT);
+                s.tap(Simulated::CTRL_LEFT);
+                assert!(s.engine.lock().pending_conversion);
+                Some(("akuo", "שלום"))
+            }
+            _ => None,
+        };
         let expected = s.text();
         PREPARE_ALLOWED.store(true, Ordering::SeqCst);
         prepare_proceed.send(()).unwrap();
@@ -8241,6 +8324,19 @@ fn failed_preparation_keeps_queued_words_moving() {
             s.finish();
             assert_eq!(s.text(), "recieve keyboad ");
             crate::complete::unlist("keyboad");
+        } else if matches!(cancel, "click" | "enter") {
+            s.pending();
+            s.finish();
+            s.checks_ready();
+            let prefix = expected.strip_suffix("keyboad ").unwrap();
+            assert_eq!(s.text(), format!("{prefix}keyboard "), "{cancel}");
+            assert_eq!(s.engine.control.fixed_count(), 1, "{cancel}");
+        } else if let Some((from, to)) = explicit_edit {
+            s.pending();
+            s.finish();
+            let prefix = expected.strip_suffix(from).unwrap();
+            assert_eq!(s.text(), format!("{prefix}{to}"), "{cancel}");
+            assert_eq!(s.engine.control.fixed_count(), 1, "{cancel}");
         } else {
             s.idle();
             s.checks_ready();
@@ -8249,6 +8345,8 @@ fn failed_preparation_keeps_queued_words_moving() {
             assert_eq!(s.engine.control.fixed_count(), 0, "{cancel}");
         }
         FOCUS.store(1, Ordering::SeqCst);
+        SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+        ALLOW_LAYOUT_SWITCH.store(false, Ordering::SeqCst);
         INPUT_ALLOWED.store(true, Ordering::SeqCst);
     }
 }

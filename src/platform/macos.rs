@@ -640,22 +640,45 @@ fn replay_context(events: impl Iterator<Item = (u32, Key, u64)>) -> ReplayContex
     }
 }
 
+fn replay_capture_start(
+    events: impl ExactSizeIterator<Item = (u32, Key, u64)> + DoubleEndedIterator + Clone,
+) -> Option<usize> {
+    if replay_context(events.clone()) != ReplayContext::Unknown {
+        return Some(0);
+    }
+    // An edit or submission can leave a later, independent word in the same batch.
+    let boundary = events.clone().rposition(|(kind, key, flags)| match kind {
+        KCG_EVENT_LEFT_MOUSE_UP | KCG_EVENT_RIGHT_MOUSE_UP | KCG_EVENT_OTHER_MOUSE_UP => true,
+        KCG_EVENT_KEY_DOWN => Mac::is_line_break(key) && flags & SHORTCUT_FLAGS == 0,
+        _ => false,
+    })?;
+    (replay_context(events.skip(boundary + 1)) != ReplayContext::Unknown).then_some(boundary)
+}
+
 unsafe fn replay_deferred(
     ctx: &Arc<Engine<Mac>>,
     proxy: CGEventTapProxy,
     events: Vec<DeferredEvent>,
 ) {
-    let context = replay_context(events.iter().map(|event| {
+    let capture_start = replay_capture_start(events.iter().map(|event| {
         let key = key_from_code(
             CGEventGetIntegerValueField(event.event, KCG_KEYBOARD_EVENT_KEYCODE) as u16,
         );
         (event.kind, key, CGEventGetFlags(event.event))
     }));
-    if context == ReplayContext::Unknown {
+    if capture_start != Some(0) {
         ctx.forget_everything();
     }
-    for event in events {
-        if context != ReplayContext::Unknown {
+    for (index, event) in events.into_iter().enumerate() {
+        if capture_start.is_some_and(|start| index >= start) {
+            if capture_start == Some(index)
+                && matches!(
+                    event.kind,
+                    KCG_EVENT_LEFT_MOUSE_UP | KCG_EVENT_RIGHT_MOUSE_UP | KCG_EVENT_OTHER_MOUSE_UP
+                )
+            {
+                ctx.mouse_click();
+            }
             capture_event(ctx, event.kind, event.event);
         } else {
             let key = key_from_code(CGEventGetIntegerValueField(
@@ -1881,6 +1904,38 @@ mod setup_tests {
         assert_eq!(
             crate::types::lock_forgiving(&engine.state).last_action_tap,
             Some(second)
+        );
+    }
+
+    #[test]
+    fn deferred_typing_resumes_after_a_click_or_submission() {
+        let letter = (KCG_EVENT_KEY_DOWN, Key::KeyA, 0);
+        let space = (KCG_EVENT_KEY_DOWN, Key::Space, 0);
+        let paste = (KCG_EVENT_KEY_DOWN, Key::KeyV, 0x0010_0000);
+        assert_eq!(replay_capture_start([letter, space].into_iter()), Some(0));
+        for boundary in [
+            (KCG_EVENT_LEFT_MOUSE_UP, Key::KeyA, 0),
+            (KCG_EVENT_KEY_DOWN, Key::Return, 0),
+        ] {
+            assert_eq!(
+                replay_capture_start([paste, boundary, letter, space, letter].into_iter()),
+                Some(1)
+            );
+            assert_eq!(
+                replay_capture_start([letter, boundary, paste, letter].into_iter()),
+                None
+            );
+        }
+        assert_eq!(
+            replay_capture_start(
+                [
+                    paste,
+                    (KCG_EVENT_KEY_DOWN, Key::Return, 0x0010_0000),
+                    letter
+                ]
+                .into_iter()
+            ),
+            None
         );
     }
 

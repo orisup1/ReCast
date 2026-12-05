@@ -58,6 +58,9 @@ pub trait Platform: Sized + Send + Sync + 'static {
     fn input_allowed() -> bool {
         true
     }
+    fn input_allowed_in(_focus: Option<&Self::Focus>) -> bool {
+        Self::input_allowed()
+    }
     /// Fresh native validation, called without the engine lock before editing.
     fn replacement_allowed() -> bool {
         Self::input_allowed()

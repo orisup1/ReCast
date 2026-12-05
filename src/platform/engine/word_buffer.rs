@@ -214,12 +214,22 @@ pub(super) struct Retype {
     pub(super) backspaced: bool,
 }
 
+impl<P: Platform> LastFix<P> {
+    pub(super) fn retain_active_layout(&mut self, layout: Language) {
+        self.layout = None;
+        self.visible_layout = layout;
+        // The converted word cannot be reconstructed from keys in the active layout.
+        self.visible.clear();
+    }
+}
+
 /// Listener state, shared by every capture thread of a platform.
 pub struct AppState<P: Platform> {
     pub(super) mode: crate::config::AppMode,
     pub(super) practice: bool,
     pub keys: WordBuffer<Typed<P::Key>>,
     pub is_replacing: bool,
+    pub(super) replacement_generation: u64,
     pub(super) selection_replacing: bool,
     pub buffered_keys: WordBuffer<Typed<P::Key>>,
     /// Physical keys currently held down. Tracked from press/release events so
@@ -305,6 +315,7 @@ impl<P: Platform> AppState<P> {
             practice: false,
             keys: WordBuffer::new(),
             is_replacing: false,
+            replacement_generation: 0,
             selection_replacing: false,
             buffered_keys: WordBuffer::new(),
             held_keys: HashSet::new(),
@@ -465,11 +476,16 @@ impl<P: Platform> AppState<P> {
     /// Add a key to whichever buffer is live: the word being typed, or the one
     /// holding what the user got in while a correction was landing.
     pub(super) fn push_key(&mut self, typed: Typed<P::Key>) {
-        if self.is_replacing {
+        if self.captures_replacement() {
             self.buffered_keys.push(typed);
         } else {
             self.keys.push(typed);
         }
+    }
+
+    /// A canceled worker still owns the injector, but cannot consume a new context's typing.
+    pub(super) fn captures_replacement(&self) -> bool {
+        self.is_replacing && self.replacement_generation == self.generation
     }
 
     pub(super) fn track_text_press(&mut self, typed: Typed<P::Key>) {

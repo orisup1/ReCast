@@ -15,8 +15,9 @@ clipboard is never touched.
 ReCast checks words when you finish them with Space, preserving trailing punctuation.
 Automatic searches run off the keyboard capture thread, so a slow lookup does not
 hold up your next keystroke. Supported macOS, Windows, and Linux AT-SPI fields can apply a
-same-layout spelling fix after up to 32 following characters, preserving that text
-and undo; the full suffix must still match. Extra spaces also preserve pending
+fix after up to 32 following characters when the full suffix matches. If the next
+word has started, ReCast can fix earlier wrong-layout text while preserving the
+following text and keeping the current keyboard layout. Extra spaces also preserve pending
 correction. Words finished while a search or replacement is running keep their
 checks in typing order, within the same bounded suffix. This includes words
 started before a replacement and finished during it; no pause between words is needed.
@@ -346,8 +347,8 @@ when restoring another keyboard layout. A tracked trailing Space lets the next
 word correct normally without an extra warmup Space.
 During the destructive part of a macOS rewrite, keyboard events and mouse button
 events wait briefly until the replacement is complete, then replay in their original
-order. This keeps continued typing from canceling a partly erased word. Unsafe queued
-input clears correction and undo context; bare modifier taps and spaces retain it.
+order. Continued typing stays tracked for the next correction and for undo.
+Queued input that changes the cursor or makes the text unknown clears that context.
 
 The macOS/Windows tray opens a native **Settings** window with General, Shortcuts,
 Applications, and Word rules sections. General offers language preference,

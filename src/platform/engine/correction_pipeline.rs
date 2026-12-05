@@ -172,7 +172,7 @@ impl<P: Platform> Engine<P> {
         focus: Option<P::Focus>,
         config: &crate::config::Config,
     ) {
-        if st.is_replacing {
+        if st.captures_replacement() {
             st.buffered_keys.push(Typed { key, shift });
             if st.buffered_keys.is_empty() {
                 // Overflow discarded the visible suffix, so its erase count is unknown.
@@ -599,12 +599,7 @@ impl<P: Platform> Engine<P> {
         let extended = following.iter().any(|typed| !P::is_terminator(typed.key));
         let note = outcome.fix.as_ref().map(|fix| note_of::<P>(&keys, fix));
         let rep = replacement::<P>(&keys, outcome.fix);
-        if extended
-            && rep
-                .as_ref()
-                .is_some_and(|rep| !P::VERIFIED_REPLACEMENT || rep.previous_layout.is_some())
-        {
-            // Later keys may span a layout switch; do not guess their visible text.
+        if extended && rep.is_some() && !P::VERIFIED_REPLACEMENT {
             return;
         }
 
@@ -629,20 +624,28 @@ impl<P: Platform> Engine<P> {
             // +1 for the terminator the user physically typed, which is erased
             // along with the word and pressed again afterwards.
             let erase = rep.erase + 1 + following.len();
-            let deferred_layout = rep.previous_layout.map(|_| rep.target_layout);
-            let mut retry =
-                RetryContext::capture(&st, Some(rep.previous_layout.unwrap_or(rep.target_layout)));
+            let source_layout = rep.previous_layout.unwrap_or(rep.target_layout);
+            // When the next word has started, keep its text and the active
+            // keyboard intact. Only an exact native edit can do that.
+            let deferred_layout = rep
+                .previous_layout
+                .filter(|_| !extended)
+                .map(|_| rep.target_layout);
+            if extended && rep.previous_layout.is_some() {
+                undo.retain_active_layout(source_layout);
+            }
+            let mut retry = RetryContext::capture(&st, Some(source_layout));
             if following.is_empty() {
                 retry.keys.clear();
                 retry.last_action = Some(LastAction::Unchanged {
                     keys: keys.clone(),
                     terminator: Some(key),
                     trailing_spaces: Vec::new(),
-                    layout: Some(rep.previous_layout.unwrap_or(rep.target_layout)),
+                    layout: Some(source_layout),
                 });
             }
-            let source = reading::<P>(&keys, rep.previous_layout.unwrap_or(rep.target_layout));
-            let suffix = reading::<P>(&following, rep.target_layout);
+            let source = reading::<P>(&keys, source_layout);
+            let suffix = reading::<P>(&following, source_layout);
             let expected = format!(
                 "{} {suffix}",
                 source
@@ -654,10 +657,7 @@ impl<P: Platform> Engine<P> {
             if continued {
                 let mut tail = vec![Typed { key, shift }];
                 tail.extend_from_slice(&following);
-                P::append_retype(
-                    &mut rep.retype,
-                    P::retype_original(&tail, rep.target_layout),
-                );
+                P::append_retype(&mut rep.retype, P::retype_original(&tail, source_layout));
                 undo.suffix = suffix;
                 undo.trailing_spaces = following[..leading_spaces].to_vec();
             }
@@ -670,7 +670,7 @@ impl<P: Platform> Engine<P> {
             self.start_replacement(
                 st,
                 Plan {
-                    verify: extended.then_some(rep.target_layout),
+                    verify: extended.then_some(source_layout),
                     expected,
                     erase,
                     retype: rep.retype,
@@ -1471,7 +1471,16 @@ impl<P: Platform> Engine<P> {
             return;
         }
         let different_layout = fix.restore_layout != fix.layout.unwrap_or(layout);
-        let keep = if extended || (different_layout && !fix.keep.is_empty()) {
+        let keep = if extended
+            && fix.terminator.is_some()
+            && !different_layout
+            && fix.layout.is_none()
+            && fix.visible_layout == layout
+            && !st.no_fix
+        {
+            // The current word is after the edit and still uses the same keyboard.
+            st.keys.to_vec()
+        } else if extended || (different_layout && !fix.keep.is_empty()) {
             // Keep only keys that describe the full word in the active layout.
             // A trailing Space already establishes a safe boundary for fresh typing.
             st.keys.clear();

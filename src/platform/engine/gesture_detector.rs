@@ -121,7 +121,7 @@ impl<P: Platform> Engine<P> {
         let shortcut = &config.undo_shortcut;
         let single = ((shortcut == "left_ctrl" && key == P::CTRL_LEFT)
             || (shortcut == "right_ctrl" && key == P::CTRL_RIGHT))
-            && ((st.is_replacing && !st.selection_replacing)
+            && ((st.captures_replacement() && !st.selection_replacing)
                 || matches!(st.last_action, Some(LastAction::Fixed(_))));
         let double = shortcut_matches::<P>(&config.action_shortcut, key);
         if !double {
@@ -139,7 +139,7 @@ impl<P: Platform> Engine<P> {
             self.perform_action(st, false);
             return;
         }
-        if !st.is_replacing
+        if !st.captures_replacement()
             && st.keys.is_empty()
             && matches!(st.last_action, None | Some(LastAction::Selection { .. }))
         {
@@ -183,7 +183,11 @@ impl<P: Platform> Engine<P> {
             return;
         }
         if st.is_replacing {
-            st.pending_undo = P::QUEUE_UNDO_DURING_REPLACEMENT;
+            st.pending_undo = if st.captures_replacement() {
+                P::QUEUE_UNDO_DURING_REPLACEMENT
+            } else {
+                !single
+            };
             st.pending_conversion = !single;
             return;
         }

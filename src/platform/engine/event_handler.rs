@@ -14,7 +14,7 @@ type Snapshot<'a, P, T> = (MutexGuard<'a, AppState<P>>, Option<T>);
 impl<P: Platform> Engine<P> {
     pub(super) fn read_focus(&self) -> (Option<P::Focus>, Option<crate::config::AppMode>) {
         let focus = P::focus();
-        let mode = P::input_allowed()
+        let mode = P::input_allowed_in(focus.as_ref())
             .then(|| self.focus_mode(focus.as_ref()))
             .flatten();
         (focus, mode)
@@ -80,14 +80,14 @@ impl<P: Platform> Engine<P> {
     ) -> Option<Snapshot<'a, P, Language>> {
         let generation = st.generation;
         let revision = st.revision;
-        let replacing = st.is_replacing;
+        let replacing = st.captures_replacement();
         drop(st);
         let layout = P::current_layout();
         let mut st = self.lock();
         if st.generation != generation {
             return None;
         }
-        if st.revision != revision || st.is_replacing != replacing {
+        if st.revision != revision || st.captures_replacement() != replacing {
             st.invalidate_text();
             return None;
         }
@@ -239,7 +239,7 @@ impl<P: Platform> Engine<P> {
         st.layout_hotkey |= layout_hotkey;
         if key == P::CAPS_LOCK && fresh_press {
             st.caps_lock = !st.caps_lock;
-            if st.is_replacing {
+            if st.captures_replacement() {
                 st.invalidate_text();
                 return;
             }
@@ -253,7 +253,7 @@ impl<P: Platform> Engine<P> {
                 || (!is_shift
                     && (st.held_keys.contains(&P::SHIFT_LEFT)
                         || st.held_keys.contains(&P::SHIFT_RIGHT))));
-        if rules_open || (layout_chord && (st.is_replacing || !st.keys.is_empty())) {
+        if rules_open || (layout_chord && (st.captures_replacement() || !st.keys.is_empty())) {
             st.invalidate_text();
             st.action_down = None;
             st.completion_down = None;
@@ -272,15 +272,15 @@ impl<P: Platform> Engine<P> {
                         && (P::english_char_plain(held).is_some()
                             || (P::is_terminator(held) && !P::is_line_break(held))))
             });
-        let suggestion_bare = bare || (typing_rollover && (is_shift || !st.is_replacing));
+        let suggestion_bare = bare || (typing_rollover && (is_shift || !st.captures_replacement()));
         st.completion_down =
             ((is_completion || is_correction) && suggestion_bare).then_some(timestamp);
-        let action_bare = bare || (typing_rollover && !st.is_replacing);
+        let action_bare = bare || (typing_rollover && !st.captures_replacement());
         st.action_down = (is_action && action_bare).then_some(timestamp);
         if st.action_down.is_none() {
             st.last_action_tap = None;
         }
-        if st.suggestion_worker && !st.is_replacing && is_action {
+        if st.suggestion_worker && !st.captures_replacement() && is_action {
             st.suggestion_requests.clear();
             st.generation = st.generation.wrapping_add(1);
         }
@@ -290,7 +290,7 @@ impl<P: Platform> Engine<P> {
             if !chorded_shortcut && !P::is_line_break(key) && (text || P::is_terminator(key)) {
                 self.accept_preview(st);
                 st = self.lock();
-                accepted_preview = st.is_replacing;
+                accepted_preview = st.captures_replacement();
             } else if !is_correction && !is_completion && !is_shift {
                 P::hide_preview();
                 st.cycle = None;
@@ -304,7 +304,7 @@ impl<P: Platform> Engine<P> {
                 .as_mut()
                 .and_then(LastAction::trailing_spaces_mut)
                 .is_some_and(|spaces| spaces.len() < MAX_UNDO_SPACES)
-                || (st.is_replacing
+                || (st.captures_replacement()
                     && st.buffered_keys.len() < MAX_UNDO_SPACES
                     && st
                         .buffered_keys
@@ -313,7 +313,7 @@ impl<P: Platform> Engine<P> {
         if !is_action && !is_completion && !is_correction && !preserve_spaces {
             st.forget_gestures_typed();
         } else if preserve_spaces && !accepted_preview {
-            if st.suggestion_worker && !st.is_replacing {
+            if st.suggestion_worker && !st.captures_replacement() {
                 st.generation = st.generation.wrapping_add(1);
                 st.suggestion_requests.clear();
             }
@@ -324,7 +324,7 @@ impl<P: Platform> Engine<P> {
         } else {
             st.held_keys.contains(&P::SHIFT_LEFT) || st.held_keys.contains(&P::SHIFT_RIGHT)
         };
-        if st.selection_replacing && !is_action {
+        if st.captures_replacement() && st.selection_replacing && !is_action {
             st.invalidate_text();
             return;
         }
@@ -332,10 +332,10 @@ impl<P: Platform> Engine<P> {
         // A bare action modifier changes no text. Keep its tap while injecting so an
         // eager undo does not cancel a half-written correction. Chords still
         // cancel below, and any later text clears the queued undo.
-        if P::QUEUE_UNDO_DURING_REPLACEMENT && st.is_replacing && is_action && bare {
+        if P::QUEUE_UNDO_DURING_REPLACEMENT && st.captures_replacement() && is_action && bare {
             return;
         }
-        if st.is_replacing
+        if st.captures_replacement()
             && (is_completion || is_correction)
             && suggestion_bare
             && (is_shift || P::QUEUE_UNDO_DURING_REPLACEMENT)
@@ -346,13 +346,13 @@ impl<P: Platform> Engine<P> {
         // Command modifiers can turn injected Backspace into a destructive
         // shortcut before another physical key arrives. Preserve the safe
         // queued gestures above, but cancel all other command-modifier presses.
-        if st.is_replacing && is_modifier_key && !is_shift {
+        if st.captures_replacement() && is_modifier_key && !is_shift {
             st.invalidate_text();
             return;
         }
 
         // Enter may submit or focus another field before a worker can edit it.
-        if P::is_line_break(key) && st.is_replacing {
+        if P::is_line_break(key) && st.captures_replacement() {
             st.invalidate_text();
             st.no_fix = false;
             return;
@@ -363,7 +363,7 @@ impl<P: Platform> Engine<P> {
         let during_injection = P::injecting_flag(&self.injector)
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
         if key == P::BACKSPACE {
-            if during_injection || st.is_replacing || chorded_shortcut {
+            if during_injection || st.captures_replacement() || chorded_shortcut {
                 st.invalidate_text();
                 return;
             }
@@ -373,11 +373,7 @@ impl<P: Platform> Engine<P> {
             st.word_checks.clear();
             st.tracked_text.clear();
         }
-        if during_injection
-            || chorded_shortcut
-            || P::is_reset(key)
-            || (st.is_replacing && self.control.has_app_rules())
-        {
+        if during_injection || chorded_shortcut || P::is_reset(key) {
             // A modifier+Space layout shortcut at an already known boundary
             // changes no captured word. Cancel old actions without suppressing
             // the first word typed under the newly selected layout.
@@ -386,7 +382,7 @@ impl<P: Platform> Engine<P> {
                 && !P::is_line_break(key)
                 && st.keys.is_empty()
                 && !st.no_fix
-                && !st.is_replacing
+                && !st.captures_replacement()
                 && !during_injection
             {
                 st.start_new_context();
@@ -404,16 +400,19 @@ impl<P: Platform> Engine<P> {
             st.invalidate_text();
             return;
         }
-        let needs_focus = self.control.has_app_rules()
-            || self
-                .control
-                .practice_open
-                .load(std::sync::atomic::Ordering::Relaxed)
-            || key == P::BACKSPACE
-            || preserve_spaces
-            || (st.pending_learning.is_some() && !is_modifier_key)
-            || (P::is_terminator(key) && !st.keys.is_empty() && !st.is_replacing)
-            || (is_text && st.keys.is_empty() && !st.is_replacing);
+        // The worker checks focus and app policy before editing. Keep its suffix
+        // accounting independent of accessibility queries on the capture path.
+        let needs_focus = !st.captures_replacement()
+            && (self.control.has_app_rules()
+                || self
+                    .control
+                    .practice_open
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                || key == P::BACKSPACE
+                || preserve_spaces
+                || (st.pending_learning.is_some() && !is_modifier_key)
+                || (P::is_terminator(key) && !st.keys.is_empty())
+                || (is_text && st.keys.is_empty()));
         let focus = if needs_focus {
             let Some((next, focus)) = self.refresh_focus(st) else {
                 return;
@@ -428,7 +427,7 @@ impl<P: Platform> Engine<P> {
             st.finish_completion_use(false);
             st.phrase.clear();
             st.pending_learning = None;
-        } else if !st.is_replacing && (is_text || P::is_terminator(key)) {
+        } else if !st.captures_replacement() && (is_text || P::is_terminator(key)) {
             if let Some(pending) = st.pending_learning.take() {
                 if let Some(from) = &pending.from {
                     if !st.practice
@@ -535,7 +534,7 @@ impl<P: Platform> Engine<P> {
             self.word_finished(st, key, shift, focus, &config);
         } else if is_text {
             let new_focus = st.focus.is_some() && focus.is_some() && st.focus != focus;
-            if (st.keys.is_empty() || new_focus) && !st.is_replacing {
+            if (st.keys.is_empty() || new_focus) && !st.captures_replacement() {
                 if st
                     .deletion_tail
                     .as_ref()
@@ -574,28 +573,29 @@ impl<P: Platform> Engine<P> {
                     st.no_fix = false;
                 }
             }
-            let suffix_layout =
-                if !st.is_replacing && matches!(st.last_action, Some(LastAction::Fixed(_))) {
-                    let Some((next, layout)) = self.refresh_layout(st) else {
-                        return;
-                    };
-                    st = next;
-                    layout
-                } else {
-                    None
+            let suffix_layout = if !st.captures_replacement()
+                && matches!(st.last_action, Some(LastAction::Fixed(_)))
+            {
+                let Some((next, layout)) = self.refresh_layout(st) else {
+                    return;
                 };
+                st = next;
+                layout
+            } else {
+                None
+            };
             let typed = Typed { key, shift };
             st.push_key(typed);
             st.track_text_press(typed);
-            if !st.is_replacing {
+            if !st.captures_replacement() {
                 st.push_fix_suffix_key(typed, suffix_layout);
             }
-            if st.is_replacing && st.buffered_keys.is_empty() {
+            if st.captures_replacement() && st.buffered_keys.is_empty() {
                 // An overflowing replay buffer cannot describe the visible suffix.
                 st.invalidate_text();
                 return;
             }
-            if !st.is_replacing && st.keys.is_empty() {
+            if !st.captures_replacement() && st.keys.is_empty() {
                 // The word buffer gave up on an overlong token.
                 st.deletion_tail = None;
                 st.retype = None;
@@ -708,10 +708,11 @@ impl<P: Platform> Engine<P> {
             return;
         }
         if st.is_replacing {
-            if !st.selection_replacing
-                && (key == P::SHIFT_LEFT
-                    || key == P::SHIFT_RIGHT
-                    || P::QUEUE_UNDO_DURING_REPLACEMENT)
+            if !st.captures_replacement()
+                || (!st.selection_replacing
+                    && (key == P::SHIFT_LEFT
+                        || key == P::SHIFT_RIGHT
+                        || P::QUEUE_UNDO_DURING_REPLACEMENT))
             {
                 st.pending_suggestion = Some(is_correction);
             }

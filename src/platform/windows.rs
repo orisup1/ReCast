@@ -105,7 +105,12 @@ impl Platform for Windows {
         plan.preserves_buffered_layout(&engine.buffered(), source, target)
     }
     fn input_allowed() -> bool {
-        Self::focus().is_some_and(super::windows_selection::input_allowed)
+        Self::input_allowed_in(Self::focus().as_ref())
+    }
+    fn input_allowed_in(focus: Option<&Focus>) -> bool {
+        focus
+            .copied()
+            .is_some_and(super::windows_selection::input_allowed)
     }
     fn input_block_reason() -> &'static str {
         "Protected or unavailable text field — correction resumes in an editable field."
@@ -607,72 +612,65 @@ fn send(inputs: &mut [INPUT]) -> Option<()> {
 }
 
 fn inject(engine: &Engine<Windows>, plan: Plan<Windows>, generation: u64) -> Option<Vec<Typed>> {
-    let buf = engine.buffered();
+    let focus = engine.replacement_focus(generation).flatten()?;
     let source = *crate::types::lock_forgiving(&engine.injector.source_layout);
-    if !plan.preserves_buffered_layout(&buf, source, Windows::current_layout()) {
-        return None;
-    }
-    let Plan {
-        erase,
-        retype: text,
-        terminator,
-        expected,
-        verify,
-    } = plan;
-    if terminator == Some(Key::Return) {
-        return None;
-    }
-    let gaps = crate::timing::injection();
-    if !engine.replacement_valid(generation) {
-        return None;
-    }
-    if let Some(source_layout) = verify {
-        let suffix = engine::reading::<Windows>(&buf, source_layout);
-        let expected = format!("{expected}{suffix}");
-        let replacement = format!("{text}{suffix}");
-        let focus = Windows::focus()?;
-        super::windows_selection::replace_expected_suffix(
-            focus,
-            &expected,
-            &replacement,
-            || engine.replacement_valid(generation) && engine.buffered().len() == buf.len(),
-            || engine.injector.injecting.store(true, Ordering::Relaxed),
-        )?;
-        return Some(buf);
-    }
-    if let Some(layout) = Windows::current_layout() {
-        let suffix = engine::reading::<Windows>(&buf, layout);
-        let replacement = format!(
-            "{text}{}{suffix}",
-            if terminator.is_some() { " " } else { "" }
-        );
-        let expected = format!("{expected}{suffix}");
-        let focus = Windows::focus()?;
-        if super::windows_selection::replace_expected_suffix(
-            focus,
-            &expected,
-            &replacement,
-            || engine.replacement_valid(generation) && engine.buffered().len() == buf.len(),
-            || engine.injector.injecting.store(true, Ordering::Relaxed),
-        )
-        .is_some()
-        {
-            return Some(buf);
-        }
-    }
-    let focus = Windows::focus()?;
-    if Windows::injection_started(&engine.injector)
-        || !super::windows_selection::keyboard_fallback_allowed(focus)
+    let mut buffered = engine.buffered();
+    let layout = Windows::current_layout();
+    if plan.terminator == Some(Key::Return)
+        || !plan.preserves_buffered_layout(&buffered, source, layout)
     {
         return None;
     }
-    let suffix = if buf.is_empty() {
+    if !super::windows_selection::keyboard_fallback_allowed(focus) {
+        let read_layout = plan.verify.or(layout)?;
+        for _ in 0..3 {
+            let suffix = engine::reading::<Windows>(&buffered, read_layout);
+            let replacement = format!(
+                "{}{}{suffix}",
+                plan.retype,
+                if plan.terminator.is_some() { " " } else { "" }
+            );
+            let expected = format!("{}{suffix}", plan.expected);
+            if super::windows_selection::replace_expected_suffix(
+                focus,
+                &expected,
+                &replacement,
+                || {
+                    engine.replacement_valid_for(generation, &focus)
+                        && engine.buffered().len() == buffered.len()
+                },
+                || engine.injector.injecting.store(true, Ordering::Relaxed),
+            )
+            .is_some()
+            {
+                return Some(buffered);
+            }
+            if Windows::injection_started(&engine.injector) {
+                return None;
+            }
+            let later = engine.buffered();
+            // New typing can invalidate the first snapshot before the edit starts.
+            if later.len() <= buffered.len()
+                || !plan.preserves_buffered_layout(&later, source, layout)
+            {
+                return None;
+            }
+            buffered = later;
+        }
+        return None;
+    }
+    if plan.verify.is_some() {
+        return None;
+    }
+    let suffix = if buffered.is_empty() {
         String::new()
     } else {
-        engine::reading::<Windows>(&buf, source?)
+        engine::reading::<Windows>(&buffered, source?)
     };
-    let mut inputs = replacement_inputs(erase, &text, terminator, &suffix);
-    if !engine.replacement_valid(generation) || engine.buffered().len() != buf.len() {
+    let mut inputs = replacement_inputs(plan.erase, &plan.retype, plan.terminator, &suffix);
+    if !engine.replacement_valid_for(generation, &focus)
+        || engine.buffered().len() != buffered.len()
+    {
         return None;
     }
     // Deletion, replacement, and the deleted suffix must be submitted together.
@@ -680,9 +678,10 @@ fn inject(engine: &Engine<Windows>, plan: Plan<Windows>, generation: u64) -> Opt
     engine.injector.injecting.store(true, Ordering::Relaxed);
     send(&mut inputs)?;
 
-    crate::timing::pause(gaps.settle);
-    Some(buf)
+    crate::timing::pause(crate::timing::injection().settle);
+    Some(buffered)
 }
+
 fn replacement_inputs(
     erase: usize,
     text: &str,

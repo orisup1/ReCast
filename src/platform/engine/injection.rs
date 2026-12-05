@@ -251,7 +251,7 @@ impl<P: Platform> Engine<P> {
     }
 
     /// Backends that already have the edit target can verify it in the same focus read.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn replacement_valid_for(&self, generation: u64, target: &P::Focus) -> bool {
         self.replacement_focus(generation).flatten().as_ref() == Some(target)
     }
@@ -285,55 +285,60 @@ impl<P: Platform> Engine<P> {
         let generation = st.generation;
         st.retype = None;
         st.is_replacing = true;
+        st.replacement_generation = generation;
         st.selection_replacing = true;
         drop(st);
         let engine = Arc::clone(self);
         thread::spawn(move || {
-            let _gate = ReplaceGuard::new(&engine.state, P::injecting_flag(&engine.injector));
-            if !engine.replacement_valid(generation) {
+            engine.replace_selection(focus, generation);
+            engine.resume_after_replacement();
+        });
+    }
+
+    fn replace_selection(&self, focus: P::Focus, generation: u64) {
+        let _gate = ReplaceGuard::new(&self.state, P::injecting_flag(&self.injector));
+        if !self.replacement_valid(generation) {
+            return;
+        }
+        let Some(selected) = P::selection(&focus) else {
+            return;
+        };
+        let original = {
+            let mut st = self.lock();
+            if st.generation != generation {
                 return;
             }
-            let Some(selected) = P::selection(&focus) else {
-                return;
-            };
-            let original = {
-                let mut st = engine.lock();
-                if st.generation != generation {
+            match &st.last_action {
+                Some(LastAction::Selection { before, after }) if *after == selected => {
+                    Some(before.clone())
+                }
+                Some(LastAction::Selection { .. }) => {
+                    st.last_action = None;
                     return;
                 }
-                match &st.last_action {
-                    Some(LastAction::Selection { before, after }) if *after == selected => {
-                        Some(before.clone())
-                    }
-                    Some(LastAction::Selection { .. }) => {
-                        st.last_action = None;
-                        return;
-                    }
-                    _ => None,
-                }
-            };
-            // Keep the exact undo text on transient native failures. Every
-            // retry still has to match the converted selection before writing.
-            let text = original.unwrap_or_else(|| crate::keymap::convert_selection(&selected.text));
-            if text == selected.text
-                || text.len() > MAX_SELECTION_BYTES
-                || !engine.replacement_valid(generation)
-            {
-                return;
+                _ => None,
             }
-            let Some(after) = P::replace_selection(&engine, &focus, &selected, &text, generation)
-            else {
-                return;
-            };
-            let mut st = engine.lock();
-            if st.generation == generation {
-                st.last_action = Some(LastAction::Selection {
-                    before: selected.text,
-                    after,
-                });
-                st.no_fix = true;
-            }
-        });
+        };
+        // Keep the exact undo text on transient native failures. Every
+        // retry still has to match the converted selection before writing.
+        let text = original.unwrap_or_else(|| crate::keymap::convert_selection(&selected.text));
+        if text == selected.text
+            || text.len() > MAX_SELECTION_BYTES
+            || !self.replacement_valid(generation)
+        {
+            return;
+        }
+        let Some(after) = P::replace_selection(self, &focus, &selected, &text, generation) else {
+            return;
+        };
+        let mut st = self.lock();
+        if st.generation == generation {
+            st.last_action = Some(LastAction::Selection {
+                before: selected.text,
+                after,
+            });
+            st.no_fix = true;
+        }
     }
 
     /// Gate the listener and hand the replacement to a thread of its own.
@@ -351,9 +356,13 @@ impl<P: Platform> Engine<P> {
     ) {
         let generation = st.generation;
         st.is_replacing = true;
+        st.replacement_generation = generation;
         drop(st);
         let engine = Arc::clone(self);
-        thread::spawn(move || engine.replace_word(plan, keep, undo, generation, commit, retry));
+        thread::spawn(move || {
+            engine.replace_word(plan, keep, undo, generation, commit, retry);
+            engine.resume_after_replacement();
+        });
     }
 
     /// Erase what the user typed and put the replacement in its place.
@@ -364,11 +373,11 @@ impl<P: Platform> Engine<P> {
     /// `undo` carries visible keys and the original text, kept through bounded spaces.
     fn replace_word(
         self: &Arc<Self>,
-        plan: Plan<P>,
+        mut plan: Plan<P>,
         keep: Vec<Typed<P::Key>>,
         mut undo: Option<LastFix<P>>,
         generation: u64,
-        commit: Option<Commit>,
+        mut commit: Option<Commit>,
         retry: Option<RetryContext<P>>,
     ) {
         // Armed for the whole replacement: whatever happens below — including a
@@ -381,18 +390,40 @@ impl<P: Platform> Engine<P> {
             self.abort_before_injection(generation, retry, gate);
             return;
         }
-        let target_layout = match &commit {
+        let mut target_layout = match &commit {
             Some(Commit::Fix {
                 deferred_layout, ..
             }) => *deferred_layout,
             Some(Commit::Undo { layout, .. }) => *layout,
             None => None,
         };
-        if !P::prepare_injection(self, &plan, generation, target_layout) {
+        let mut prepared = P::prepare_injection(self, &plan, generation, target_layout);
+        let previous_layout = P::current_layout();
+        if let Some(source) = previous_layout.filter(|source| {
+            automatic
+                && P::VERIFIED_REPLACEMENT
+                && target_layout.is_some_and(|target| target != *source)
+                && !plan.preserves_buffered_layout(&self.buffered(), Some(*source), target_layout)
+        }) {
+            // A following word may start while the platform prepares the edit.
+            // Pin the source layout and prepare an exact text edit before any switch.
+            plan.verify = Some(source);
+            if let Some(Commit::Fix {
+                deferred_layout, ..
+            }) = &mut commit
+            {
+                *deferred_layout = None;
+            }
+            if let Some(fix) = &mut undo {
+                fix.retain_active_layout(source);
+            }
+            target_layout = None;
+            prepared = P::prepare_injection(self, &plan, generation, None);
+        }
+        if !prepared {
             self.abort_before_injection(generation, retry, gate);
             return;
         }
-        let previous_layout = P::current_layout();
         if plan
             .verify
             .is_some_and(|source| Some(source) != previous_layout)
@@ -416,6 +447,9 @@ impl<P: Platform> Engine<P> {
                     ..
                 })
             );
+        let check_kept_word = automatic
+            || (plan.verify.is_some()
+                && matches!(&commit, Some(Commit::Undo { layout: None, .. })));
         let Some(buffered) = P::inject(self, plan, generation) else {
             if !P::injection_started(&self.injector) {
                 self.restore_unedited_layout(generation, previous_layout, target_layout);
@@ -430,7 +464,7 @@ impl<P: Platform> Engine<P> {
         };
         let replay_context = (!verified_layout_undo
             && buffered.iter().any(|typed| P::is_terminator(typed.key))
-            && ((automatic && !keep.is_empty())
+            && ((check_kept_word && !keep.is_empty())
                 || buffered.iter().any(|typed| !P::is_terminator(typed.key))))
         .then(|| (P::focus().map(Arc::new), P::current_layout()));
         let (practice, mode) = {
@@ -598,7 +632,7 @@ impl<P: Platform> Engine<P> {
                 || undo.as_ref().is_some_and(|fix| fix.terminator.is_some())
                 || (undo.is_none() && !st.no_fix);
             // A completed explicit choice must not be reconsidered on acceptance.
-            let check_first_word = whole_first_word && (finished.is_empty() || automatic);
+            let check_first_word = whole_first_word && (finished.is_empty() || check_kept_word);
             finished.extend_from_slice(&buffered);
             let finished_word = finished
                 .iter()
@@ -779,8 +813,6 @@ impl<P: Platform> Engine<P> {
             }
         }
         gate.finish(&mut st);
-        drop(st);
-        self.resume_after_replacement();
     }
 
     pub(crate) fn resume_after_replacement(self: &Arc<Self>) {
@@ -789,13 +821,17 @@ impl<P: Platform> Engine<P> {
             return;
         }
         let undo = std::mem::take(&mut st.pending_undo);
+        let conversion = std::mem::take(&mut st.pending_conversion);
         let suggestion = st.pending_suggestion.take();
-        if undo && matches!(st.last_action, Some(LastAction::Fixed(_))) {
+        if undo && conversion && st.generation != st.replacement_generation {
+            self.perform_action(st, false);
+            self.ensure_word_check_worker();
+        } else if undo && matches!(st.last_action, Some(LastAction::Fixed(_))) {
             let retry = RetryContext::capture(&st, None);
             let Some(LastAction::Fixed(fix)) = st.last_action.take() else {
                 unreachable!();
             };
-            if std::mem::take(&mut st.pending_conversion) {
+            if conversion {
                 self.double_tap_fixed(st, fix, retry);
             } else {
                 self.undo_fix(st, fix, retry);
@@ -848,6 +884,9 @@ impl<P: Platform> Engine<P> {
         retry: Option<RetryContext<P>>,
         gate: ReplaceGuard<'_, AppState<P>>,
     ) {
+        if self.lock().generation != generation {
+            return;
+        }
         let (focus, mode) = self.read_focus();
         let layout = P::current_layout();
         let mut st = self.lock();
@@ -876,9 +915,6 @@ impl<P: Platform> Engine<P> {
         } else {
             st.invalidate_text();
         }
-        // Queued checks can restart only after the failed replacement releases its gate.
         gate.finish(&mut st);
-        drop(st);
-        self.ensure_word_check_worker();
     }
 }
