@@ -513,9 +513,7 @@ impl<P: Platform> Replaceable for AppState<P> {
         self.is_replacing = replacing;
         if !replacing {
             self.selection_replacing = false;
-            if P::injection_finished() {
-                self.invalidate_text();
-            }
+            P::injection_finished();
         }
     }
     fn clear_buffered(&mut self) {

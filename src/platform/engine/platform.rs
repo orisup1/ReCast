@@ -230,8 +230,11 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Linux filters by device name and has no flag here.
     fn injecting_flag(injector: &Self::Injector) -> Option<&std::sync::atomic::AtomicBool>;
 
-    /// Release deferred native input. True means later input made text context stale.
-    fn injection_finished() -> bool {
+    /// Release deferred native input.
+    fn injection_finished() {}
+
+    /// Let replayed typing update the caret context before running queued actions.
+    fn input_replay_pending(_injector: &Self::Injector) -> bool {
         false
     }
 

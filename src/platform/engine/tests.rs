@@ -56,6 +56,7 @@ struct Screen {
     text: Mutex<String>,
     erasures: Mutex<Vec<usize>>,
     injecting: std::sync::atomic::AtomicBool,
+    replay_pending: std::sync::atomic::AtomicBool,
     ready: mpsc::SyncSender<()>,
     proceed: Mutex<mpsc::Receiver<()>>,
 }
@@ -253,12 +254,15 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
         }
         allowed
     }
-    fn capture_pending(_: &Screen) -> bool {
+    fn capture_pending(screen: &Screen) -> bool {
         let pending = CAPTURE_PENDING.load(Ordering::SeqCst);
         if pending {
             CAPTURE_OBSERVED.store(true, Ordering::SeqCst);
         }
-        pending
+        pending || Self::input_replay_pending(screen)
+    }
+    fn input_replay_pending(screen: &Screen) -> bool {
+        screen.replay_pending.load(Ordering::SeqCst)
     }
     fn injection_started(_: &Screen) -> bool {
         EDIT_STARTED.load(Ordering::SeqCst)
@@ -1007,6 +1011,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> SessionWithPolicy<QUEUE_UNDO, V
                 text: Mutex::new(String::new()),
                 erasures: Mutex::new(Vec::new()),
                 injecting: std::sync::atomic::AtomicBool::new(false),
+                replay_pending: std::sync::atomic::AtomicBool::new(false),
                 ready: ready_tx,
                 proceed: Mutex::new(proceed_rx),
             },
@@ -6077,6 +6082,45 @@ fn typing_correction_undo_and_interrupted_replacements() {
         assert!(!crate::complete::learned("acheive"));
     }
     crate::config::Config::update_live(|cfg| cfg.undo_shortcut = "none".into());
+
+    // A native replay batch may still be waiting after the replacement commits.
+    // Its letters cancel the eager undo and remain available for the next fix.
+    crate::complete::unlist("keyboad");
+    let shortcuts = crate::config::Config::global();
+    crate::config::Config::update_live(|cfg| {
+        cfg.action_shortcut = "left_ctrl".into();
+        cfg.undo_shortcut = "right_ctrl".into();
+    });
+    let s = Session::new();
+    s.type_text("recieve ");
+    s.pending();
+    s.tap(Simulated::CTRL_RIGHT);
+    s.engine
+        .injector
+        .replay_pending
+        .store(true, Ordering::SeqCst);
+    s.finish();
+    s.engine.resume_after_replacement();
+    assert!(s.engine.lock().pending_undo);
+    s.type_while_checking("keyboad ");
+    s.engine
+        .injector
+        .replay_pending
+        .store(false, Ordering::SeqCst);
+    s.engine.resume_after_replacement();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "receive keyboard ");
+    assert_eq!(s.engine.control.undo_count(), 0);
+    s.tap(Simulated::CTRL_RIGHT);
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "receive keyboad ");
+    crate::complete::unlist("keyboad");
+    crate::config::Config::update_live(|cfg| {
+        cfg.action_shortcut.clone_from(&shortcuts.action_shortcut);
+        cfg.undo_shortcut.clone_from(&shortcuts.undo_shortcut);
+    });
 
     // Cursor changes and later typing still cancel an eager undo.
     for click in [false, true] {

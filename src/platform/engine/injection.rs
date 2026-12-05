@@ -247,22 +247,34 @@ impl<P: Platform> Engine<P> {
 
     /// Called after waits and immediately before destructive injection.
     pub fn replacement_valid(&self, generation: u64) -> bool {
+        self.replacement_focus(generation).is_some()
+    }
+
+    /// Backends that already have the edit target can verify it in the same focus read.
+    #[cfg(target_os = "macos")]
+    pub fn replacement_valid_for(&self, generation: u64, target: &P::Focus) -> bool {
+        self.replacement_focus(generation).flatten().as_ref() == Some(target)
+    }
+
+    /// A validated replacement may have no native focus on backends that don't require it.
+    pub fn replacement_focus(&self, generation: u64) -> Option<Option<P::Focus>> {
         let current_generation = self.lock().generation;
         if current_generation != generation
             || !self.control.is_enabled()
             || !P::replacement_allowed()
         {
-            return false;
+            return None;
         }
         let (focus, mode) = self.read_focus();
         let completion_layout = self.lock().cycle.as_ref().map(|cycle| cycle.lang);
         let layout_matches = completion_layout.is_none_or(|lang| P::current_layout() == Some(lang));
         let st = self.lock();
-        layout_matches
+        (layout_matches
             && mode.is_some_and(|mode| mode != crate::config::AppMode::Off && mode == st.mode)
             && st.generation == generation
             && st.focus == focus
-            && (!P::requires_focus() || focus.is_some())
+            && (!P::requires_focus() || focus.is_some()))
+        .then_some(focus)
     }
 
     pub(super) fn rescue_selection(
@@ -768,20 +780,21 @@ impl<P: Platform> Engine<P> {
         }
         gate.finish(&mut st);
         drop(st);
+        self.resume_after_replacement();
+    }
 
+    pub(crate) fn resume_after_replacement(self: &Arc<Self>) {
         let mut st = self.lock();
-        let retry = RetryContext::capture(&st, None);
-        let pending = (!st.is_replacing
-            && std::mem::take(&mut st.pending_undo)
-            && matches!(st.last_action, Some(LastAction::Fixed(_))))
-        .then(|| st.last_action.take())
-        .flatten();
-        let suggestion = if st.generation == generation && !st.is_replacing {
-            st.pending_suggestion.take()
-        } else {
-            None
-        };
-        if let Some(LastAction::Fixed(fix)) = pending {
+        if st.is_replacing || P::input_replay_pending(&self.injector) {
+            return;
+        }
+        let undo = std::mem::take(&mut st.pending_undo);
+        let suggestion = st.pending_suggestion.take();
+        if undo && matches!(st.last_action, Some(LastAction::Fixed(_))) {
+            let retry = RetryContext::capture(&st, None);
+            let Some(LastAction::Fixed(fix)) = st.last_action.take() else {
+                unreachable!();
+            };
             if std::mem::take(&mut st.pending_conversion) {
                 self.double_tap_fixed(st, fix, retry);
             } else {

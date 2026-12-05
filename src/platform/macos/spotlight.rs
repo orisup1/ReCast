@@ -190,7 +190,7 @@ fn text_snapshot(
     generation: u64,
 ) -> Option<(String, CFRange)> {
     retry_text_snapshot(|| {
-        if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus) {
+        if !engine.replacement_valid_for(generation, focus) {
             return Err(AX_ERROR_FAILURE);
         }
         let value = read_ax_attribute(focus, "AXValue")?
@@ -467,7 +467,7 @@ pub(super) fn replace_expected_suffix(
     };
     let snapshot = || text_snapshot(engine, focus, generation);
     let arrow = |right, shift| {
-        if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus) {
+        if !engine.replacement_valid_for(generation, focus) {
             return None;
         }
         let code = if right { 124 } else { 123 };
@@ -485,7 +485,7 @@ pub(super) fn replace_expected_suffix(
     };
     let mut selection_direction = None;
     let set_native_range = |range: CFRange| {
-        if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus) {
+        if !engine.replacement_valid_for(generation, focus) {
             return None;
         }
         unsafe {
@@ -557,8 +557,7 @@ pub(super) fn replace_expected_suffix(
             let (value, selection) = snapshot()?;
             if value != original
                 || !same_range(selection, range)
-                || !engine.replacement_valid(generation)
-                || focused_target().as_ref() != Some(focus)
+                || !engine.replacement_valid_for(generation, focus)
             {
                 return None;
             }
@@ -588,7 +587,7 @@ pub(super) fn replace_expected_suffix(
             };
             post_key_pairs(
                 &events,
-                || engine.replacement_valid(generation) && focused_target().as_ref() == Some(focus),
+                || engine.replacement_valid_for(generation, focus),
                 post_events,
             )
         },
@@ -648,7 +647,6 @@ pub(super) fn replace_spotlight_query(
     focus: &Focus,
     expected: &str,
     replacement: &str,
-    buffered: &[Typed],
     generation: u64,
 ) -> Option<()> {
     let value_attribute = CFString::new("AXValue");
@@ -673,14 +671,7 @@ pub(super) fn replace_spotlight_query(
         }
         let value = original_value.to_string();
         let range = selected_range(focus)?;
-        let lang = Mac::current_layout()?;
-        let tail = engine::reading::<Mac>(buffered, lang);
-        let query = query_replacement(
-            &value,
-            range,
-            &format!("{expected}{tail}"),
-            &format!("{replacement}{tail}"),
-        )?;
+        let query = query_replacement(&value, range, expected, replacement)?;
         let replacement = CFString::new(&query);
         let caret = CFRange {
             location: query.encode_utf16().count() as isize,
@@ -691,8 +682,7 @@ pub(super) fn replace_spotlight_query(
             return None;
         }
         let caret_value = core_foundation::base::CFType::wrap_under_create_rule(caret_value);
-        if !engine.replacement_valid(generation)
-            || focused_target().as_ref() != Some(focus)
+        if !engine.replacement_valid_for(generation, focus)
             || selected_range(focus).is_none_or(|current| {
                 current.location != range.location || current.length != range.length
             })
@@ -710,8 +700,7 @@ pub(super) fn replace_spotlight_query(
             &query,
             || text_snapshot(engine, focus, generation),
             || {
-                if !engine.replacement_valid(generation) || focused_target().as_ref() != Some(focus)
-                {
+                if !engine.replacement_valid_for(generation, focus) {
                     return None;
                 }
                 ax_write_may_have_applied(AXUIElementSetAttributeValue(
@@ -832,6 +821,14 @@ mod tests {
             ("של thermal", 7, 3, "her", "hrough", "של through"),
             ("🙂 thermal", 7, 3, "her", "hrough", "🙂 through"),
             ("therx", 5, 0, "herx", "hroughx", "throughx"),
+            (
+                "find recieve thermal",
+                16,
+                4,
+                "recieve the",
+                "receive the",
+                "find receive the",
+            ),
         ] {
             assert_eq!(
                 query_replacement(value, CFRange { location, length }, expected, replacement)

@@ -87,14 +87,19 @@ impl Platform for Mac {
         }
         plan.preserves_buffered_layout(&engine.buffered(), Self::current_layout(), target_layout)
     }
-    fn injection_finished() -> bool {
-        // Reserved before deletion starts, so releasing input cannot fail to allocate.
+    fn injection_finished() {
+        // Reserved before editing starts, so releasing input cannot fail to allocate.
         let input = crate::types::lock_forgiving(deferred_input());
-        let invalidates = unsafe { !deferred_gestures_only(&input.input.events) };
         if let Some(marker) = &input.finish {
             unsafe { CGEventPost(KCG_HID_EVENT_TAP, marker.event) };
         }
-        invalidates
+    }
+    fn input_replay_pending(_: &AtomicBool) -> bool {
+        let input = crate::types::lock_forgiving(deferred_input());
+        input.input.active || input.replaying
+    }
+    fn capture_pending(injector: &AtomicBool) -> bool {
+        Self::input_replay_pending(injector)
     }
     fn input_allowed() -> bool {
         use objc::{class, msg_send, sel, sel_impl};
@@ -248,6 +253,7 @@ const KCG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 /// Caps Lock's flag. Unlike the others it is a latch: the bit *is* the state,
 /// rather than saying whether a key is being held.
 const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
+const SHORTCUT_FLAGS: u64 = 0x009c_0000; // Ctrl, Option, Command, Fn
 
 // Sent by the OS (not the user) when it forcibly disables our tap: either a
 // callback ran too long (`ByTimeout`) or a security / user-input event tripped
@@ -564,6 +570,7 @@ impl<T> DeferredInput<T> {
 struct NativeDeferredInput {
     input: DeferredInput<DeferredEvent>,
     finish: Option<DeferredEvent>,
+    replaying: bool,
 }
 fn deferred_input() -> &'static Mutex<NativeDeferredInput> {
     static INPUT: OnceLock<Mutex<NativeDeferredInput>> = OnceLock::new();
@@ -588,42 +595,49 @@ fn arm_deferred_input(engine: &Engine<Mac>, generation: u64) -> Option<()> {
     Some(())
 }
 
-fn gesture_input(kind: u32, key: Key, flags: u64) -> bool {
-    match kind {
-        KCG_EVENT_FLAGS_CHANGED => Mac::is_modifier(key),
-        KCG_EVENT_KEY_UP => true,
-        KCG_EVENT_KEY_DOWN => key == Key::Space && flags & 0x001d_0000 == 0,
-        _ => false,
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayContext {
+    Gestures,
+    Typing,
+    Unknown,
 }
 
-unsafe fn deferred_gestures_only(events: &[DeferredEvent]) -> bool {
-    queued_gestures(events.iter().map(|event| {
-        let key = key_from_code(
-            CGEventGetIntegerValueField(event.event, KCG_KEYBOARD_EVENT_KEYCODE) as u16,
-        );
-        (event.kind, key, CGEventGetFlags(event.event))
-    }))
-}
-
-fn queued_gestures(events: impl Iterator<Item = (u32, Key, u64)>) -> bool {
+fn replay_context(events: impl Iterator<Item = (u32, Key, u64)>) -> ReplayContext {
     let mut held = HashSet::new();
+    let mut typing = false;
+    let mut non_shift_modifier = false;
     for (kind, key, flags) in events {
-        if !gesture_input(kind, key, flags) {
-            return false;
-        }
-        if kind == KCG_EVENT_FLAGS_CHANGED {
-            if let Some(bit) = device_flag(key) {
-                if flags & bit != 0 {
-                    held.insert(key);
-                } else {
-                    held.remove(&key);
+        match kind {
+            KCG_EVENT_FLAGS_CHANGED if Mac::is_modifier(key) => {
+                non_shift_modifier |= key != Key::ShiftLeft && key != Key::ShiftRight;
+                if let Some(bit) = device_flag(key) {
+                    if flags & bit != 0 {
+                        held.insert(key);
+                    } else {
+                        held.remove(&key);
+                    }
                 }
             }
+            KCG_EVENT_KEY_UP => {}
+            KCG_EVENT_KEY_DOWN
+                if key == Key::Space && flags & (SHORTCUT_FLAGS | FLAG_ALPHA_SHIFT) == 0 => {}
+            KCG_EVENT_KEY_DOWN
+                if flags & SHORTCUT_FLAGS == 0
+                    && (Mac::english_char_plain(key).is_some()
+                        || Mac::hebrew_char(key).is_some()) =>
+            {
+                typing = true;
+            }
+            _ => return ReplayContext::Unknown,
         }
     }
-    // Keep gesture context only for completed modifier sequences.
-    held.is_empty()
+    if typing && !non_shift_modifier {
+        ReplayContext::Typing
+    } else if !typing && held.is_empty() {
+        ReplayContext::Gestures
+    } else {
+        ReplayContext::Unknown
+    }
 }
 
 unsafe fn replay_deferred(
@@ -631,12 +645,17 @@ unsafe fn replay_deferred(
     proxy: CGEventTapProxy,
     events: Vec<DeferredEvent>,
 ) {
-    let gestures_only = deferred_gestures_only(&events);
-    if !gestures_only {
+    let context = replay_context(events.iter().map(|event| {
+        let key = key_from_code(
+            CGEventGetIntegerValueField(event.event, KCG_KEYBOARD_EVENT_KEYCODE) as u16,
+        );
+        (event.kind, key, CGEventGetFlags(event.event))
+    }));
+    if context == ReplayContext::Unknown {
         ctx.forget_everything();
     }
     for event in events {
-        if gestures_only {
+        if context != ReplayContext::Unknown {
             capture_event(ctx, event.kind, event.event);
         } else {
             let key = key_from_code(CGEventGetIntegerValueField(
@@ -722,11 +741,14 @@ unsafe extern "C" fn tap_callback(
             let events = input.input.finish(marker as u32);
             if events.is_some() {
                 input.finish.take();
+                input.replaying = true;
             }
             events
         };
         if let Some(events) = events {
             replay_deferred(ctx, proxy, events);
+            crate::types::lock_forgiving(deferred_input()).replaying = false;
+            ctx.resume_after_replacement();
         }
         // Even stale markers must never reach the application as keyboard input.
         return std::ptr::null_mut();
@@ -1300,33 +1322,20 @@ fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Vec<
     if terminator == Some(Key::Return) || expected.chars().count() != erase {
         return None;
     }
-    if !engine.replacement_valid(generation) {
-        return None;
-    }
+    let focus = engine.replacement_focus(generation).flatten()?;
     let buf = engine.buffered();
-    if let Some(source_layout) = verify {
-        let suffix = engine::reading::<Mac>(&buf, source_layout);
-        let expected = format!("{expected}{suffix}");
-        let replacement = format!("{text}{suffix}");
-        let focus = focused_target()?;
-        replace_expected_suffix(engine, &focus, &expected, &replacement, generation)?;
-        return Some(buf);
-    }
-    let focus = focused_target()?;
-    if Mac::app_id(&focus).as_deref() == Some("com.apple.Spotlight") {
-        let replacement = format!("{text}{}", if terminator.is_some() { " " } else { "" });
-        replace_spotlight_query(engine, &focus, &expected, &replacement, &buf, generation)?;
-        return Some(buf);
-    }
-    // Prefer a single native text edit when the control exposes a writable range.
-    let layout = Mac::current_layout()?;
+    let layout = verify.or_else(Mac::current_layout)?;
     let suffix = engine::reading::<Mac>(&buf, layout);
     let replacement = format!(
         "{text}{}{suffix}",
         if terminator.is_some() { " " } else { "" }
     );
     let expected = format!("{expected}{suffix}");
-    replace_expected_suffix(engine, &focus, &expected, &replacement, generation)?;
+    if Mac::app_id(&focus).as_deref() == Some("com.apple.Spotlight") {
+        replace_spotlight_query(engine, &focus, &expected, &replacement, generation)?;
+    } else {
+        replace_expected_suffix(engine, &focus, &expected, &replacement, generation)?;
+    }
 
     Some(buf)
 }
@@ -1793,32 +1802,49 @@ mod setup_tests {
     }
 
     #[test]
-    fn only_modifier_taps_and_plain_spaces_keep_correction_gestures() {
-        for key in [Key::ControlLeft, Key::ShiftRight, Key::CapsLock] {
-            assert!(gesture_input(KCG_EVENT_FLAGS_CHANGED, key, 0));
+    fn replay_tracks_plain_typing_and_shift_without_trusting_shortcuts_or_navigation() {
+        let space = (KCG_EVENT_KEY_DOWN, Key::Space, 0);
+        let shift = (KCG_EVENT_FLAGS_CHANGED, Key::ShiftLeft, 0x0002_0002);
+        let letter = (KCG_EVENT_KEY_DOWN, Key::KeyA, 0x0002_0002);
+        let release = (KCG_EVENT_KEY_UP, Key::KeyA, 0x0002_0002);
+        assert_eq!(
+            replay_context([space, release].into_iter()),
+            ReplayContext::Gestures
+        );
+        assert_eq!(
+            replay_context([space, shift, letter, release, space].into_iter()),
+            ReplayContext::Typing
+        );
+        for disruptive in [
+            (KCG_EVENT_KEY_DOWN, Key::KeyV, 0x0010_0000),
+            (KCG_EVENT_KEY_DOWN, Key::KeyA, 0x0008_0000),
+            (KCG_EVENT_KEY_DOWN, Key::KeyA, 0x0080_0000),
+            (KCG_EVENT_KEY_DOWN, Key::Return, 0),
+            (KCG_EVENT_KEY_DOWN, Key::Backspace, 0),
+            (KCG_EVENT_KEY_DOWN, Key::LeftArrow, 0),
+            (KCG_EVENT_FLAGS_CHANGED, Key::CapsLock, FLAG_ALPHA_SHIFT),
+            (KCG_EVENT_LEFT_MOUSE_DOWN, Key::KeyA, 0),
+            (KCG_EVENT_LEFT_MOUSE_UP, Key::KeyA, 0),
+            (KCG_EVENT_LEFT_MOUSE_DRAGGED, Key::KeyA, 0),
+        ] {
+            assert_eq!(
+                replay_context([letter, disruptive].into_iter()),
+                ReplayContext::Unknown,
+                "{disruptive:?}"
+            );
         }
-        assert!(gesture_input(KCG_EVENT_KEY_DOWN, Key::Space, 0));
-        assert!(gesture_input(KCG_EVENT_KEY_UP, Key::Space, 0x0002_0000));
-        assert!(gesture_input(KCG_EVENT_KEY_UP, Key::KeyA, 0));
-        assert!(!gesture_input(KCG_EVENT_KEY_DOWN, Key::KeyA, 0));
-        for flags in [0x0001_0000, 0x0004_0000, 0x0008_0000, 0x0010_0000] {
-            assert!(!gesture_input(KCG_EVENT_KEY_DOWN, Key::Space, flags));
-        }
-        for key in [Key::KeyA, Key::Return, Key::Backspace, Key::LeftArrow] {
-            assert!(!gesture_input(KCG_EVENT_KEY_DOWN, key, 0));
-        }
-        assert!(!gesture_input(KCG_EVENT_LEFT_MOUSE_DOWN, Key::KeyA, 0));
-        assert!(!gesture_input(KCG_EVENT_LEFT_MOUSE_UP, Key::KeyA, 0));
-        assert!(!gesture_input(KCG_EVENT_LEFT_MOUSE_DRAGGED, Key::KeyA, 0));
     }
 
     #[test]
     fn deferred_releases_use_physical_hold_and_double_tap_limits() {
         let down = (KCG_EVENT_FLAGS_CHANGED, Key::ControlLeft, 0x0000_0001);
         let up = (KCG_EVENT_FLAGS_CHANGED, Key::ControlLeft, 0);
-        assert!(queued_gestures([down, up].into_iter()));
-        assert!(queued_gestures([up].into_iter()));
-        assert!(!queued_gestures([down].into_iter()));
+        assert_eq!(
+            replay_context([down, up].into_iter()),
+            ReplayContext::Gestures
+        );
+        assert_eq!(replay_context([up].into_iter()), ReplayContext::Gestures);
+        assert_eq!(replay_context([down].into_iter()), ReplayContext::Unknown);
 
         let engine = Engine::<Mac>::new(
             Dict::of(&["receive"]),
