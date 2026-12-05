@@ -57,7 +57,6 @@ impl<P: Platform> AppState<P> {
             self.last_action_tap = None;
             self.pending_undo = false;
             self.pending_conversion = false;
-            self.pending_suggestion = None;
             self.shortcut_bindings = Some((
                 config.action_shortcut.clone(),
                 config.completion_shortcut.clone(),
@@ -95,7 +94,6 @@ impl<P: Platform> AppState<P> {
         self.last_action_tap = None;
         self.pending_undo = false;
         self.pending_conversion = false;
-        self.pending_suggestion = None;
     }
 }
 

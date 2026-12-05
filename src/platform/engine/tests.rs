@@ -1165,7 +1165,7 @@ fn command_modifiers_cancel_pending_keycode_replacement() {
         s.tap(modifier);
         assert_eq!(s.engine.lock().generation, generation);
         if completion {
-            assert_eq!(s.engine.lock().pending_suggestion, Some(false));
+            assert_eq!(s.engine.lock().suggestion_requests, [false]);
             s.proceed.send(()).unwrap();
             s.pending();
         }
@@ -2642,13 +2642,15 @@ fn suggestions_and_conversion_recover_without_retyping() {
     std::fs::write(&path, "").unwrap();
     crate::complete::reload_user_files();
 
-    // Rapid taps coalesce to one queued step instead of disappearing.
+    // Every rapid tap should land in the same order as deliberate taps.
     let reference = Session::new();
     reference.type_text("keyb");
-    for _ in 0..2 {
+    let mut choices = Vec::new();
+    for _ in 0..4 {
         reference.tap(Simulated::SHIFT_RIGHT);
         reference.pending();
         reference.finish();
+        choices.push(reference.text());
     }
     let s = Session::new();
     s.type_text("keyb");
@@ -2657,12 +2659,16 @@ fn suggestions_and_conversion_recover_without_retyping() {
     for _ in 0..3 {
         s.tap(Simulated::SHIFT_RIGHT);
     }
-    s.proceed.send(()).unwrap();
-    s.pending();
+    assert_eq!(s.engine.lock().suggestion_requests, [false, false, false]);
+    for expected in &choices[..3] {
+        s.proceed.send(()).unwrap();
+        s.pending();
+        assert_eq!(s.text(), *expected);
+    }
     s.finish();
-    assert_eq!(s.text(), reference.text());
-    assert!(s.engine.lock().pending_suggestion.is_none());
-    for cancel in ["typing", "click", "focus", "overflow"] {
+    assert_eq!(s.text(), choices[3]);
+    assert!(s.engine.lock().suggestion_requests.is_empty());
+    for cancel in ["typing", "space", "click", "focus", "overflow"] {
         let s = Session::new();
         s.type_text("keyb");
         s.tap(Simulated::SHIFT_RIGHT);
@@ -2670,13 +2676,14 @@ fn suggestions_and_conversion_recover_without_retyping() {
         s.tap(Simulated::SHIFT_RIGHT);
         match cancel {
             "typing" => s.type_text("x"),
+            "space" => s.type_text(" "),
             "click" => s.engine.mouse_click(),
             "focus" => FOCUS.store(2, Ordering::SeqCst),
             _ => s.type_text(&"x".repeat(crate::types::MAX_WORD_KEYS + 1)),
         }
         s.finish();
         assert!(s.ready.try_recv().is_err(), "queued tap survived {cancel}");
-        assert!(s.engine.lock().pending_suggestion.is_none());
+        assert!(s.engine.lock().suggestion_requests.is_empty());
         FOCUS.store(1, Ordering::SeqCst);
     }
 
@@ -7972,7 +7979,30 @@ fn spelling_preview_is_passive_and_commits_only_on_trusted_typing() {
         let cycle = st.cycle.as_ref().unwrap();
         cycle.candidates[cycle.index].clone()
     };
-    completion.type_text(" ");
+    let (ready, reached) = mpsc::sync_channel(0);
+    let (proceed, resume) = mpsc::channel();
+    *FOCUS_GATE.lock().unwrap() = Some(FocusGate {
+        ready,
+        proceed: resume,
+    });
+    completion.engine.key_press(Simulated::SHIFT_LEFT);
+    completion.engine.key_release(Simulated::SHIFT_LEFT);
+    reached.recv_timeout(Duration::from_secs(3)).unwrap();
+    let (accept_ready, accept_reached) = mpsc::sync_channel(0);
+    let (accept_proceed, accept_resume) = mpsc::channel();
+    *FOCUS_GATE.lock().unwrap() = Some(FocusGate {
+        ready: accept_ready,
+        proceed: accept_resume,
+    });
+    let engine = Arc::clone(&completion.engine);
+    let accept = thread::spawn(move || engine.key_press(' '));
+    accept_reached.recv_timeout(Duration::from_secs(3)).unwrap();
+    proceed.send(()).unwrap();
+    completion.suggestions_ready();
+    accept_proceed.send(()).unwrap();
+    accept.join().unwrap();
+    completion.engine.injector.text.lock().unwrap().push(' ');
+    completion.engine.key_release(' ');
     completion.pending();
     completion.finish();
     assert_eq!(completion.text(), format!("{expected} "));
@@ -8296,7 +8326,7 @@ fn failed_preparation_keeps_queued_words_moving() {
                 FOCUS.store(2, Ordering::SeqCst);
                 s.type_while_checking("keyb");
                 s.tap(Simulated::SHIFT_RIGHT);
-                assert_eq!(s.engine.lock().pending_suggestion, Some(false));
+                assert_eq!(s.engine.lock().suggestion_requests, [false]);
                 Some(("keyb", "keyboard"))
             }
             "enter-convert" => {
@@ -8349,6 +8379,60 @@ fn failed_preparation_keeps_queued_words_moving() {
         ALLOW_LAYOUT_SWITCH.store(false, Ordering::SeqCst);
         INPUT_ALLOWED.store(true, Ordering::SeqCst);
     }
+    for suffix in ["keyboad ", "keyboa", "keyb"] {
+        let s = Session::new();
+        let (ready, reached) = mpsc::sync_channel(0);
+        let (proceed, resume) = mpsc::channel();
+        *PREPARE_GATE.lock().unwrap() = Some(FocusGate {
+            ready,
+            proceed: resume,
+        });
+        PREPARE_ALLOWED.store(false, Ordering::SeqCst);
+        s.type_while_checking("recieve ");
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        s.type_while_checking(suffix);
+        if suffix == "keyb" {
+            s.tap(Simulated::SHIFT_RIGHT);
+        }
+        PREPARE_ALLOWED.store(true, Ordering::SeqCst);
+        proceed.send(()).unwrap();
+        if suffix == "keyboa" {
+            s.idle();
+            assert_eq!(
+                reading::<Simulated>(&s.engine.lock().keys, Language::English),
+                "keyboa"
+            );
+            s.type_while_checking("d ");
+        }
+        s.pending();
+        s.finish();
+        let end = if suffix == "keyb" { "" } else { " " };
+        assert_eq!(s.text(), format!("recieve keyboard{end}"));
+        assert_eq!(s.engine.control.fixed_count(), 1);
+    }
+
+    let s = Session::new();
+    s.type_text("recieve ");
+    s.pending();
+    s.finish();
+    let (ready, reached) = mpsc::sync_channel(0);
+    let (proceed, resume) = mpsc::channel();
+    *PREPARE_GATE.lock().unwrap() = Some(FocusGate {
+        ready,
+        proceed: resume,
+    });
+    PREPARE_ALLOWED.store(false, Ordering::SeqCst);
+    s.type_while_checking("keyboad ");
+    reached.recv_timeout(Duration::from_secs(3)).unwrap();
+    s.type_while_checking("alpha");
+    PREPARE_ALLOWED.store(true, Ordering::SeqCst);
+    proceed.send(()).unwrap();
+    s.idle();
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "recieve keyboad alpha");
+    assert_eq!(s.engine.control.undo_count(), 1);
 }
 
 #[cfg(target_os = "linux")]
@@ -8702,8 +8786,8 @@ fn first_suggestion_tap_survives_an_automatic_replacement() {
                 s.type_text(prefix);
                 s.tap(key);
                 assert_eq!(
-                    s.engine.lock().pending_suggestion,
-                    Some(key == Simulated::SHIFT_LEFT)
+                    s.engine.lock().suggestion_requests,
+                    [key == Simulated::SHIFT_LEFT]
                 );
                 if cancel {
                     s.type_text("x");

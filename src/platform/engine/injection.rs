@@ -64,6 +64,18 @@ impl<P: Platform> RetryContext<P> {
     }
 }
 
+fn last_finished_word<P: Platform>(text: &[Typed<P::Key>]) -> Option<(usize, usize, usize)> {
+    let end = text.iter().rposition(|typed| P::is_terminator(typed.key))?;
+    let word_end = text[..=end]
+        .iter()
+        .rposition(|typed| !P::is_terminator(typed.key))?;
+    let start = text[..word_end]
+        .iter()
+        .rposition(|typed| P::is_terminator(typed.key))
+        .map_or(0, |index| index + 1);
+    Some((start, word_end, end))
+}
+
 pub(super) enum Commit {
     Fix {
         from: String,
@@ -120,6 +132,91 @@ impl<P: Platform> Plan<P> {
 }
 
 impl<P: Platform> AppState<P> {
+    /// Account for keys that reached the editor while the refused edit was waiting.
+    fn recover_buffered_typing(&mut self, focus: Option<Arc<P::Focus>>, layout: Language) {
+        let buffered = self.buffered_keys.to_vec();
+        let mut text = self.keys.to_vec();
+        let first_complete = !self.no_fix;
+        let leading_spaces = buffered
+            .iter()
+            .take_while(|typed| P::is_terminator(typed.key))
+            .count();
+        let preserves_finished_word = text.is_empty() && leading_spaces == buffered.len();
+        let accepted_offer = leading_spaces != 0
+            && !text.is_empty()
+            && self
+                .pending_learning
+                .as_ref()
+                .is_some_and(|pending| pending.from.is_none());
+        text.extend_from_slice(&buffered);
+        self.recheck_replayed_words(
+            &text,
+            first_complete && !accepted_offer,
+            focus,
+            Some(layout),
+        );
+
+        if let Some((start, word_end, end)) = last_finished_word::<P>(&text) {
+            self.deletion_tail = ((first_complete || start > 0)
+                && word_end + 1 - start <= crate::types::MAX_WORD_KEYS
+                && end - word_end <= MAX_UNDO_SPACES)
+                .then(|| text[start..=end].to_vec());
+        } else if preserves_finished_word {
+            if let Some(tail) = &mut self.deletion_tail {
+                if tail.len() + buffered.len() <= crate::types::MAX_WORD_KEYS + MAX_UNDO_SPACES {
+                    tail.extend_from_slice(&buffered);
+                } else {
+                    self.deletion_tail = None;
+                }
+            }
+        }
+        if let Some(boundary) = text.iter().rposition(|typed| P::is_terminator(typed.key)) {
+            text.drain(..=boundary);
+            self.no_fix = false;
+        }
+        self.keys.replace_with(text.iter().copied());
+        self.no_fix |= !text.is_empty() && self.keys.is_empty();
+
+        match &mut self.last_action {
+            Some(LastAction::Fixed(fix)) => {
+                if leading_spaces != 0 && fix.suffix.chars().all(|ch| ch == ' ') {
+                    fix.trailing_spaces
+                        .extend_from_slice(&buffered[..leading_spaces]);
+                    fix.keep.clear();
+                }
+                for typed in buffered {
+                    self.push_fix_suffix_key(typed, Some(layout));
+                }
+            }
+            Some(action) if preserves_finished_word => {
+                if let Some(spaces) = action
+                    .trailing_spaces_mut()
+                    .filter(|spaces| spaces.len() + buffered.len() <= MAX_UNDO_SPACES)
+                {
+                    spaces.extend(buffered);
+                } else {
+                    self.last_action = None;
+                }
+            }
+            _ => self.last_action = None,
+        }
+        if self.keys.is_empty() && !self.no_fix && self.last_action.is_none() {
+            self.last_action = self.deletion_tail.as_ref().and_then(|tail| {
+                let end = tail.iter().position(|typed| P::is_terminator(typed.key))?;
+                let (separator, spaces) = tail[end..].split_first()?;
+                (spaces.len() <= MAX_UNDO_SPACES).then(|| LastAction::Unchanged {
+                    keys: tail[..end].to_vec(),
+                    terminator: Some(separator.key),
+                    trailing_spaces: spaces.to_vec(),
+                    layout: Some(layout),
+                })
+            });
+        }
+        self.cycle = None;
+        self.pending_learning = None;
+        self.finish_completion_use(accepted_offer);
+    }
+
     /// Physical replay keys and modifiers must be up before a keycode batch.
     #[cfg(target_os = "linux")]
     pub(super) fn replay_keys_held(&self, keys: &[P::Key]) -> bool {
@@ -387,7 +484,7 @@ impl<P: Platform> Engine<P> {
         let automatic = matches!(&commit, Some(Commit::Fix { rule: Some(_), .. }));
 
         if !self.replacement_valid(generation) {
-            self.abort_before_injection(generation, retry, gate);
+            self.abort_before_injection(generation, retry, true, gate);
             return;
         }
         let mut target_layout = match &commit {
@@ -421,21 +518,22 @@ impl<P: Platform> Engine<P> {
             prepared = P::prepare_injection(self, &plan, generation, None);
         }
         if !prepared {
-            self.abort_before_injection(generation, retry, gate);
+            self.abort_before_injection(generation, retry, true, gate);
             return;
         }
         if plan
             .verify
             .is_some_and(|source| Some(source) != previous_layout)
         {
-            self.abort_before_injection(generation, retry, gate);
+            self.abort_before_injection(generation, retry, false, gate);
             return;
         }
+        let layout_stayed = target_layout.is_none() || previous_layout == target_layout;
         if !self.confirm_replacement_layout(commit.as_ref(), generation)
             || !plan.preserves_buffered_layout(&self.buffered(), previous_layout, target_layout)
         {
             self.restore_unedited_layout(generation, previous_layout, target_layout);
-            self.abort_before_injection(generation, retry, gate);
+            self.abort_before_injection(generation, retry, layout_stayed, gate);
             return;
         }
         let phrase_boundary = plan.terminator.is_some_and(P::is_line_break);
@@ -453,7 +551,7 @@ impl<P: Platform> Engine<P> {
         let Some(buffered) = P::inject(self, plan, generation) else {
             if !P::injection_started(&self.injector) {
                 self.restore_unedited_layout(generation, previous_layout, target_layout);
-                self.abort_before_injection(generation, retry, gate);
+                self.abort_before_injection(generation, retry, layout_stayed, gate);
                 return;
             }
             let mut st = self.lock();
@@ -634,19 +732,7 @@ impl<P: Platform> Engine<P> {
             // A completed explicit choice must not be reconsidered on acceptance.
             let check_first_word = whole_first_word && (finished.is_empty() || check_kept_word);
             finished.extend_from_slice(&buffered);
-            let finished_word = finished
-                .iter()
-                .rposition(|typed| P::is_terminator(typed.key))
-                .and_then(|end| {
-                    let word_end = finished[..=end]
-                        .iter()
-                        .rposition(|typed| !P::is_terminator(typed.key))?;
-                    let start = finished[..word_end]
-                        .iter()
-                        .rposition(|typed| P::is_terminator(typed.key))
-                        .map_or(0, |index| index + 1);
-                    Some((start, word_end, end))
-                });
+            let finished_word = last_finished_word::<P>(&finished);
             let deletion_tail = finished_word
                 .filter(|&(start, word_end, end)| {
                     (whole_first_word || start > 0)
@@ -822,11 +908,12 @@ impl<P: Platform> Engine<P> {
         }
         let undo = std::mem::take(&mut st.pending_undo);
         let conversion = std::mem::take(&mut st.pending_conversion);
-        let suggestion = st.pending_suggestion.take();
         if undo && conversion && st.generation != st.replacement_generation {
+            st.suggestion_requests.clear();
             self.perform_action(st, false);
             self.ensure_word_check_worker();
         } else if undo && matches!(st.last_action, Some(LastAction::Fixed(_))) {
+            st.suggestion_requests.clear();
             let retry = RetryContext::capture(&st, None);
             let Some(LastAction::Fixed(fix)) = st.last_action.take() else {
                 unreachable!();
@@ -836,8 +923,8 @@ impl<P: Platform> Engine<P> {
             } else {
                 self.undo_fix(st, fix, retry);
             }
-        } else if let Some(correction) = suggestion {
-            self.queue_suggestion(st, correction);
+        } else if !st.suggestion_requests.is_empty() {
+            self.start_suggestion_worker(st);
         } else {
             drop(st);
             self.ensure_word_check_worker();
@@ -882,6 +969,7 @@ impl<P: Platform> Engine<P> {
         self: &Arc<Self>,
         generation: u64,
         retry: Option<RetryContext<P>>,
+        layout_stayed: bool,
         gate: ReplaceGuard<'_, AppState<P>>,
     ) {
         if self.lock().generation != generation {
@@ -894,9 +982,11 @@ impl<P: Platform> Engine<P> {
             return;
         }
         if let Some(retry) = retry.filter(|retry| {
-            st.buffered_keys.is_empty()
-                && (layout.is_none() || retry.clear_phrase_on_commit || retry.layout == layout)
-                && st.focus == focus
+            (if st.buffered_keys.is_empty() {
+                layout.is_none() || retry.clear_phrase_on_commit || retry.layout == layout
+            } else {
+                layout_stayed && layout.is_some() && retry.layout == layout
+            }) && st.focus == focus
                 && (!P::requires_focus() || focus.is_some())
                 && mode == Some(st.mode)
                 && mode != Some(crate::config::AppMode::Off)
@@ -906,12 +996,14 @@ impl<P: Platform> Engine<P> {
             st.deletion_tail = retry.deletion_tail;
             st.no_fix = retry.no_fix;
             st.last_action = retry.last_action;
-            st.cycle = retry.cycle;
+            st.cycle = retry.cycle.filter(|cycle| !cycle.preview);
             st.pending_learning = retry.pending_learning;
             st.pending_undo = false;
             st.pending_conversion = false;
-            st.pending_suggestion = None;
             st.preserved_word_tail = None;
+            if let Some(layout) = layout.filter(|_| !st.buffered_keys.is_empty()) {
+                st.recover_buffered_typing(focus.map(Arc::new), layout);
+            }
         } else {
             st.invalidate_text();
         }

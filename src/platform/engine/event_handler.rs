@@ -1,7 +1,7 @@
 //! Physical input capture, held-key tracking, and focus validation.
 
 use super::gesture_detector::{shortcut_matches, within_window};
-use super::word_buffer::MAX_UNDO_SPACES;
+use super::word_buffer::{MAX_SUGGESTION_REQUESTS, MAX_UNDO_SPACES};
 use super::{AppState, Engine, LastAction, Platform, Typed, TAP_MAX};
 use crate::types::Language;
 #[cfg(target_os = "linux")]
@@ -315,8 +315,8 @@ impl<P: Platform> Engine<P> {
         } else if preserve_spaces && !accepted_preview {
             if st.suggestion_worker && !st.captures_replacement() {
                 st.generation = st.generation.wrapping_add(1);
-                st.suggestion_requests.clear();
             }
+            st.suggestion_requests.clear();
             st.cycle = None;
         }
         let shift = if P::english_char_plain(key).is_some_and(|c| c.is_ascii_alphabetic()) {
@@ -707,15 +707,12 @@ impl<P: Platform> Engine<P> {
         if !self.control.is_enabled() {
             return;
         }
-        if st.is_replacing {
-            if !st.captures_replacement()
-                || (!st.selection_replacing
-                    && (key == P::SHIFT_LEFT
-                        || key == P::SHIFT_RIGHT
-                        || P::QUEUE_UNDO_DURING_REPLACEMENT))
-            {
-                st.pending_suggestion = Some(is_correction);
-            }
+        if st.captures_replacement()
+            && (st.selection_replacing
+                || !(key == P::SHIFT_LEFT
+                    || key == P::SHIFT_RIGHT
+                    || P::QUEUE_UNDO_DURING_REPLACEMENT))
+        {
             return;
         }
         self.queue_suggestion(st, is_correction);
@@ -726,10 +723,18 @@ impl<P: Platform> Engine<P> {
         mut st: MutexGuard<'_, AppState<P>>,
         correction: bool,
     ) {
-        if st.suggestion_requests.len() < 32 {
+        if st.suggestion_requests.len() < MAX_SUGGESTION_REQUESTS {
             st.suggestion_requests.push_back(correction);
         }
-        if st.suggestion_worker {
+        self.start_suggestion_worker(st);
+    }
+
+    pub(super) fn start_suggestion_worker(self: &Arc<Self>, mut st: MutexGuard<'_, AppState<P>>) {
+        if st.suggestion_requests.is_empty()
+            || st.suggestion_worker
+            || st.is_replacing
+            || P::input_replay_pending(&self.injector)
+        {
             return;
         }
         st.suggestion_worker = true;
@@ -737,6 +742,10 @@ impl<P: Platform> Engine<P> {
         let engine = Arc::clone(self);
         std::thread::spawn(move || loop {
             let mut st = engine.lock();
+            if st.is_replacing || P::input_replay_pending(&engine.injector) {
+                st.suggestion_worker = false;
+                return;
+            }
             let Some(correction) = st.suggestion_requests.pop_front() else {
                 st.suggestion_worker = false;
                 drop(st);

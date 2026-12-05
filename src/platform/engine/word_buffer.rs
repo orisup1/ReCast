@@ -18,6 +18,7 @@ pub(super) const MAX_UNDO_SPACES: usize = 32;
 /// correction — letters and spaces both — is recorded here; past the limit
 /// the correction can no longer be undone.
 pub(super) const MAX_UNDO_SUFFIX: usize = MAX_UNDO_SPACES;
+pub(super) const MAX_SUGGESTION_REQUESTS: usize = 32;
 
 /// One key of the word being typed, with the shift state it was typed under.
 /// The buffer holds key *positions*, which carry no case of their own, so the
@@ -256,8 +257,6 @@ pub struct AppState<P: Platform> {
     pub(super) pending_undo: bool,
     /// Whether the queued action uses double-tap undo/conversion semantics.
     pub(super) pending_conversion: bool,
-    /// Coalesce rapid suggestion taps while the previous offer is landing.
-    pub(super) pending_suggestion: Option<bool>,
     pub(super) shortcut_bindings: Option<(String, String, String, String)>,
     /// A key combination shaped like a layout-switch hotkey has been pressed and
     /// the modifiers holding it have not all come back up yet. When they do, the
@@ -268,6 +267,7 @@ pub struct AppState<P: Platform> {
     pub last_action: Option<LastAction<P>>,
     /// The completion cycle in progress, if the user is tapping through guesses.
     pub cycle: Option<Cycle<P>>,
+    /// Ordered completion and spelling taps, including those received during an edit.
     pub(super) suggestion_requests: VecDeque<bool>,
     pub(super) suggestion_worker: bool,
     pub(super) word_checks: VecDeque<super::correction_pipeline::WordCheck<P>>,
@@ -327,7 +327,6 @@ impl<P: Platform> AppState<P> {
             last_action_tap: None,
             pending_undo: false,
             pending_conversion: false,
-            pending_suggestion: None,
             shortcut_bindings: None,
             layout_hotkey: false,
             last_action: None,
@@ -449,12 +448,8 @@ impl<P: Platform> AppState<P> {
         if !matches!(self.last_action, Some(LastAction::Fixed(_))) {
             return;
         }
-        match layout.map(|lang| reading::<P>(&[typed], lang)) {
-            Some(text) => {
-                for ch in text.chars() {
-                    self.push_fix_suffix(ch);
-                }
-            }
+        match layout.and_then(|lang| reading::<P>(&[typed], lang).chars().next()) {
+            Some(ch) => self.push_fix_suffix(ch),
             None => self.last_action = None,
         }
     }

@@ -223,14 +223,15 @@ Only bare taps shorter than 300 ms count; double taps must finish within 500 ms
 of each other. Holding a modifier or using it in a chord keeps its normal behavior.
 Completion, spelling-suggestion, and Ctrl action taps tolerate the last letter
 or Space still being released; pressing a new key under Ctrl remains a normal
-keyboard shortcut. Rapid suggestion taps while an offer is landing queue one
-additional step; typing, cursor movement, or a focus change cancels that step.
+keyboard shortcut. Rapid suggestion taps while an offer is landing are processed
+in order. Typing, cursor movement, or a focus change cancels queued steps.
 On every platform, suggestion search runs off the keyboard capture thread, so
 slow lookups do not hold up your next keystroke. Rapid taps during a search are
 queued; typing, adding spaces, navigation, or changing shortcuts cancels stale
 results before they can edit your text.
-If a layout query or requested switch temporarily fails before editing starts,
-the same gesture can retry the tracked word without retyping it.
+When a correction fails before editing starts, typing in the same field and
+layout stays tracked. The same gesture can retry the tracked word without
+retyping it.
 After cursor movement, an explicit request can complete, correct, or convert the
 keys typed since that movement. Previously existing text stays untouched;
 clicking or starting in a newly focused target allows the first freshly typed

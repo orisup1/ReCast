@@ -1,7 +1,9 @@
 //! Automatic correction, explicit suggestions, and replacement planning.
 
 use super::injection::{Commit, RetryContext};
-use super::word_buffer::{hebrew_char, non_empty, Retype, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX};
+use super::word_buffer::{
+    hebrew_char, non_empty, Retype, MAX_SUGGESTION_REQUESTS, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX,
+};
 use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Plan, Platform, Typed,
 };
@@ -367,7 +369,7 @@ impl<P: Platform> Engine<P> {
             || st.word_checks.is_empty()
             || st.is_replacing
             || st.suggestion_worker
-            || st.pending_suggestion.is_some()
+            || !st.suggestion_requests.is_empty()
             || st.cycle.is_some()
         {
             return;
@@ -379,7 +381,7 @@ impl<P: Platform> Engine<P> {
             let mut st = engine.lock();
             if st.is_replacing
                 || st.suggestion_worker
-                || st.pending_suggestion.is_some()
+                || !st.suggestion_requests.is_empty()
                 || st.cycle.is_some()
             {
                 st.word_check_worker = false;
@@ -637,12 +639,14 @@ impl<P: Platform> Engine<P> {
             let mut retry = RetryContext::capture(&st, Some(source_layout));
             if following.is_empty() {
                 retry.keys.clear();
-                retry.last_action = Some(LastAction::Unchanged {
-                    keys: keys.clone(),
-                    terminator: Some(key),
-                    trailing_spaces: Vec::new(),
-                    layout: Some(source_layout),
-                });
+                if !matches!(retry.last_action, Some(LastAction::Fixed(_))) {
+                    retry.last_action = Some(LastAction::Unchanged {
+                        keys: keys.clone(),
+                        terminator: Some(key),
+                        trailing_spaces: Vec::new(),
+                        layout: Some(source_layout),
+                    });
+                }
             }
             let source = reading::<P>(&keys, source_layout);
             let suffix = reading::<P>(&following, source_layout);
@@ -767,21 +771,15 @@ impl<P: Platform> Engine<P> {
         if !self.control.is_enabled() {
             return;
         }
-        if st.is_replacing {
-            let mut st = st;
-            if !st.selection_replacing {
-                st.pending_suggestion = Some(correction);
-            }
-            return;
-        }
         let (mut st, focus) = {
             // Bare rapid taps may change event revision while focus is queried.
             // Text/cursor changes cancel this worker through generation instead.
             let generation = st.generation;
+            let text_presses = st.text_presses;
             drop(st);
             let (focus, mode) = self.read_focus();
             let mut st = self.lock();
-            if st.generation != generation {
+            if st.generation != generation || st.text_presses != text_presses {
                 return;
             }
             if mode.is_none_or(|mode| mode == crate::config::AppMode::Off || mode != st.mode) {
@@ -794,13 +792,24 @@ impl<P: Platform> Engine<P> {
             st.invalidate_text();
             return;
         }
-        if st.is_replacing {
+        if st.is_replacing || P::input_replay_pending(&self.injector) {
+            if !st.selection_replacing {
+                if st.suggestion_requests.len() == MAX_SUGGESTION_REQUESTS {
+                    st.suggestion_requests.pop_back();
+                }
+                st.suggestion_requests.push_front(correction);
+            }
             return;
         }
         self.suggestion_tap(st, correction, false);
     }
 
-    pub(super) fn accept_preview<'a>(self: &'a Arc<Self>, st: MutexGuard<'a, AppState<P>>) {
+    pub(super) fn accept_preview<'a>(self: &'a Arc<Self>, mut st: MutexGuard<'a, AppState<P>>) {
+        st.suggestion_requests.clear();
+        if st.suggestion_worker {
+            // A lookup already in flight must not advance the choice as it is accepted.
+            st.generation = st.generation.wrapping_add(1);
+        }
         P::hide_preview();
         let Some((mut st, focus)) = self.refresh_focus(st) else {
             return;
