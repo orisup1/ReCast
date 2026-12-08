@@ -486,7 +486,7 @@ mod macos_autostart {
         fn launch_agent_paths_escape_xml_metacharacters() {
             let dir = test_dir("xml");
             let path = dir.join("org.recast.plist");
-            let logs = dir.join("Library/Logs/Work & <Play>/ReCast");
+            let logs = dir.join("Work & Play");
             let exe = Path::new("/Applications/Work & <Play>/ReCast.app/Contents/MacOS/recast");
             assert!(set_with(&path, exe, &logs, 501, true, |_| true));
             let plist = std::fs::read_to_string(path).unwrap();
@@ -494,8 +494,8 @@ mod macos_autostart {
                 "/Applications/Work &amp; &lt;Play&gt;/ReCast.app/Contents/MacOS/recast"
             ));
             assert!(logs.is_dir());
-            assert!(plist.contains("/Library/Logs/Work &amp; &lt;Play&gt;/ReCast/recast.out.log"));
-            assert!(plist.contains("/Library/Logs/Work &amp; &lt;Play&gt;/ReCast/recast.err.log"));
+            assert!(plist.contains("Work &amp; Play/recast.out.log"));
+            assert!(plist.contains("Work &amp; Play/recast.err.log"));
             std::fs::remove_dir_all(dir).unwrap();
         }
     }

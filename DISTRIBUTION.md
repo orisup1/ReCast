@@ -42,13 +42,13 @@ notes. Published releases are locked against replacement by this workflow.
 ## Bundled data
 
 The original Hebrew dictionary comes from LibreOffice's Hspell 1.4 word list.
-The v0.9.0 candidate retains the full Hebrew lexicon. The
+ReCast retains the full Hebrew lexicon. The
 [Hspell notice](licenses/hspell.txt) records the upstream sources, AGPL terms,
 and changes. The [FrequencyWords](licenses/frequencywords.txt) and
 [Wiktionary](licenses/hebrew-wiktionary.txt) portions carry CC BY-SA 4.0 terms.
 
 Confirm the terms for distributing these portions together in the embedded
-dictionary before publishing v0.9.0. If relying on the AGPL for binary
+dictionary before publishing release binaries. If relying on the AGPL for binary
 distribution, review its corresponding-source provisions and the scope of
 the covered work. Creative Commons lists GPLv3 one-way compatibility for
 BY-SA 4.0 adaptations. Review any proposed combination under the AGPL's own
