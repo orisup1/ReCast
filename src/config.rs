@@ -14,6 +14,9 @@ pub struct Config {
     pub personal_enabled: bool,
     /// Persist only aggregate counts of automatic corrections and undos by rule.
     pub rule_stats_enabled: bool,
+    /// Use compositor virtual-keyboard input when supported (Linux only).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub wayland_input_enabled: bool,
     /// Require stronger evidence before switching away from the preferred language.
     pub language_preference: LanguagePreference,
     /// Allow short (≤3 char) switches up to frequency rank 30,000, or 50,000
@@ -52,6 +55,34 @@ pub struct Config {
     /// Worst frequency rank a completion may have — the same idea as
     /// `spell_max_rank`, but looser, because a completion is asked for.
     pub complete_max_rank: u32,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            excluded_apps: Vec::new(),
+            layout_only_apps: Vec::new(),
+            manual_only_apps: Vec::new(),
+            undo_shortcut: "none".into(),
+            action_shortcut: "ctrl".into(),
+            completion_shortcut: "right_shift".into(),
+            correction_shortcut: "left_shift".into(),
+            personal_enabled: false,
+            rule_stats_enabled: false,
+            wayland_input_enabled: true,
+            language_preference: LanguagePreference::Balanced,
+            short_enabled: true,
+            split_enabled: true,
+            freq_enabled: true,
+            spell_enabled: true,
+            spell_min_len: DEFAULT_SPELL_MIN_LEN,
+            spell_max_rank: DEFAULT_SPELL_MAX_RANK,
+            spell_max_dist: DEFAULT_SPELL_MAX_DIST,
+            complete_enabled: true,
+            complete_min_len: DEFAULT_COMPLETE_MIN_LEN,
+            complete_max_rank: DEFAULT_COMPLETE_MAX_RANK,
+        }
+    }
 }
 
 /// Shipped spelling defaults balance broader recall with word-length and cost gates.
@@ -141,20 +172,9 @@ impl Config {
             manual_only_apps: parse_excluded_apps(
                 &crate::settings::get("RECAST_MANUAL_ONLY_APPS").unwrap_or_default(),
             ),
-            undo_shortcut: crate::settings::get("RECAST_UNDO_SHORTCUT")
-                .filter(|value| valid_undo_shortcut(value))
-                .unwrap_or_else(|| "none".into()),
-            action_shortcut: crate::settings::get("RECAST_ACTION_SHORTCUT")
-                .filter(|value| valid_action_shortcut(value))
-                .unwrap_or_else(|| "ctrl".into()),
-            completion_shortcut: crate::settings::get("RECAST_COMPLETION_SHORTCUT")
-                .filter(|value| valid_completion_shortcut(value))
-                .unwrap_or_else(|| "right_shift".into()),
-            correction_shortcut: crate::settings::get("RECAST_CORRECTION_SHORTCUT")
-                .filter(|value| valid_completion_shortcut(value))
-                .unwrap_or_else(|| "left_shift".into()),
             personal_enabled: crate::settings::flag("RECAST_PERSONAL", false),
             rule_stats_enabled: crate::settings::flag("RECAST_RULE_STATS", false),
+            wayland_input_enabled: crate::settings::flag("RECAST_WAYLAND_INPUT", true),
             language_preference: crate::settings::get("RECAST_PREFER")
                 .and_then(|value| LanguagePreference::parse(&value))
                 .unwrap_or_default(),
@@ -168,15 +188,52 @@ impl Config {
             complete_enabled: crate::settings::flag("RECAST_COMPLETE", true),
             complete_min_len: env_num("RECAST_COMPLETE_MIN", DEFAULT_COMPLETE_MIN_LEN),
             complete_max_rank: env_num("RECAST_COMPLETE_RANK", DEFAULT_COMPLETE_MAX_RANK),
+            ..Self::default()
         };
-        // Keep the explicit action/undo bindings; disable ambiguous completion.
-        if config.completion_conflict() {
-            config.completion_shortcut = "none".into();
-        }
-        if config.correction_conflict() {
-            config.correction_shortcut = "none".into();
-        }
+        config.load_shortcuts(crate::settings::get);
         config
+    }
+
+    pub(crate) fn load_shortcuts(&mut self, get: impl Fn(&str) -> Option<String>) {
+        self.undo_shortcut = get("RECAST_UNDO_SHORTCUT")
+            .filter(|value| valid_undo_shortcut(value))
+            .unwrap_or_else(|| "none".into());
+        self.action_shortcut = get("RECAST_ACTION_SHORTCUT")
+            .filter(|value| valid_action_shortcut(value))
+            .unwrap_or_else(|| "ctrl".into());
+        self.completion_shortcut = get("RECAST_COMPLETION_SHORTCUT")
+            .filter(|value| valid_completion_shortcut(value))
+            .unwrap_or_else(|| "right_shift".into());
+        let configured_correction =
+            get("RECAST_CORRECTION_SHORTCUT").filter(|value| valid_completion_shortcut(value));
+        self.correction_shortcut = configured_correction
+            .as_deref()
+            .unwrap_or("left_shift")
+            .into();
+        // Keep the explicit action/undo bindings; disable ambiguous completion.
+        if self.completion_conflict() {
+            self.completion_shortcut = "none".into();
+        }
+        if self.correction_conflict() {
+            self.correction_shortcut = if configured_correction.is_none()
+                && self.completion_shortcut != "right_shift"
+                && !self.tap_conflicts_action("right_shift")
+            {
+                "right_shift"
+            } else {
+                "none"
+            }
+            .into();
+        }
+    }
+
+    pub(crate) fn shortcuts(&self) -> [&str; 4] {
+        [
+            &self.undo_shortcut,
+            &self.action_shortcut,
+            &self.completion_shortcut,
+            &self.correction_shortcut,
+        ]
     }
 }
 
@@ -258,7 +315,8 @@ impl Config {
         }
     }
 
-    pub fn shortcut_conflict(&self) -> bool {
+    #[cfg(test)]
+    fn shortcut_conflict(&self) -> bool {
         self.completion_conflict() || self.correction_conflict()
     }
     fn tap_conflicts_action(&self, tap: &str) -> bool {
@@ -366,6 +424,7 @@ pub const NUMERIC_KEYS: &[&str] = &[
 /// quietly inverting the user's intent.
 pub const BOOLEAN_KEYS: &[&str] = &[
     "RECAST_DESKTOP_HELPER",
+    "RECAST_WAYLAND_INPUT",
     "RECAST_PERSONAL",
     "RECAST_RULE_STATS",
     "RECAST_SHORT",
@@ -410,9 +469,10 @@ pub const ALL_KEYS: &[&str] = &[
     "RECAST_INJECT_BATCH_GAP",
     // Debug setting (not in Config struct)
     "RECAST_DEBUG",
-    // Linux-only setting (not in Config struct)
+    // Linux desktop integration settings.
     "RECAST_LAYOUT_BACKEND",
     "RECAST_DESKTOP_HELPER",
+    "RECAST_WAYLAND_INPUT",
 ];
 
 #[cfg(test)]
@@ -421,7 +481,7 @@ mod tests {
 
     #[test]
     fn explicit_correction_requires_its_own_tap_key() {
-        let mut config = Config::global();
+        let mut config = Config::global().as_ref().clone();
         config.action_shortcut = "ctrl".into();
         config.undo_shortcut = "none".into();
         config.completion_shortcut = "right_shift".into();
@@ -527,7 +587,7 @@ mod undo_recommendation_tests {
     use super::*;
     #[test]
     fn undo_hint_tracks_enabled_binding_and_shared_key_delay() {
-        let mut config = Config::global().clone();
+        let mut config = Config::global().as_ref().clone();
         config.action_shortcut = "none".into();
         config.undo_shortcut = "right_ctrl".into();
         assert_eq!(config.undo_gesture(), "tap Right Ctrl");
@@ -546,7 +606,7 @@ mod undo_recommendation_tests {
     }
     #[test]
     fn recommends_only_an_available_separate_ctrl_without_remapping() {
-        let mut config = Config::global().clone();
+        let mut config = Config::global().as_ref().clone();
         config.action_shortcut = "ctrl".into();
         config.undo_shortcut = "none".into();
         config.completion_shortcut = "right_shift".into();

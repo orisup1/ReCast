@@ -14,4 +14,6 @@
 73	succesful	successful	Reviewed spelling repair composes with layout correction.
 98	necks,,	מקלדת	A duplicated Hebrew letter has a cheap repair inside the configured rank limit.
 99	necks,,	neks,,	Preserve ambiguous English punctuation instead of rewriting it from a truncated reading.
+108	במחשבש	במחשב	A single stray key after the exact Hebrew word has a lower edit cost.
+109	cnjaca	במחשב	The same stray-key repair passes the bilingual gates under the English layout.
 110	וכשמקלדתת	וכשמקלדת	The duplicated-letter repair also supports ranked Hebrew prefix stems.

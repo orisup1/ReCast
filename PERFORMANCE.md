@@ -1,4 +1,51 @@
-# Search latency
+# Correction performance
+
+## Linux replacement delivery
+
+Linux first checks whether the focused control supports a verified AT-SPI suffix
+edit. That route does not synthesize physical Space or letter keys, so it no
+longer waits for their release. An unsupported or uncertain native edit never
+falls through to unprepared keyboard deletion.
+
+Supported single-seat Wayland sessions can instead use the compositor's virtual
+keyboard protocol. ReCast builds literal Unicode keymaps in memory, excludes
+physically held printable positions, confirms compositor acceptance, and submits
+bounded groups of key requests without kernel-buffer pacing. Maps preserve case,
+Caps/Num Lock indicators, and all four XKB layout groups. Physical layouts remain
+the source for language detection. Unsupported sessions retain the existing
+`uinput` safety waits and write pacing; no timing default was reduced.
+
+The native harness accepts `--space-hold-ms` and an optional
+`--max-latency-ms`. It measures trigger Space press to the expected GTK buffer
+change, not compositor paint. This distinguishes time spent waiting for a
+physical release from dictionary search and application delivery. Commands and
+desktop requirements are documented in [native acceptance checks](tests/native-ui.md).
+
+A controlled release trial on 2026-11-08 used this Linux machine's Intel
+Core i7-10875H, Hyprland 0.56.2, and GTK 3.24.52. Each trial typed `recieve `
+with a 125 ms trigger Space hold; each row contains eight successful trials per
+build. The baseline was `d2edf94`; both builds used the same harness and defaults.
+
+| Delivery | Before, median | After, median | After, min–max |
+| --- | ---: | ---: | ---: |
+| Accessible AT-SPI field | 132.412 ms | 25.742 ms | 7.544–33.870 ms |
+| Accessibility disabled; compositor input enabled after the change | 129.837 ms | 26.887 ms | 10.024–31.871 ms |
+
+The improvement removes the physical-release wait in this workload; it is not a
+universal speedup multiplier or a macOS/Windows comparison. Four additional GTK
+XWayland trials passed with a 32.498 ms median (16.089–38.158 ms range). The final
+release passed all 39 native trials: the 16 timed Wayland trials, four XWayland
+trials, six queued layout conversions with extra spaces, four forced kernel
+replays with a mismatched injector group, six delayed native spelling fixes with
+next-word typing, and three individual spelling/layout/extended undo checks.
+Kernel replay still waits for physical release. Physical Caps Lock trials were
+unavailable because this desktop remaps Caps to Compose; generated-map tests
+verify literal case, Hebrew, lock indicators, and all four layout groups.
+
+Windows already submits replacement text and buffered input in one Unicode
+`SendInput` transaction without a physical Space-release wait. Its fallback has
+a single 1 ms settle period. That is a code inspection finding, not a Windows
+desktop latency measurement. macOS delivery is unchanged by this follow-up.
 
 ## Implemented changes
 
@@ -53,8 +100,9 @@ not itself establish a runtime bottleneck. The ignored `benchmark_engine_typing`
 test exercises real press/release handlers with simulated focus and the English
 word `keyboard`. It reports letter and Space latency separately after 100 warmup
 words, with 20,000 measured words and personalization disabled. Letter samples
-are averages across the word's eight press/release pairs. Space includes automatic
-planning for an unchanged known word. Assertions check that no replacement was
+are averages across the word's eight press/release pairs. Space now measures
+scheduling an automatic check; the fixture waits for search outside that timing.
+Assertions check that no replacement was
 scheduled and that the word buffer was cleared. It does not measure native focus
 queries, misspelling search, layout changes, or on-screen injection.
 
@@ -62,7 +110,7 @@ queries, misspelling search, layout changes, or on-screen injection.
 cargo test --locked --release benchmark_engine_typing -- --ignored --nocapture --test-threads=1
 ```
 
-Three consecutive local Apple Silicon macOS release runs measured letter-pair
+Before automatic search moved off capture, three consecutive local Apple Silicon macOS release runs measured letter-pair
 p50 values of 312–333 ns and Space-pair p50 values of 11.167–11.917 µs. These are
 synthetic steady-state measurements, not native keyboard-to-screen latency or a
 controlled before/after comparison. A CPU flamegraph was not captured in this
@@ -99,6 +147,11 @@ Apple describes [executable paging and virtual memory](https://developer.apple.c
 Automatic correction starts only on Space, after a word is finished. Enter clears
 context without an automatic rewrite. Continued typing during replacement is
 buffered and replayed, with cancellation for stale focus or cursor context.
+Automatic search uses one worker with at most one waiting word. Supported native
+fields can verify a same-layout correction across a bounded freshly typed suffix;
+older completed words and unverifiable suffixes are left untouched. Native macOS
+and Windows replacement includes tracked buffered text when it matches, avoiding
+erasure/replay where a verified edit is available.
 Adding an idle debounce would change when edits can safely land after the cursor
 has advanced; it requires a measured problem and coverage for replay, undo, focus,
 and layout races. No debounce or injection delay was added in the module split.
@@ -111,11 +164,11 @@ and layout races. No debounce or injection delay was added in the module split.
    string slices could remove the temporary vector allocations. Keep Unicode
    boundaries and candidate deduplication intact; benchmark Hebrew as well as
    English.
-2. **Automatic search scheduling.** Finished-word search now runs outside the
-   typing-state mutex on an owned snapshot. Press revision, generation, focus,
-   mode, and layout are checked before applying it; releases do not invalidate
-   the search. Search still runs on the caller thread. Moving it off the native
-   event callback would need separate ordered scheduling and replay tests.
+2. **Native capture latency.** Automatic dictionary search now runs off capture,
+   with stale-work and continuation tests. Focus queries still run on the capture
+   path at word boundaries and the start of a new word. Measure their desktop
+   latency before changing validation or introducing a cache that could weaken
+   focus and application-exclusion guarantees.
 3. **Phrase lookup allocation.** `PhraseContext::boost` clones the previous word
    and allocates the candidate to look up a tuple key. Nested maps with borrowed
    string lookups could avoid those allocations. Preserve the 256-pair limit,

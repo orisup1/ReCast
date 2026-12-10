@@ -39,7 +39,7 @@ $ErrorActionPreference = 'Stop'
 
 $BinName  = 'recast.exe'
 $BinSrc   = Join-Path 'target\release' $BinName
-$BinDir   = $Prefix
+$BinDir   = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)
 $BinDst   = Join-Path $BinDir $BinName
 $TaskName = 'recast'
 $RunSubkey = 'Software\Microsoft\Windows\CurrentVersion\Run'
@@ -48,14 +48,14 @@ $RunValueName = 'ReCast'
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
 function Invoke-Build {
-    Write-Step 'cargo build --release'
-    & cargo build --release
+    Write-Step 'cargo build --release --target-dir target'
+    & cargo build --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 }
 
 function Invoke-Clean {
-    Write-Step 'cargo clean'
-    & cargo clean
+    Write-Step 'cargo clean --release --target-dir target'
+    & cargo clean --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo clean failed (exit $LASTEXITCODE)" }
 }
 
@@ -67,10 +67,29 @@ function Invoke-Rebuild {
 function Invoke-Install {
     Invoke-Build
 
-    if (-not (Test-Path $BinDir)) { New-Item -ItemType Directory -Path $BinDir | Out-Null }
+    if (-not (Test-Path -LiteralPath $BinDir)) { New-Item -ItemType Directory -Path $BinDir | Out-Null }
 
     Write-Step "Installing to $BinDst"
-    Copy-Item -Force -Path $BinSrc -Destination $BinDst
+    $staged = Join-Path $BinDir ([IO.Path]::GetRandomFileName())
+    $backup = "$staged.previous"
+    try {
+        Copy-Item -LiteralPath $BinSrc -Destination $staged
+        if ([IO.File]::Exists($BinDst)) {
+            [IO.File]::Replace($staged, $BinDst, $backup)
+        } else {
+            [IO.File]::Move($staged, $BinDst)
+        }
+    } catch {
+        # Windows may move the old executable to the backup before replacement fails.
+        if ([IO.File]::Exists($backup)) {
+            try { [IO.File]::Move($backup, $BinDst) }
+            catch { throw "The previous executable remains at $backup. $($_.Exception.Message)" }
+        }
+        throw
+    } finally {
+        Remove-Item -Force -LiteralPath $staged -ErrorAction SilentlyContinue
+    }
+    Remove-Item -Force -LiteralPath $backup -ErrorAction SilentlyContinue
 
     Write-Host ""
     Write-Host "Installed:"
@@ -81,8 +100,8 @@ function Invoke-Install {
 }
 
 function Invoke-Uninstall {
-    if (Test-Path $BinDst) {
-        Remove-Item -Force $BinDst
+    if (Test-Path -LiteralPath $BinDst) {
+        Remove-Item -Force -LiteralPath $BinDst
         Write-Host "Removed $BinDst"
     } else {
         Write-Host "Nothing to remove at $BinDst"
@@ -121,11 +140,6 @@ function Invoke-ServiceInstall {
     Write-Step "Registering Scheduled Task '$TaskName' (runs at logon)"
 
     Invoke-WithoutRunRegistration {
-        # Tear down any prior version so we always end up with a fresh definition.
-        if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
-        }
-
         $action    = New-ScheduledTaskAction -Execute $BinDst
         $trigger   = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
         $principal = New-ScheduledTaskPrincipal `
@@ -144,7 +158,7 @@ function Invoke-ServiceInstall {
             -Action    $action `
             -Trigger   $trigger `
             -Principal $principal `
-            -Settings  $settings | Out-Null
+            -Settings  $settings -Force | Out-Null
     }
 
     Start-ScheduledTask -TaskName $TaskName
@@ -169,8 +183,9 @@ function Invoke-ServiceUninstall {
 
 function Invoke-Run {
     Invoke-Build
-    Write-Step 'cargo run --release'
-    & cargo run --release
+    Write-Step 'cargo run --release --target-dir target'
+    & cargo run --release --target-dir target
+    if ($LASTEXITCODE -ne 0) { throw "cargo run failed (exit $LASTEXITCODE)" }
 }
 
 function Invoke-Help {
@@ -179,7 +194,7 @@ recast deploy.ps1 (Windows)
 
 Targets:
   build              cargo build --release
-  clean              cargo clean
+  clean              remove Cargo release build output
   rebuild            clean + build
   install            build + copy binary to -Prefix
   uninstall          remove installed bin
@@ -204,15 +219,20 @@ For Linux / macOS hosts, use the Makefile in this directory instead.
 "@
 }
 
-switch ($Target) {
-    'build'             { Invoke-Build }
-    'clean'             { Invoke-Clean }
-    'rebuild'           { Invoke-Rebuild }
-    'install'           { Invoke-Install }
-    'uninstall'         { Invoke-Uninstall }
-    'deploy'            { Invoke-Deploy }
-    'service'           { Invoke-ServiceInstall }
-    'service-uninstall' { Invoke-ServiceUninstall }
-    'run'               { Invoke-Run }
-    'help'              { Invoke-Help }
+Push-Location -LiteralPath $PSScriptRoot
+try {
+    switch ($Target) {
+        'build'             { Invoke-Build }
+        'clean'             { Invoke-Clean }
+        'rebuild'           { Invoke-Rebuild }
+        'install'           { Invoke-Install }
+        'uninstall'         { Invoke-Uninstall }
+        'deploy'            { Invoke-Deploy }
+        'service'           { Invoke-ServiceInstall }
+        'service-uninstall' { Invoke-ServiceUninstall }
+        'run'               { Invoke-Run }
+        'help'              { Invoke-Help }
+    }
+} finally {
+    Pop-Location
 }

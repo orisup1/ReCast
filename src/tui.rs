@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::{
     cursor::Show,
-    event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind},
+    event::{DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers},
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
@@ -28,6 +28,14 @@ use ratatui::{
 /// How long a pause started from the TUI lasts — the same half hour the tray
 /// offers, so the two UIs mean the same thing by the word.
 const PAUSE_LENGTH: Duration = Duration::from_secs(30 * 60);
+
+#[cfg(target_os = "linux")]
+static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+extern "C" fn request_stop(_: nix::libc::c_int) {
+    STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Uptime as something readable at a glance. A raw second count is the one
 /// number here nobody can use: "Uptime: 419213 s" answers the question with
@@ -55,6 +63,17 @@ fn correction_line(c: &Correction) -> String {
 }
 
 pub fn run_tui(control: Arc<AppControl>) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet, Signal};
+        // Let --stop run terminal cleanup instead of leaving raw mode active.
+        let action = SigAction::new(
+            SigHandler::Handler(request_stop),
+            SaFlags::SA_RESTART,
+            SigSet::empty(),
+        );
+        unsafe { signal::sigaction(Signal::SIGTERM, &action)? };
+    }
     // Setup terminal
     let mut stdout = io::stdout();
     enable_raw_mode()?;
@@ -79,6 +98,10 @@ pub fn run_tui(control: Arc<AppControl>) -> std::io::Result<()> {
 
 fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Result<()> {
     loop {
+        #[cfg(target_os = "linux")]
+        if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         terminal.draw(|f| ui(f, &app))?;
         if crossterm::event::poll(Duration::from_millis(100))? {
             if let Some(key) = command_key(crossterm::event::read()?) {
@@ -98,10 +121,10 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
                     // The one switch: layout, spelling and completion together.
                     KeyCode::Char('e') | KeyCode::Char(' ') => {
                         let enabled = !app.control.is_switched_on();
-                        app.control.set_enabled(enabled);
+                        app.settings_error = app.control.set_enabled(enabled).err();
                     }
                     // Pause for a while, or end a pause already running.
-                    KeyCode::Char('p') => {
+                    KeyCode::Char('p') if app.control.is_switched_on() => {
                         if app.control.pause_remaining().is_some() {
                             app.control.resume();
                         } else {
@@ -134,7 +157,14 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
 fn command_key(event: Event) -> Option<KeyCode> {
     // Releases must not execute a command twice; retain existing repeat behavior.
     match event {
-        Event::Key(key) if key.kind != KeyEventKind::Release => Some(key.code),
+        Event::Key(key)
+            if key.kind != KeyEventKind::Release
+                && (key.modifiers.is_empty()
+                    || (key.modifiers == KeyModifiers::SHIFT
+                        && key.code == KeyCode::Char('?'))) =>
+        {
+            Some(key.code)
+        }
         _ => None,
     }
 }
@@ -429,11 +459,11 @@ fn render_help(f: &mut Frame, area: ratatui::layout::Rect, normal: &Style) {
         ),
         Line::from("  Enable Undo only in Settings > Shortcuts. Edit exceptions in Word rules."),
         Line::from("  Extra spaces preserve undo; other typing or cursor movement ends it."),
-        Line::from("  One undo skips a word this session; two occasions remember it."),
+        Line::from("  Undo skips a word this session; ignore it to save an exception."),
         Line::from(""),
         Line::from("Your files (edits are picked up within ~2s, no restart):"),
         Line::from("  abbrev.txt : `btw = by the way`, one per line"),
-        Line::from("  ignore.txt : one word per line, never corrected"),
+        Line::from("  ignore.txt : skip spelling fixes for these words, one per line"),
     ];
     let paragraph = Paragraph::new(text)
         .block(block)
@@ -455,7 +485,7 @@ mod tests {
 
     #[test]
     fn key_release_does_not_dispatch_another_command_and_repeat_is_preserved() {
-        use crossterm::event::{KeyEvent, KeyModifiers};
+        use crossterm::event::KeyEvent;
 
         for code in [
             KeyCode::Char('e'),
@@ -483,6 +513,24 @@ mod tests {
             assert_eq!(commands, [code, code]);
         }
         assert_eq!(command_key(Event::Resize(80, 24)), None);
+    }
+
+    #[test]
+    fn dashboard_shortcuts_leave_modified_keys_alone() {
+        use crossterm::event::KeyEvent;
+        for (key, modifiers) in [
+            (KeyCode::Char(' '), KeyModifiers::CONTROL),
+            (KeyCode::Char(' '), KeyModifiers::SHIFT),
+            (KeyCode::Char('e'), KeyModifiers::ALT),
+            (KeyCode::Left, KeyModifiers::CONTROL | KeyModifiers::SHIFT),
+        ] {
+            assert_eq!(command_key(Event::Key(KeyEvent::new(key, modifiers))), None);
+        }
+        let help = KeyCode::Char('?');
+        assert_eq!(
+            command_key(Event::Key(KeyEvent::new(help, KeyModifiers::SHIFT))),
+            Some(help)
+        );
     }
 
     #[test]

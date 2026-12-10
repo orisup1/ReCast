@@ -527,13 +527,48 @@ pub fn hebrew_char_shifted(
 
 fn physical_english_to_hebrew(c: char) -> Option<char> {
     #[cfg(target_os = "linux")]
-    {
-        english_char_to_evkey_shifted(c).and_then(|(key, _)| evkey_to_hebrew_char(key))
-    }
+    let (hebrew, shift) = {
+        let (key, shift) = english_char_to_evkey_shifted(c)?;
+        (evkey_to_hebrew_char(key), shift)
+    };
     #[cfg(not(target_os = "linux"))]
-    {
-        english_char_to_key(c).and_then(|(key, _)| key_to_hebrew_char(key))
+    let (hebrew, shift) = {
+        let (key, shift) = english_char_to_key(c)?;
+        (key_to_hebrew_char(key), shift)
+    };
+    hebrew_char_shifted(Some(c), hebrew, shift)
+}
+
+fn hebrew_char_to_physical_english(c: char) -> Option<char> {
+    if ('א'..='ת').contains(&c) {
+        return (' '..='~')
+            .filter(|key| !key.is_ascii_uppercase())
+            .find(|&key| physical_english_to_hebrew(key) == Some(c));
     }
+    Some(match c {
+        '(' => ')',
+        ')' => '(',
+        '[' => ']',
+        ']' => '[',
+        '{' => '}',
+        '}' => '{',
+        '<' => '>',
+        '>' => '<',
+        ',' => '\'',
+        '.' => '/',
+        #[cfg(not(target_os = "macos"))]
+        '\'' => 'w',
+        #[cfg(target_os = "macos")]
+        '׳' => 'w',
+        #[cfg(target_os = "macos")]
+        'ֿ' => '\\',
+        #[cfg(target_os = "macos")]
+        '\\' => return None,
+        '/' => 'q',
+        ';' => '`',
+        c if c.is_ascii_digit() || " !@#$%^&*_+=\\|:\"~?-".contains(c) => c,
+        _ => return None,
+    })
 }
 
 /// Express supported Hebrew text as US characters on the same physical keys.
@@ -542,41 +577,7 @@ fn physical_english_to_hebrew(c: char) -> Option<char> {
 /// Unsupported characters fail the whole conversion instead of producing
 /// partial text.
 pub fn hebrew_text_to_physical_english(text: &str) -> Option<String> {
-    text.chars()
-        .map(|c| {
-            if ('א'..='ת').contains(&c) {
-                return (' '..='~')
-                    .filter(|key| {
-                        !key.is_ascii_uppercase() && !"~!@#$%^&*()_+{}|:\"<>?".contains(*key)
-                    })
-                    .find(|&key| physical_english_to_hebrew(key) == Some(c));
-            }
-            Some(match c {
-                '(' => ')',
-                ')' => '(',
-                '[' => ']',
-                ']' => '[',
-                '{' => '}',
-                '}' => '{',
-                '<' => '>',
-                '>' => '<',
-                ',' => '\'',
-                '.' => '/',
-                #[cfg(not(target_os = "macos"))]
-                '\'' => 'w',
-                #[cfg(target_os = "macos")]
-                '׳' => 'w',
-                #[cfg(target_os = "macos")]
-                'ֿ' => '\\',
-                #[cfg(target_os = "macos")]
-                '\\' => return None,
-                '/' => 'q',
-                ';' => '`',
-                c if c.is_ascii_digit() || " !@#$%^&*_+=\\|:\"~?-".contains(c) => c,
-                _ => return None,
-            })
-        })
-        .collect()
+    text.chars().map(hebrew_char_to_physical_english).collect()
 }
 
 #[cfg(test)]
@@ -654,20 +655,12 @@ pub fn convert_selection(text: &str) -> String {
     let Some(hebrew) = hebrew else {
         return text.to_owned();
     };
-    text.chars()
-        .map(|c| {
-            if hebrew {
-                (' '..='~')
-                    .filter(|c| !c.is_ascii_uppercase() && !"~!@#$%^&*()_+{}|:\"<>?".contains(*c))
-                    .find(|&key| physical_english_to_hebrew(key) == Some(c))
-                    .unwrap_or(c)
-            } else if c.is_ascii_alphabetic() || "`[];',./".contains(c) {
-                physical_english_to_hebrew(c).unwrap_or(c)
-            } else {
-                c
-            }
-        })
-        .collect()
+    let convert = if hebrew {
+        hebrew_char_to_physical_english
+    } else {
+        physical_english_to_hebrew
+    };
+    text.chars().map(|c| convert(c).unwrap_or(c)).collect()
 }
 
 #[cfg(test)]
@@ -679,6 +672,8 @@ mod selection_tests {
             ("שלום עולם", "akuo guko"),
             ("AKUO\n123 🙂", "שלום\n123 🙂"),
             ("שלום,", "akuo'"),
+            ("(akuo){guko}>", ")שלום(}עולם{<"),
+            (")שלום(}עולם{<", "(akuo){guko}>"),
             ("123 🙂", "123 🙂"),
             ("hello שלום", "יקךךם שלום"),
         ] {

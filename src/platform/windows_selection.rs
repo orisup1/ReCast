@@ -16,18 +16,34 @@ impl Drop for Apartment {
     }
 }
 
-fn writable(focus: usize) -> bool {
+fn native_edit(focus: usize) -> bool {
     unsafe {
-        let hwnd = focus as _;
         let mut class = [0u16; 64];
-        let count = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
+        let count = GetClassNameW(focus as _, class.as_mut_ptr(), class.len() as i32);
         let class = String::from_utf16_lossy(&class[..count.max(0) as usize]);
         matches!(
             class.to_ascii_lowercase().as_str(),
             "edit" | "richedit20w" | "richedit50w"
-        ) && GetWindowLongW(hwnd, GWL_STYLE) as u32 & (ES_PASSWORD | ES_READONLY) == 0
-            && IsWindowEnabled(hwnd) != 0
+        )
     }
+}
+
+fn writable(focus: usize) -> bool {
+    native_edit(focus)
+        && unsafe {
+            GetWindowLongW(focus as _, GWL_STYLE) as u32 & (ES_PASSWORD | ES_READONLY) == 0
+                && IsWindowEnabled(focus as _) != 0
+        }
+}
+
+/// Native controls expose protection flags without a blocking accessibility query.
+pub(super) fn input_allowed(focus: usize) -> bool {
+    !native_edit(focus) || writable(focus)
+}
+
+/// A failed native match must never fall through to counted Backspaces.
+pub(super) fn keyboard_fallback_allowed(focus: usize) -> bool {
+    !native_edit(focus)
 }
 
 fn message(focus: usize, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
@@ -46,7 +62,7 @@ fn message(focus: usize, message: u32, wparam: usize, lparam: isize) -> Option<u
         .then_some(result)
 }
 
-fn range(focus: usize) -> Option<(u32, u32)> {
+fn selection_offsets(focus: usize) -> Option<(u32, u32)> {
     let (mut start, mut end) = (0u32, 0u32);
     message(
         focus,
@@ -54,14 +70,83 @@ fn range(focus: usize) -> Option<(u32, u32)> {
         &mut start as *mut u32 as usize,
         &mut end as *mut u32 as isize,
     )?;
+    Some((start, end))
+}
+
+fn range(focus: usize) -> Option<(u32, u32)> {
+    let (start, end) = selection_offsets(focus)?;
     (end > start && end - start <= MAX_SELECTION_BYTES as u32).then_some((start, end))
+}
+
+fn suffix_start(text: &[u16], caret: usize, expected: &[u16]) -> Option<usize> {
+    let prefix = text.get(..caret)?;
+    // RichEdit may expose different newline widths in WM_GETTEXT and EM_GETSEL.
+    if caret != text.len() && text.iter().any(|unit| matches!(unit, 10 | 13)) {
+        return None;
+    }
+    prefix.ends_with(expected).then(|| caret - expected.len())
+}
+
+fn edit_text(focus: usize) -> Option<Vec<u16>> {
+    let length = message(focus, WM_GETTEXTLENGTH, 0, 0)?;
+    if length == 0 || length > MAX_SELECTION_BYTES {
+        return None;
+    }
+    let mut text = vec![0u16; length + 1];
+    let copied = message(focus, WM_GETTEXT, length + 1, text.as_mut_ptr() as isize)?;
+    if copied > length || message(focus, WM_GETTEXTLENGTH, 0, 0)? != length {
+        return None;
+    }
+    text.truncate(copied);
+    Some(text)
+}
+
+fn space_inserted(before: &[u16], after: &[u16], caret: usize) -> bool {
+    let Some((left, right)) = before.split_at_checked(caret) else {
+        return false;
+    };
+    after.get(..caret) == Some(left)
+        && after.get(caret) == Some(&u16::from(b' '))
+        && after.get(caret + 1..) == Some(right)
+}
+
+fn wait_for_trigger_space(
+    focus: usize,
+    caret: usize,
+    text: &[u16],
+    valid: &impl Fn() -> bool,
+) -> Option<Vec<u16>> {
+    use std::time::{Duration, Instant};
+    let started = Instant::now();
+    while valid() && writable(focus) {
+        let (start, end) = selection_offsets(focus)?;
+        if start != end {
+            return None;
+        }
+        let position = start as usize;
+        let updated = edit_text(focus)?;
+        if position == caret + 1 && space_inserted(text, &updated, caret) {
+            return Some(updated);
+        }
+        if position != caret
+            || updated != text
+            || !crate::timing::pause_for_poll(
+                started,
+                crate::timing::TRIGGER_SPACE_WAIT,
+                Duration::from_millis(1),
+            )
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// Replace the exact `expected` suffix standing immediately before the
 /// caret, preserving everything before and after it.
 ///
 /// Alignment is only trusted where `EM_GETSEL` and `WM_GETTEXT` necessarily
-/// agree — the caret at the very end of the control — so anything ambiguous
+/// agree (single-line text or the caret at the end), so anything ambiguous
 /// (a selection, multi-line offset drift, unreadable text) fails closed and
 /// changes nothing. Edit and RichEdit controls only.
 pub(super) fn replace_expected_suffix(
@@ -69,48 +154,56 @@ pub(super) fn replace_expected_suffix(
     expected: &str,
     replacement: &str,
     valid: impl Fn() -> bool,
+    start_edit: impl FnOnce(),
 ) -> Option<()> {
     let units: Vec<u16> = expected.encode_utf16().collect();
     let replacement_wide: Vec<u16> = replacement.encode_utf16().chain(Some(0)).collect();
-    if units.is_empty() || replacement.is_empty() || replacement_wide.len() > MAX_SELECTION_BYTES {
+    if units.is_empty()
+        || replacement.is_empty()
+        || replacement.contains('\0')
+        || replacement_wide.len() > MAX_SELECTION_BYTES
+    {
         return None;
     }
     if !writable(focus) || !valid() {
         return None;
     }
-    let (mut start, mut end) = (0u32, 0u32);
-    message(
-        focus,
-        EM_GETSEL as u32,
-        &mut start as *mut u32 as usize,
-        &mut end as *mut u32 as isize,
-    )?;
+    let (start, end) = selection_offsets(focus)?;
     if start != end {
         // A selection is not ours to collapse.
         return None;
     }
-    let caret = start as usize;
-    let length = message(focus, WM_GETTEXTLENGTH, 0, 0)?;
-    if length == 0 || length > MAX_SELECTION_BYTES {
+    let mut caret = start as usize;
+    let mut text = edit_text(focus)?;
+    let begin = if let Some(begin) = suffix_start(&text, caret, &units) {
+        begin
+    } else {
+        let (&last, word) = units.split_last()?;
+        if last != u16::from(b' ') || word.is_empty() {
+            return None;
+        }
+        let begin = suffix_start(&text, caret, word)?;
+        text = wait_for_trigger_space(focus, caret, &text, &valid)?;
+        caret += 1;
+        begin
+    };
+    let replacement_len = replacement_wide.len() - 1;
+    let new_caret = begin + replacement_len;
+    if text.len() - units.len() + replacement_len > MAX_SELECTION_BYTES {
         return None;
     }
-    let mut text = vec![0u16; length + 1];
-    let copied = message(focus, WM_GETTEXT, length + 1, text.as_mut_ptr() as isize)?;
-    text.truncate(copied);
-    if caret != text.len() || !text.ends_with(&units) || !valid() {
+    if (caret < text.len() && unsafe { IsWindowUnicode(focus as _) } == 0)
+        || selection_offsets(focus)? != (caret as u32, caret as u32)
+        || !valid()
+    {
         return None;
     }
-    let begin = caret - units.len();
-    let new_caret = begin + replacement.encode_utf16().count();
+    start_edit();
     message(focus, EM_SETSEL as u32, begin, caret as isize)?;
-    let (mut selected_start, mut selected_end) = (0u32, 0u32);
-    message(
-        focus,
-        EM_GETSEL as u32,
-        &mut selected_start as *mut u32 as usize,
-        &mut selected_end as *mut u32 as isize,
-    )?;
-    if !valid()
+    let text_matches = writable(focus) && edit_text(focus).as_ref() == Some(&text);
+    let (selected_start, selected_end) = selection_offsets(focus)?;
+    if !text_matches
+        || !valid()
         || Windows::focus() != Some(focus)
         || selected_start as usize != begin
         || selected_end as usize != caret
@@ -123,14 +216,25 @@ pub(super) fn replace_expected_suffix(
         }
         return None;
     }
+    let mut expected_text = text;
+    expected_text.splice(
+        begin..caret,
+        replacement_wide[..replacement_len].iter().copied(),
+    );
     message(
         focus,
         EM_REPLACESEL as u32,
         1,
         replacement_wide.as_ptr() as isize,
     )?;
-    message(focus, EM_SETSEL as u32, new_caret, new_caret as isize)?;
-    Some(())
+    // The control can normalize the replacement while leaving the caret at
+    // the expected offset. Verify the text before recording a successful edit.
+    (Windows::focus() == Some(focus)
+        && writable(focus)
+        && edit_text(focus).as_ref() == Some(&expected_text)
+        && selection_offsets(focus)? == (new_caret as u32, new_caret as u32)
+        && valid())
+    .then_some(())
 }
 
 pub(super) fn selection(focus: usize) -> Option<Selection> {
@@ -223,8 +327,107 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn exact_suffix_handles_utf16_carets_and_rejects_multiline_offset_drift() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let text = wide("🙂 שלום right");
+        let caret = wide("🙂 שלום").len();
+        assert_eq!(suffix_start(&text, caret, &wide("שלום")), Some(3));
+        assert_eq!(suffix_start(&text, caret - 1, &wide("שלום")), None);
+        assert_eq!(suffix_start(&text, text.len() + 1, &wide("right")), None);
+        let lines = wide("left\r\nשלום right");
+        assert_eq!(suffix_start(&lines, 10, &wide("שלום")), None);
+        assert_eq!(suffix_start(&lines, lines.len(), &wide("right")), Some(11));
+    }
+
+    #[test]
+    fn trigger_space_must_be_the_only_change_at_the_original_caret() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let before = wide("🙂 recieve right");
+        let caret = wide("🙂 recieve").len();
+        assert!(space_inserted(&before, &wide("🙂 recieve  right"), caret));
+        for changed in [
+            "🙂 recieve right",
+            "🙂 receivex right",
+            "🙂 receive  right",
+            "🙂 recieve  next",
+        ] {
+            assert!(!space_inserted(&before, &wide(changed), caret), "{changed}");
+        }
+    }
+
+    #[test]
+    fn native_fields_block_password_capture_and_failed_match_fallback() {
+        unsafe {
+            let class: Vec<_> = "EDIT\0".encode_utf16().collect();
+            for (style, enabled, allowed) in [
+                (0, true, true),
+                (ES_PASSWORD, true, false),
+                (ES_READONLY, true, false),
+                (0, false, false),
+            ] {
+                let hwnd = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP | style,
+                    0,
+                    0,
+                    100,
+                    100,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    winapi::um::libloaderapi::GetModuleHandleW(std::ptr::null()),
+                    std::ptr::null_mut(),
+                );
+                assert!(!hwnd.is_null());
+                EnableWindow(hwnd, i32::from(enabled));
+                let focus = hwnd as usize;
+                let capture = input_allowed(focus);
+                let fallback = keyboard_fallback_allowed(focus);
+                let mut began = false;
+                assert!(replace_expected_suffix(
+                    focus,
+                    "stale ",
+                    "replacement ",
+                    || true,
+                    || began = true
+                )
+                .is_none());
+                DestroyWindow(hwnd);
+                assert_eq!(capture, allowed, "style {style}, enabled {enabled}");
+                assert!(
+                    !fallback,
+                    "rejected native matches must not emit Backspaces"
+                );
+                assert!(!began, "a pre-edit refusal must permit layout restoration");
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "opens a disposable native Windows Edit control and takes focus"]
     fn native_selection_round_trip() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use winapi::shared::minwindef::{LPARAM, LRESULT, UINT, WPARAM};
+        use winapi::shared::windef::HWND;
+        use winapi::um::commctrl::{DefSubclassProc, SetWindowSubclass};
+
+        static NORMALIZE_NEXT: AtomicBool = AtomicBool::new(false);
+        unsafe extern "system" fn normalize(
+            hwnd: HWND,
+            message: UINT,
+            wparam: WPARAM,
+            lparam: LPARAM,
+            _: usize,
+            _: usize,
+        ) -> LRESULT {
+            if message == EM_REPLACESEL as u32 && NORMALIZE_NEXT.swap(false, Ordering::Relaxed) {
+                let wide: Vec<_> = "FIXD\0".encode_utf16().collect();
+                return DefSubclassProc(hwnd, message, wparam, wide.as_ptr() as isize);
+            }
+            DefSubclassProc(hwnd, message, wparam, lparam)
+        }
+
         let (send, receive) = std::sync::mpsc::channel();
         let ui = std::thread::spawn(move || unsafe {
             let class: Vec<u16> = "EDIT\0".encode_utf16().collect();
@@ -244,6 +447,7 @@ mod tests {
                 std::ptr::null_mut(),
             );
             assert!(!hwnd.is_null());
+            assert_ne!(SetWindowSubclass(hwnd, Some(normalize), 1, 0), 0);
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);
             SendMessageW(hwnd, EM_SETSEL as u32, 5, 9);
@@ -262,6 +466,41 @@ mod tests {
             }
         });
         let focus = receive.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            !keyboard_fallback_allowed(focus),
+            "a native selection must not be erased by fallback"
+        );
+        message(focus, EM_SETSEL as u32, 9, 9).unwrap();
+        for (expected, replacement) in [("akuo", "שלום🙂"), ("שלום🙂", "akuo")] {
+            replace_expected_suffix(focus, expected, replacement, || true, || {}).unwrap();
+        }
+        let set_text = |value: &str| {
+            let wide: Vec<_> = value.encode_utf16().chain(Some(0)).collect();
+            message(focus, WM_SETTEXT, 0, wide.as_ptr() as isize).unwrap();
+        };
+        NORMALIZE_NEXT.store(true, Ordering::Relaxed);
+        assert!(replace_expected_suffix(focus, "akuo", "fixd", || true, || {}).is_none());
+        assert_eq!(selection_offsets(focus), Some((9, 9)));
+        assert_eq!(
+            String::from_utf16(&edit_text(focus).unwrap()).unwrap(),
+            "left FIXD right"
+        );
+        set_text("left akuo right");
+        message(focus, EM_SETSEL as u32, 9, 9).unwrap();
+        assert!(replace_expected_suffix(
+            focus,
+            "akuo",
+            "שלום",
+            || true,
+            || set_text("left acuo right"),
+        )
+        .is_none());
+        assert_eq!(
+            String::from_utf16(&edit_text(focus).unwrap()).unwrap(),
+            "left acuo right"
+        );
+        set_text("left akuo right");
+        message(focus, EM_SETSEL as u32, 5, 9).unwrap();
         let before = selection(focus)
             .expect("native Edit must expose its selected text; keep this test in foreground");
         assert_eq!(before.text, "akuo");
@@ -283,6 +522,7 @@ mod tests {
             SendMessageW(focus as _, EM_SETREADONLY as u32, 1, 0);
         }
         assert!(selection(focus).is_none());
+        assert!(!keyboard_fallback_allowed(focus));
         unsafe {
             PostMessageW(focus as _, WM_CLOSE, 0, 0);
         }

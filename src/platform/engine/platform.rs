@@ -1,9 +1,10 @@
 //! Capture, focus, and injection contract implemented by each operating system.
 
-use super::{Engine, Plan, Typed};
+use super::{Engine, Injection, Plan, Typed};
 use crate::types::Language;
 use std::hash::Hash;
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 /// Keep explicit accessibility edits and their undo payload bounded.
@@ -57,6 +58,9 @@ pub trait Platform: Sized + Send + Sync + 'static {
     fn input_allowed() -> bool {
         true
     }
+    fn input_allowed_in(_focus: Option<&Self::Focus>) -> bool {
+        Self::input_allowed()
+    }
     /// Fresh native validation, called without the engine lock before editing.
     fn replacement_allowed() -> bool {
         Self::input_allowed()
@@ -68,6 +72,9 @@ pub trait Platform: Sized + Send + Sync + 'static {
     fn input_empty(_: &Self::Injector) -> bool {
         false
     }
+
+    /// Whether this backend can require an exact native suffix match before editing.
+    const VERIFIED_REPLACEMENT: bool = false;
 
     /// Selected text is read only on an explicit gesture, never during typing.
     fn selection(_focus: &Self::Focus) -> Option<Selection> {
@@ -154,20 +161,13 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// punctuation. macOS and Windows build the string [`super::reading`] gives.
     fn retype_original(keys: &[Typed<Self::Key>], lang: Language) -> Self::Retype;
 
-    /// A layout fix: the same keys under the other layout. `keys` is the run
-    /// being replaced and `text` is what it spells there — Linux uses the
-    /// former (the layout has already changed, so replaying them produces that
-    /// text) and macOS and Windows the latter.
-    fn retype_layout(keys: &[Typed<Self::Key>], text: &str, lang: Language)
-        -> Option<Self::Retype>;
-
     /// Arbitrary text — a spelling correction, an expansion, a completion.
     /// `None` when this platform cannot type some character of it, which is a
     /// reason to drop the fix rather than inject half a word.
     fn retype_text(text: &str) -> Option<Self::Retype>;
 
-    /// Completion and in-language spelling stay in the supplied layout,
-    /// including Hebrew on keycode injectors.
+    /// Encode the planned replacement in the supplied layout, including
+    /// Hebrew on keycode injectors.
     fn retype_completion(text: &str, _lang: Language) -> Option<Self::Retype> {
         Self::retype_text(text)
     }
@@ -179,34 +179,63 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Join injectable payloads without losing the original separator keys.
     fn append_retype(retype: &mut Self::Retype, tail: Self::Retype);
 
+    /// Append literal text to a payload that requires a verified native edit.
+    fn append_verified_text(retype: &mut Self::Retype, text: &str) -> Option<()> {
+        Self::append_retype(retype, Self::retype_text(text)?);
+        Some(())
+    }
+
     /// The word buffer to leave behind once this is on screen: the last word of
     /// it, since an abbreviation expansion may carry spaces and only the tail
     /// is still in progress.
-    fn buffer_after(retype: &Self::Retype) -> Vec<Typed<Self::Key>>;
+    fn buffer_after(retype: &Self::Retype, lang: Language) -> Vec<Typed<Self::Key>>;
 
     // ── injection ───────────────────────────────────────────────────────────
+
+    /// Finish keycode release checks before changing the desktop layout.
+    /// Text injectors need no physical release wait.
+    fn prepare_injection(
+        _engine: &Engine<Self>,
+        _plan: &Plan<Self>,
+        _generation: u64,
+        _target_layout: Option<Language>,
+    ) -> bool {
+        true
+    }
 
     /// Put the replacement on screen: wait for whatever has to be released,
     /// erase `plan.erase` characters, type the replacement, press the
     /// terminator if there is one, and replay any keys the user got in
     /// meanwhile.
     ///
-    /// Returns those replayed keys, which the shared caller needs: keys typed
-    /// during a replacement have moved the cursor on, and undo erases backwards
-    /// from the cursor.
+    /// Report the preserved keys and whether the editor confirmed delivery.
     fn inject(
         engine: &Engine<Self>,
         plan: Plan<Self>,
         generation: u64,
-    ) -> Option<Vec<Typed<Self::Key>>>;
+    ) -> Option<Injection<Self::Key>>;
+
+    /// A native reader is still dispatching a fetched batch of physical input.
+    fn capture_pending(_injector: &Self::Injector) -> bool {
+        false
+    }
+
+    /// False only when the backend can prove no destructive edit has begun.
+    /// This permits restoring a layout changed for an abandoned replacement.
+    fn injection_started(_injector: &Self::Injector) -> bool {
+        true
+    }
 
     /// The injection lifecycle flag, when this platform has one. Native capture
     /// backends distinguish our injected events from physical input themselves;
     /// Linux filters by device name and has no flag here.
     fn injecting_flag(injector: &Self::Injector) -> Option<&std::sync::atomic::AtomicBool>;
 
-    /// Release deferred native input. True means later input made text context stale.
-    fn injection_finished() -> bool {
+    /// Release deferred native input.
+    fn injection_finished() {}
+
+    /// Let replayed typing update the caret context before running queued actions.
+    fn input_replay_pending(_injector: &Self::Injector) -> bool {
         false
     }
 
@@ -216,11 +245,12 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Other platforms still cancel rather than risk injecting Ctrl+Backspace.
     const QUEUE_UNDO_DURING_REPLACEMENT: bool = false;
 
-    /// How long the same key repeating counts as one physical press.
+    /// Maximum separation between two evdev reports of the same press.
     ///
     /// `Some` on Linux only, where one press arrives on several evdev nodes.
     /// macOS and Windows have a single event stream and need no such guard —
     /// applying one there would swallow genuine auto-repeat.
+    #[cfg(target_os = "linux")]
     const DEDUP_WINDOW: Option<Duration> = None;
 
     /// Whether a refused layout switch abandons an undo.

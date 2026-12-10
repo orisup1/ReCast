@@ -7,4 +7,6 @@ for (const scenario of scenarios) {
     assert(!matches(scenario, {...actual, other: actual.other + 'lost'}), scenario.name);
     assert(!matches(scenario, {...actual, sent: [...actual.sent, 'duplicate send']}), scenario.name);
 }
+const draft = scenarios.find(scenario => scenario.name === 'Corrected draft sends once');
+assert(!matches(draft, {plain: '', rich: '', other: '', sent: ['recieve ']}));
 console.log(`${scenarios.length} native fixture outcome checks passed`);

@@ -56,6 +56,25 @@ pub fn running_pids() -> Vec<u32> {
     imp::peers()
 }
 
+/// Status cleanup can only discard records whose PID is definitively gone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn process_has_exited(pid: u32) -> bool {
+    use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
+
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    pid > 0 && kill(Pid::from_raw(pid), None) == Err(Errno::ESRCH)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) use imp::process_has_exited;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn wait_until_stopped(pid: u32) -> bool {
+    wait_for_exit(&[pid], GRACE).is_empty()
+}
+
 /// What happened to one previously-running instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -67,6 +86,7 @@ pub enum Outcome {
     EndedService(&'static str),
     /// Deliberately left running: a service manager would start it again the
     /// moment it died. Carries the command that really stops it.
+    #[cfg(target_os = "macos")]
     Supervised(&'static str),
     /// Asked to stop, forced to stop, and still there. Nothing more to try.
     Survived,
@@ -76,28 +96,19 @@ pub enum Outcome {
 ///
 /// An empty result is the ordinary case — nothing else was running.
 ///
-/// Called before the platform's startup rather than after, so the old instance
-/// has already released its devices by the time the new one goes looking for
-/// them. The cost is that a startup which then fails its own preflight leaves
-/// nothing running at all; the alternative — checking first, killing second —
-/// costs a full device enumeration while a duplicate is still injecting, which
-/// is the failure this module exists to prevent.
-pub fn replace_running() -> Vec<(u32, Outcome)> {
+/// Called after startup preflight and before opening a second listener, so
+/// only the existing copy can correct text during the checks.
+pub fn replace_running() -> std::io::Result<Vec<(u32, Outcome)>> {
     let others = imp::peers();
     if others.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
 
-    // Decided before a single signal is sent. Once the fight starts there is no
-    // way to win it, and the answer for one supervised instance is the answer
-    // for the whole launch: do not.
-    let supervised: Vec<(u32, Outcome)> = others
-        .iter()
-        .filter(|&&pid| imp::restarts_on_any_exit(pid))
-        .map(|&pid| (pid, Outcome::Supervised(imp::STOP_SERVICE)))
-        .collect();
-    if !supervised.is_empty() {
-        return supervised;
+    // Identify the KeepAlive job before sending any signals. Use the GUI
+    // domain even when this launcher is outside its bootstrap namespace.
+    #[cfg(target_os = "macos")]
+    if let Some(pid) = crate::daemon::gui_launch_agent_pid()?.filter(|pid| others.contains(pid)) {
+        return Ok(vec![(pid, Outcome::Supervised(imp::STOP_SERVICE))]);
     }
 
     // Asked before anything dies: on Linux the answer is read out of
@@ -106,18 +117,23 @@ pub fn replace_running() -> Vec<(u32, Outcome)> {
         others.iter().map(|&pid| imp::service_note(pid)).collect();
 
     for &pid in &others {
-        imp::ask_to_stop(pid);
+        // Supervisor and service checks can outlive a process in the snapshot.
+        if imp::still_running(pid) {
+            imp::ask_to_stop(pid);
+        }
     }
     let mut left = wait_for_exit(&others, GRACE);
 
     if !left.is_empty() {
         for &pid in &left {
-            imp::force_stop(pid);
+            if imp::still_running(pid) {
+                imp::force_stop(pid);
+            }
         }
         left = wait_for_exit(&left, FORCE_GRACE);
     }
 
-    others
+    Ok(others
         .iter()
         .zip(notes)
         .map(|(&pid, note)| {
@@ -134,7 +150,7 @@ pub fn replace_running() -> Vec<(u32, Outcome)> {
             };
             (pid, outcome)
         })
-        .collect()
+        .collect())
 }
 
 /// The subset of `pids` still alive when `grace` runs out.
@@ -150,12 +166,7 @@ fn wait_for_exit(pids: &[u32], grace: Duration) -> Vec<u32> {
     }
 }
 
-/// Drop the daemon pidfile if it named the instance just stopped.
-///
-/// Only Linux and macOS write one, and a new instance that goes on to run a TUI
-/// or a control window never overwrites it, so without this the file would
-/// outlive its process and `--status` would keep reporting an instance that is
-/// not there.
+/// Drop the Linux or macOS pidfile if it named the instance just stopped.
 fn forget_pidfile(pid: u32) {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     crate::daemon::forget_pidfile(pid);
@@ -169,28 +180,14 @@ fn forget_pidfile(pid: u32) {
 mod imp {
     use nix::sys::signal::{self, Signal};
     use nix::unistd::Pid;
-    use std::os::unix::fs::MetadataExt;
-
-    pub const STOP_SERVICE: &str = "systemctl --user stop recast";
 
     /// Every other live process that is this program, run by this user.
     ///
-    /// `/proc` rather than the pidfile, because the pidfile only ever describes
-    /// the daemon — an instance running a TUI or a control window writes none,
-    /// and those are exactly the duplicates a user creates by accident.
+    /// Scan `/proc` to find every copy, including releases that recorded no PID
+    /// when launched with a control window or terminal dashboard.
     ///
-    /// The owner check is not a formality. Identity here comes from
-    /// `/proc/<pid>/comm`, which is a *name*, and names are not unique across
-    /// users; matching on one alone is how a stop turns into signalling
-    /// somebody else's process. It is also free: the directory is owned by the
-    /// process's real UID.
     pub fn peers() -> Vec<u32> {
         let me = std::process::id();
-        // Read the same way as everyone else's, out of `/proc`, so the two
-        // sides of the comparison cannot come from different notions of "user".
-        let Ok(mine) = std::fs::metadata("/proc/self").map(|m| m.uid()) else {
-            return Vec::new();
-        };
         let Ok(entries) = std::fs::read_dir("/proc") else {
             return Vec::new();
         };
@@ -201,20 +198,9 @@ mod imp {
                 if pid == me {
                     return None;
                 }
-                if entry.metadata().ok()?.uid() != mine {
-                    return None;
-                }
                 crate::daemon::is_our_process(pid).then_some(pid)
             })
             .collect()
-    }
-
-    /// systemd is configured with `Restart=on-failure` (see the Makefile), and
-    /// a process that exits on SIGTERM has not failed — so it stays down, and
-    /// there is no fight to avoid. Always false, and the interesting half of
-    /// the answer is in [`service_note`].
-    pub fn restarts_on_any_exit(_pid: u32) -> bool {
-        false
     }
 
     /// How to start the service again, if the instance about to be stopped is
@@ -227,7 +213,9 @@ mod imp {
     pub fn service_note(pid: u32) -> Option<&'static str> {
         let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
         cgroup
-            .contains("recast.service")
+            .lines()
+            .flat_map(|line| line.split('/'))
+            .any(|part| part == "recast.service")
             .then_some("systemctl --user start recast")
     }
 
@@ -255,13 +243,8 @@ mod imp {
     use nix::sys::signal::{self, Signal};
     use nix::unistd::Pid;
     use std::ffi::c_void;
-    use std::process::Command;
 
-    pub const STOP_SERVICE: &str = "launchctl unload -w ~/Library/LaunchAgents/org.recast.plist";
-
-    /// The label of the LaunchAgent written by "Start at login" (`prefs`) and
-    /// by `make service`.
-    const LABEL: &str = "org.recast";
+    pub const STOP_SERVICE: &str = r#"launchctl bootout "gui/$(id -u)/org.recast""#;
 
     const PROC_ALL_PIDS: u32 = 1;
 
@@ -309,31 +292,6 @@ mod imp {
             .collect()
     }
 
-    /// Whether launchd is holding this PID up.
-    ///
-    /// The agent sets `KeepAlive=true`, so it comes back from any exit at all —
-    /// including a polite one. launchd is asked directly instead of the answer
-    /// being guessed from the process tree: a ReCast started from Finder is
-    /// also a child of launchd and is perfectly safe to replace, so the parent
-    /// PID cannot tell these apart and the label can.
-    pub fn restarts_on_any_exit(pid: u32) -> bool {
-        let Ok(out) = Command::new("launchctl").arg("list").arg(LABEL).output() else {
-            return false;
-        };
-        if !out.status.success() {
-            return false; // no such job: nothing is supervising anything
-        }
-        let listing = String::from_utf8_lossy(&out.stdout);
-        listing.lines().any(|line| {
-            let line = line.trim();
-            line.starts_with("\"PID\"")
-                && line
-                    .rsplit('=')
-                    .next()
-                    .is_some_and(|v| v.trim().trim_end_matches(';').trim() == pid.to_string())
-        })
-    }
-
     /// launchd is the only supervisor here, and a supervised instance is never
     /// stopped in the first place — so nothing that gets stopped needs a note.
     pub fn service_note(_pid: u32) -> Option<&'static str> {
@@ -358,8 +316,9 @@ mod imp {
 #[cfg(target_os = "windows")]
 mod imp {
     use std::mem::size_of;
+    use std::os::windows::ffi::OsStringExt;
     use winapi::shared::minwindef::FALSE;
-    use winapi::shared::winerror::{ERROR_ACCESS_DENIED, WAIT_TIMEOUT};
+    use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT};
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
     use winapi::um::processthreadsapi::{
@@ -370,11 +329,10 @@ mod imp {
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
         TH32CS_SNAPPROCESS,
     };
-    use winapi::um::winnt::{PROCESS_TERMINATE, SYNCHRONIZE};
-
-    /// Windows has no supervisor for ReCast — "start at login" is the per-user
-    /// `Run` key, which launches it once and then forgets about it.
-    pub const STOP_SERVICE: &str = "";
+    use winapi::um::winbase::{QueryFullProcessImageNameW, WAIT_OBJECT_0};
+    use winapi::um::winnt::{
+        HANDLE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, SYNCHRONIZE,
+    };
 
     /// Our own executable's file name, lowercased. Windows paths are
     /// case-insensitive and `PROCESSENTRY32W` reports whatever case the process
@@ -399,6 +357,24 @@ mod imp {
         (unsafe { ProcessIdToSessionId(pid, &mut session) } != FALSE).then_some(session)
     }
 
+    fn matches_running_copy(handle: HANDLE, pid: u32) -> bool {
+        let Some(mine) = session_of(std::process::id()) else {
+            return false;
+        };
+        if session_of(pid) != Some(mine) {
+            return false;
+        }
+        let mut path = vec![0u16; 32_768];
+        let mut len = path.len() as u32;
+        if unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) } == FALSE {
+            return false;
+        }
+        let path = std::ffi::OsString::from_wide(&path[..len as usize]);
+        std::path::Path::new(&path)
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().to_lowercase() == our_name())
+    }
+
     /// Every live process running our executable, in this session, this one
     /// excluded.
     ///
@@ -407,7 +383,9 @@ mod imp {
     pub fn peers() -> Vec<u32> {
         let me = std::process::id();
         let ours = our_name();
-        let mine = session_of(unsafe { GetCurrentProcessId() });
+        let Some(mine) = session_of(unsafe { GetCurrentProcessId() }) else {
+            return Vec::new();
+        };
         let mut found = Vec::new();
 
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -426,17 +404,13 @@ mod imp {
                 .unwrap_or(entry.szExeFile.len());
             let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
             let pid = entry.th32ProcessID;
-            if pid != me && pid != 0 && name == ours && session_of(pid) == mine {
+            if pid != me && pid != 0 && name == ours && session_of(pid) == Some(mine) {
                 found.push(pid);
             }
             more = unsafe { Process32NextW(snapshot, &mut entry) };
         }
         unsafe { CloseHandle(snapshot) };
         found
-    }
-
-    pub fn restarts_on_any_exit(_pid: u32) -> bool {
-        false
     }
 
     pub fn service_note(_pid: u32) -> Option<&'static str> {
@@ -453,11 +427,18 @@ mod imp {
     /// passes over it.
     pub fn ask_to_stop(pid: u32) {
         unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, FALSE, pid);
+            let handle = OpenProcess(
+                PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                FALSE,
+                pid,
+            );
             if handle.is_null() {
                 return;
             }
-            TerminateProcess(handle, 1);
+            // Confirm identity on the same handle used to stop the process.
+            if matches_running_copy(handle, pid) {
+                TerminateProcess(handle, 1);
+            }
             CloseHandle(handle);
         }
     }
@@ -465,9 +446,24 @@ mod imp {
     /// Already as forceful as it gets.
     pub fn force_stop(_pid: u32) {}
 
-    pub fn still_running(pid: u32) -> bool {
+    pub(crate) fn process_has_exited(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
         unsafe {
             let handle = OpenProcess(SYNCHRONIZE, FALSE, pid);
+            if handle.is_null() {
+                return GetLastError() == ERROR_INVALID_PARAMETER;
+            }
+            let exited = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+            CloseHandle(handle);
+            exited
+        }
+    }
+
+    pub fn still_running(pid: u32) -> bool {
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
             if handle.is_null() {
                 // Two very different failures, and reporting the wrong one is
                 // the difference between "replaced it" and "did not". A PID
@@ -477,9 +473,10 @@ mod imp {
                 // there, typing over everything this instance does.
                 return GetLastError() == ERROR_ACCESS_DENIED;
             }
-            let state = WaitForSingleObject(handle, 0);
+            let running =
+                WaitForSingleObject(handle, 0) == WAIT_TIMEOUT && matches_running_copy(handle, pid);
             CloseHandle(handle);
-            state == WAIT_TIMEOUT
+            running
         }
     }
 }
@@ -546,6 +543,7 @@ mod tests {
     }
 
     /// A supervised outcome preserves the command the caller needs to show.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_refusal_says_what_to_do_about_it() {
         let refused = Outcome::Supervised("launchctl unload -w ...");

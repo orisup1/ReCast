@@ -126,7 +126,7 @@ fn enabled_languages_on_main() -> (bool, bool) {
 }
 
 pub fn switch_layout_to(lang: Language) -> LayoutSwitch {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     // Already on the target layout. Uses the language-based detection so any
     // English/Hebrew *variant* counts.
@@ -158,16 +158,16 @@ pub fn switch_layout_to(lang: Language) -> LayoutSwitch {
 
     // Poll outside the dispatched closure so a worker never sleeps on the
     // main queue. Read the actual source, not the cached pre-switch layout.
-    let deadline = Instant::now() + Duration::from_millis(300);
+    let gaps = crate::timing::injection();
+    let start = Instant::now();
     loop {
         if query_layout() == Some(lang) {
             set_layout_cache(lang);
             return LayoutSwitch::Switched;
         }
-        if Instant::now() >= deadline {
+        if !crate::timing::pause_for_poll(start, gaps.layout_confirm, gaps.layout_poll) {
             return LayoutSwitch::Failed;
         }
-        std::thread::sleep(Duration::from_millis(2));
     }
 }
 

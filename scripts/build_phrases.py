@@ -9,6 +9,8 @@ from pathlib import Path
 import re
 import tarfile
 
+from expand_dictionary import replace_contents
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCES = {
     "eng": ("eng_news_2020_10K", "c2936906d1e010dd68f0b2b95bf0ee50d72eeafdeaa78cc8ae84c60a7659ac15"),
@@ -73,7 +75,7 @@ def main():
     path = ROOT / "src/phrase_counts.tsv"
     if args.check:
         return output != path.read_text(encoding="utf-8")
-    path.write_text(output, encoding="utf-8")
+    replace_contents(path.resolve(), output.encode("utf-8"))
     print(f"Wrote {sum(not line.startswith('#') for line in lines)} measured phrase priors")
     return 0
 

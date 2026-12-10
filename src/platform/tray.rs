@@ -115,6 +115,8 @@ pub fn run(control: Arc<AppControl>) {
     let mut health = String::new();
     let mut last_health_check = Instant::now() - STATUS_REFRESH;
     let mut last_app = None;
+    let mut menu_app = None;
+    let mut menu_resumes_app = false;
     let mut practice_window: Option<crate::practice::native::Window> = None;
     let mut preferences_window: Option<super::preferences::Window> = None;
     let mut history_window: Option<super::history::Window> = None;
@@ -166,7 +168,10 @@ pub fn run(control: Arc<AppControl>) {
                 start_log_item.set_text("Start live log…");
             }
         }
-        if last_health_check.elapsed() >= STATUS_REFRESH {
+        // A queued action belongs to the application named when the menu was drawn.
+        let menu_events: Vec<_> = menu_channel.try_iter().collect();
+        if menu_events.is_empty() && last_health_check.elapsed() >= STATUS_REFRESH {
+            menu_app = last_app.clone();
             health = super::status(&control);
             observe_log_health(&control, &health);
             let (state, detail) = health.split_once(" — ").unwrap_or((&health, ""));
@@ -177,7 +182,7 @@ pub fn run(control: Arc<AppControl>) {
                 detail
             });
             status_item.set_text(status_label(&control));
-            if let Some((name, id)) = &last_app {
+            if let Some((name, id)) = &menu_app {
                 let mode = control.app_mode(Some(id));
                 app_menu.set_text(format!("{name}: {}", mode.map_or("Unknown", |m| m.label())));
                 app_menu.set_enabled(true);
@@ -216,10 +221,12 @@ pub fn run(control: Arc<AppControl>) {
             pause_item.set_text(pause_label(control.pause_remaining()));
             toggle_item.set_text(toggle_label(control.is_switched_on()));
             pause_item.set_enabled(control.is_switched_on());
-            if let Some(id) = control.paused_app() {
+            let paused_app = control.paused_app();
+            menu_resumes_app = paused_app.is_some();
+            if let Some(id) = paused_app {
                 app_pause_item.set_text(format!("Resume in {id}"));
                 app_pause_item.set_enabled(true);
-            } else if let Some((name, _)) = &last_app {
+            } else if let Some((name, _)) = &menu_app {
                 app_pause_item.set_text(format!("Pause in {name} until I switch away"));
                 app_pause_item.set_enabled(control.is_switched_on());
             }
@@ -262,15 +269,10 @@ pub fn run(control: Arc<AppControl>) {
         {
             practice_offered = true;
             let (english, hebrew) = crate::layout::enabled_languages();
-            if crate::practice::first_run() || !english || !hebrew {
+            if !english || !hebrew {
                 match crate::practice::native::Window::new(target, proxy.clone(), &control) {
                     Ok(window) => practice_window = Some(window),
-                    Err(error) => {
-                        control
-                            .practice_open
-                            .store(false, std::sync::atomic::Ordering::Relaxed);
-                        crate::notify::notify("Could not open practice", &error);
-                    }
+                    Err(error) => crate::notify::notify("Could not open practice", &error),
                 }
             }
         }
@@ -292,11 +294,8 @@ pub fn run(control: Arc<AppControl>) {
                     for action in actions {
                         match action {
                             super::preferences::Action::OpenConfig => {
-                                if let Err(error) = open_user_file("config.toml") {
-                                    crate::notify::notify(
-                                        "Could not open settings",
-                                        &error.to_string(),
-                                    );
+                                if let Err(error) = open_config() {
+                                    crate::notify::notify("Could not open settings", &error);
                                 }
                             }
                             super::preferences::Action::Edit(kind) => {
@@ -331,14 +330,18 @@ pub fn run(control: Arc<AppControl>) {
                     .lock()
                     .ok()
                     .and_then(|mut q| q.pop_front());
-                if let Some((title, body)) = notice {
-                    windows_balloon(tray, Some((&title, &body)));
-                    balloon_until = Some(Instant::now() + Duration::from_secs(12));
+                if let Some(notice) = notice {
+                    if windows_balloon(tray, Some((&notice.title, &notice.body))) {
+                        if notice.welcome {
+                            let _ = std::thread::Builder::new().spawn(crate::prefs::mark_welcomed);
+                        }
+                        balloon_until = Some(Instant::now() + Duration::from_secs(12));
+                    }
                 }
             }
         }
 
-        while let Ok(event) = menu_channel.try_recv() {
+        for event in menu_events {
             if let Some((preference, _)) = preference_items
                 .iter()
                 .find(|(_, item)| event.id == *item.id())
@@ -355,7 +358,7 @@ pub fn run(control: Arc<AppControl>) {
             } else if let Some((mode, _)) =
                 app_modes.iter().find(|(_, item)| event.id == *item.id())
             {
-                if let Some((_, id)) = &last_app {
+                if let Some((_, id)) = &menu_app {
                     if let Err(error) = crate::settings::set_app_mode(&control, id, *mode) {
                         crate::notify::notify("Application mode unchanged", &error);
                     }
@@ -365,11 +368,13 @@ pub fn run(control: Arc<AppControl>) {
                     crate::notify::notify("Settings unchanged", &error);
                 }
             } else if event.id == *toggle_item.id() {
-                control.set_enabled(!control.is_switched_on());
+                if let Err(error) = control.set_enabled(!control.is_switched_on()) {
+                    crate::notify::notify("Correction switch not saved", &error);
+                }
             } else if event.id == *app_pause_item.id() {
-                if control.paused_app().is_some() {
+                if menu_resumes_app {
                     control.resume_app();
-                } else if let Some((_, id)) = &last_app {
+                } else if let Some((_, id)) = &menu_app {
                     control.pause_in_app(id);
                 }
             } else if event.id == *pause_item.id() {
@@ -379,7 +384,9 @@ pub fn run(control: Arc<AppControl>) {
                     control.pause_for(PAUSE_LENGTH);
                 }
             } else if event.id == *recovery_item.id() && !control.is_switched_on() {
-                control.set_enabled(true);
+                if let Err(error) = control.set_enabled(true) {
+                    crate::notify::notify("Correction switch not saved", &error);
+                }
             } else if event.id == *recovery_item.id()
                 && (control.pause_remaining().is_some() || control.paused_app().is_some())
             {
@@ -396,9 +403,17 @@ pub fn run(control: Arc<AppControl>) {
                 }
                 #[cfg(target_os = "windows")]
                 {
-                    match crate::practice::native::Window::new(target, proxy.clone(), &control) {
-                        Ok(window) => practice_window = Some(window),
-                        Err(error) => crate::notify::notify("Could not open setup help", &error),
+                    if let Some(practice) = &practice_window {
+                        practice.form.show();
+                        practice.focus();
+                    } else {
+                        match crate::practice::native::Window::new(target, proxy.clone(), &control)
+                        {
+                            Ok(window) => practice_window = Some(window),
+                            Err(error) => {
+                                crate::notify::notify("Could not open setup help", &error)
+                            }
+                        }
                     }
                 }
             } else if event.id == *settings_item.id() || event.id == *recovery_item.id() {
@@ -431,12 +446,7 @@ pub fn run(control: Arc<AppControl>) {
                 } else {
                     match crate::practice::native::Window::new(target, proxy.clone(), &control) {
                         Ok(window) => practice_window = Some(window),
-                        Err(error) => {
-                            control
-                                .practice_open
-                                .store(false, std::sync::atomic::Ordering::Relaxed);
-                            crate::notify::notify("Could not open practice", &error);
-                        }
+                        Err(error) => crate::notify::notify("Could not open practice", &error),
                     }
                 }
             } else if event.id == *start_log_item.id() {
@@ -582,7 +592,7 @@ fn observe_log_health(control: &AppControl, health: &str) {
 
 /// Native balloon on the tray's hidden window: no foreground window or focus change.
 #[cfg(target_os = "windows")]
-fn windows_balloon(tray: &TrayIcon, message: Option<(&str, &str)>) {
+fn windows_balloon(tray: &TrayIcon, message: Option<(&str, &str)>) -> bool {
     use winapi::um::{
         shellapi::*,
         winuser::{LoadIconW, IDI_INFORMATION},
@@ -593,7 +603,7 @@ fn windows_balloon(tray: &TrayIcon, message: Option<(&str, &str)>) {
         data.hWnd = tray.window_handle() as _;
         // A separate, temporary notification icon avoids depending on tray-icon's private ID.
         data.uID = u32::MAX;
-        if let Some((title, body)) = message {
+        let result = if let Some((title, body)) = message {
             data.uFlags = NIF_INFO | NIF_ICON | NIF_TIP;
             data.hIcon = LoadIconW(std::ptr::null_mut(), IDI_INFORMATION);
             data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
@@ -611,10 +621,11 @@ fn windows_balloon(tray: &TrayIcon, message: Option<(&str, &str)>) {
             for (dst, src) in data.szTip.iter_mut().zip("ReCast".encode_utf16()) {
                 *dst = src;
             }
-            Shell_NotifyIconW(NIM_ADD, &mut data);
+            Shell_NotifyIconW(NIM_ADD, &mut data)
         } else {
-            Shell_NotifyIconW(NIM_DELETE, &mut data);
-        }
+            Shell_NotifyIconW(NIM_DELETE, &mut data)
+        };
+        result != 0
     }
 }
 
@@ -654,37 +665,17 @@ fn pause_label(remaining: Option<Duration>) -> String {
     }
 }
 
-/// Create a missing file without truncating an existing user's settings.
-fn prepare_file(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+fn open_config() -> Result<(), String> {
+    let path = crate::settings::file_path().ok_or("No config directory available")?;
+    match std::fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() => (),
+        Ok(_) => return Err(format!("{} is not a regular file", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            crate::settings::write_sample()?;
+        }
+        Err(error) => return Err(format!("{}: {error}", path.display())),
     }
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-    {
-        Ok(mut file) => file.write_all(contents.as_bytes()),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-fn open_user_file(name: &str) -> std::io::Result<()> {
-    let path = crate::complete::user_path(name).ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "No config directory available",
-        )
-    })?;
-    let contents = if name == "config.toml" {
-        crate::settings::sample()
-    } else {
-        "# One word per line. Changes are picked up automatically.\n".to_string()
-    };
-    prepare_file(&path, &contents)?;
-    open_text_file(&path)
+    open_text_file(&path).map_err(|error| error.to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -734,17 +725,4 @@ fn open_text_file(path: &std::path::Path) -> std::io::Result<()> {
         "Windows could not open {} (code {result})",
         path.display()
     )))
-}
-
-#[cfg(test)]
-mod file_tests {
-    #[test]
-    fn opening_settings_creates_once_and_preserves_edits() {
-        let dir = std::env::temp_dir().join(format!("recast-editor-{}", std::process::id()));
-        let path = dir.join("config.toml");
-        super::prepare_file(&path, "spell = false\n").unwrap();
-        super::prepare_file(&path, "spell = true\n").unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "spell = false\n");
-        std::fs::remove_dir_all(dir).unwrap();
-    }
 }

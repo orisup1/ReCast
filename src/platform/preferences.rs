@@ -119,10 +119,7 @@ impl Window {
                     }
                     break;
                 }
-                100 => {
-                    control.set_enabled(self.form.checked(100));
-                    Ok(())
-                }
+                100 => control.set_enabled(self.form.checked(100)),
                 101 | 102 => crate::settings::set_live(
                     control,
                     if action == 101 { "spell" } else { "complete" },
@@ -406,7 +403,7 @@ impl Window {
                         K::Label,
                         [
                             "Words ReCast should leave unchanged.",
-                            "Saved exceptions from repeated undos.",
+                            "Previously saved exceptions. Undo does not add words.",
                             "Custom shortcuts and their expansions.",
                         ][index],
                         [24.0, y + 40.0, content, 44.0],

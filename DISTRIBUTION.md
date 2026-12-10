@@ -2,35 +2,65 @@
 
 Use GitHub Releases for the current app. The existing
 [Binaries workflow](.github/workflows/binaries.yml) tests all three platforms,
-builds the downloads, and uploads a draft release with SHA-256 checksums.
-Users do not need Rust or separate dictionary files.
+builds the downloads, and stages them with SHA-256 checksums. Creating a draft
+release is a separate workflow option. Users do not need Rust or separate
+dictionary files.
 
 ## Release steps
 
 1. Set the new version in `Cargo.toml` and update `Cargo.lock` with `cargo check`.
-   Commit and push the release candidate. Use a new version for each release;
-   rerunning an existing tag overwrites its assets.
+   Update [RELEASE-NOTES.md](RELEASE-NOTES.md), then commit and push the candidate.
+   Use a new version for every published release.
 2. In GitHub, open **Actions > Binaries > Run workflow**. Select the candidate
    branch, leave **tag** empty to use `v<Cargo.toml version>`, and keep
-   **Publish as a draft** enabled. An explicit tag must match the crate version;
-   an existing tag must point to the commit being built.
-3. Wait for the quality, build, and publish jobs. Open the resulting draft in
-   **Releases**, add release notes, and test the downloaded assets on clean
-   machines or accounts. Follow the macOS smoke test in the README and verify
-   correction, undo, completion, and start at login on each supported OS.
-4. Publish the reviewed draft and share the release page. GitHub documents
+   **Build only** enabled. An explicit tag must match the crate version.
+3. Download and extract the `recast-<tag>-downloads` workflow artifact. Verify
+   the checksums. GitHub's artifact ZIP strips executable permissions. Use
+   `chmod u+x recastLinux` on Linux or `chmod u+x recastMac` to test the macOS
+   command-line download. `ReCast.app.zip` preserves its own executable permissions.
+   Run the [native acceptance checks](tests/native-ui.md) on clean accounts or
+   machines. Cover first launch, correction, undo, completion, and start at login
+   on every platform. Record which OS versions and editors you tested.
+4. Configure the signing credentials below. Run Binaries from the candidate
+   commit with `build_only` disabled and `draft` enabled.
+   An existing tag must point to that same commit. Review the draft notes,
+   verify the final signed downloads on clean systems, and publish the draft.
+   GitHub documents
    [creating and publishing releases](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).
 
-The workflow can also be started with an authenticated GitHub CLI:
+An authenticated GitHub CLI can start a build-only run:
 
 ```sh
-gh workflow run binaries.yml --ref main -F draft=true
+gh workflow run binaries.yml --ref main -F build_only=true
 ```
 
-Use the branch containing the candidate if it is not `main`. No release is
-published by a normal push: this workflow runs only when manually dispatched.
-The draft input applies when creating a release; it does not hide an already
-published release when uploading replacement assets.
+Use the candidate branch if it differs from `main`. To create the draft, use
+`-F build_only=false -F draft=true` in place of `-F build_only=true`. A
+same-commit draft rerun refreshes its downloads and preserves edited release
+notes. Published releases are locked against replacement by this workflow.
+
+## Bundled data
+
+The original Hebrew dictionary comes from LibreOffice's Hspell 1.4 word list.
+ReCast retains the full Hebrew lexicon. The
+[Hspell notice](licenses/hspell.txt) records the upstream sources, AGPL terms,
+and changes. The [FrequencyWords](licenses/frequencywords.txt) and
+[Wiktionary](licenses/hebrew-wiktionary.txt) portions carry CC BY-SA 4.0 terms.
+
+Confirm the terms for distributing these portions together in the embedded
+dictionary before publishing release binaries. If relying on the AGPL for binary
+distribution, review its corresponding-source provisions and the scope of
+the covered work. Creative Commons lists GPLv3 one-way compatibility for
+BY-SA 4.0 adaptations. Review any proposed combination under the AGPL's own
+GPLv3 provision separately. [GNU AGPL v3](https://www.gnu.org/licenses/agpl-3.0.html)
+and [Creative Commons compatible licenses](https://creativecommons.org/compatible-licenses/).
+
+Keep the release's exact ReCast source archive available beside its binaries.
+The workflow also packages the checksum-verified Hspell generator sources,
+Debian packaging inputs, and pinned LibreOffice dictionary files identified in
+the Hspell notice. To stage the same upstream materials locally, run
+`bash scripts/package_hspell_sources.sh target/hspell-1.4-source-materials.tar.gz`
+with a `target` directory present.
 
 ## Downloads and setup
 
@@ -40,23 +70,28 @@ published release when uploading replacement assets.
 | `recastMac` | macOS command-line or service use, both architectures |
 | `ReCast.exe` | Windows x86-64; portable tray app |
 | `recastLinux` | Linux x86-64; executable download |
-| `LICENSES.txt` | Application and bundled English dictionary notices; also inside the macOS app |
-| `SHA256SUMS` | Checksums for the binaries, app archive, and notices |
+| `recast@orisupino.shell-extension.zip` | GNOME Wayland live keyboard-layout integration |
+| `recast-<tag>-source.tar.gz` | Source archive from the commit used to build the binaries |
+| `hspell-1.4-source-materials.tar.gz` | Pinned Hebrew dictionary and upstream generator sources |
+| `LICENSES.txt` | Application and bundled dictionary notices; also inside the macOS app |
+| `SHA256SUMS` | Checksums for all downloads |
 
 All platforms need English and Hebrew keyboards. macOS users grant Accessibility
 access through setup. Linux users need `evdev`/`uinput` access; the README describes
 the input group and source-based service installation. The Linux binary is built
-on `ubuntu-latest`, so test the oldest distribution you intend to support rather
-than assuming it works on every glibc version. There is no packaged installer or
-automatic updater in this release path.
+on Ubuntu 24.04. Test it on the oldest distribution you plan to support. The
+[Linux integration guide](integrations/README.md) covers the compositor and
+accessibility requirements. This release path distributes portable downloads.
 
 ## Signing credentials
 
-Configure repository **Settings > Secrets and variables > Actions** before a
-public release. The workflow falls back to an ad-hoc macOS signature and an
-unsigned Windows executable when signing credentials are absent.
+Configure repository **Settings > Secrets and variables > Actions** before
+producing signed downloads for public distribution. Without credentials,
+the workflow produces ad-hoc-signed macOS and unsigned Windows artifacts.
 
 For macOS, use a Developer ID Application certificate and notarize the app.
+The workflow staples the app's ticket. The standalone `recastMac` binary
+uses an online ticket.
 Apple documents [notarization before distribution](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 The existing workflow reads:
 

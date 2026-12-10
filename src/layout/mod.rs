@@ -37,9 +37,9 @@ pub use macos::mapping_matches;
 #[cfg(target_os = "macos")]
 pub use macos::switch_layout_to;
 #[cfg(target_os = "windows")]
-pub use windows::enabled_languages;
-#[cfg(target_os = "windows")]
 pub use windows::switch_layout_to;
+#[cfg(target_os = "windows")]
+pub use windows::{enabled_languages, focused_target};
 
 /// What ReCast can do about the layout on this system, for `--status`.
 ///
@@ -48,7 +48,7 @@ pub use windows::switch_layout_to;
 /// only half working: the speller still fixes typos, and layout mistypes go
 /// through untouched.
 #[cfg(target_os = "linux")]
-pub use linux::{describe_backend, focus_supported, focused_target, Focus};
+pub use linux::{describe_backend, focus_supported, focused_target, prepare_injector, Focus};
 
 /// Follow the session's layout-change notifications, where it has any.
 ///
@@ -88,11 +88,15 @@ pub fn describe_backend() -> String {
 struct LayoutCache {
     value: Option<(Instant, Language)>,
     revision: u64,
+    context_revision: u64,
+    pending: bool,
 }
 
 static LAYOUT_CACHE: Mutex<LayoutCache> = Mutex::new(LayoutCache {
     value: None,
     revision: 0,
+    context_revision: 0,
+    pending: false,
 });
 const LAYOUT_TTL: Duration = Duration::from_millis(300);
 
@@ -156,7 +160,7 @@ fn read_layout(
     fresh: bool,
     query: impl FnOnce() -> Option<Language>,
 ) -> Option<Language> {
-    let revision = {
+    let (revision, context_revision) = {
         let mut guard = crate::types::lock_forgiving(cache);
         if !fresh {
             if let Some((time, lang)) = guard.value {
@@ -168,21 +172,35 @@ fn read_layout(
         // Allocate before querying: a later confirmation must not be overtaken
         // by an older query that happens to finish first.
         guard.revision = guard.revision.wrapping_add(1);
-        guard.value = None;
-        guard.revision
+        // A refresh is not evidence that the known layout disappeared.
+        // Keep the last answer until a completed query or real invalidation
+        // replaces it; otherwise watcher traffic creates false unknown states.
+        guard.pending = true;
+        (guard.revision, guard.context_revision)
     };
     let answer = query();
     let mut guard = crate::types::lock_forgiving(cache);
     if guard.revision != revision {
-        // A hotkey, watcher, or confirmed switch overtook this OS query.
-        return guard.value.map(|(_, lang)| lang);
+        // A fresh OS answer must not become "unsupported" merely because the
+        // watcher started another refresh. Return it without populating the
+        // cache, but never across a hotkey/confirmed switch or a newer result.
+        if fresh && guard.pending && guard.context_revision == context_revision {
+            return answer;
+        }
+        return guard
+            .value
+            .filter(|(when, _)| when.elapsed() < LAYOUT_TTL)
+            .map(|(_, lang)| lang);
     }
+    guard.pending = false;
     guard.value = answer.map(|lang| (Instant::now(), lang));
     answer
 }
 
 fn set_layout_cache(lang: Language) {
     let mut guard = crate::types::lock_forgiving(&LAYOUT_CACHE);
+    guard.context_revision = guard.context_revision.wrapping_add(1);
+    guard.pending = false;
     guard.revision = guard.revision.wrapping_add(1);
     guard.value = Some((Instant::now(), lang));
 }
@@ -192,6 +210,8 @@ fn set_layout_cache(lang: Language) {
 pub(crate) fn swap_cached_layout_for_test(lang: Option<Language>) -> Option<Language> {
     let mut guard = crate::types::lock_forgiving(&LAYOUT_CACHE);
     let previous = guard.value.map(|(_, lang)| lang);
+    guard.context_revision = guard.context_revision.wrapping_add(1);
+    guard.pending = false;
     guard.revision = guard.revision.wrapping_add(1);
     guard.value = lang.map(|lang| (Instant::now(), lang));
     previous
@@ -214,6 +234,8 @@ pub(crate) fn swap_cached_layout_for_test(lang: Option<Language>) -> Option<Lang
 #[allow(dead_code)]
 pub fn invalidate() {
     let mut guard = crate::types::lock_forgiving(&LAYOUT_CACHE);
+    guard.context_revision = guard.context_revision.wrapping_add(1);
+    guard.pending = false;
     guard.revision = guard.revision.wrapping_add(1);
     guard.value = None;
 }
@@ -257,6 +279,17 @@ pub fn language_of_keymap(keymap: &str) -> Option<Language> {
     } else {
         None
     }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn has_layout_pair(names: &[String]) -> bool {
+    [Language::English, Language::Hebrew]
+        .into_iter()
+        .all(|language| {
+            names
+                .iter()
+                .any(|name| language_of_keymap(name) == Some(language))
+        })
 }
 
 /// Track consecutive layout query failures. When the layout backend cannot
@@ -327,6 +360,7 @@ mod tests {
         let cache = Mutex::new(LayoutCache {
             value: Some((Instant::now(), Language::English)),
             revision: 0,
+            ..LayoutCache::default()
         });
         assert_eq!(
             read_layout(&cache, false, || panic!("cached")),
@@ -383,6 +417,66 @@ mod tests {
     }
 
     #[test]
+    fn starting_a_refresh_keeps_the_confirmed_layout_available() {
+        let cache = Mutex::new(LayoutCache {
+            value: Some((Instant::now(), Language::Hebrew)),
+            ..LayoutCache::default()
+        });
+        assert_eq!(
+            read_layout(&cache, true, || {
+                assert_eq!(
+                    read_layout(&cache, false, || panic!(
+                        "confirmed layout lost during refresh"
+                    )),
+                    Some(Language::Hebrew)
+                );
+                Some(Language::Hebrew)
+            }),
+            Some(Language::Hebrew)
+        );
+    }
+
+    #[test]
+    fn overlapping_fresh_reads_do_not_fabricate_an_unsupported_layout() {
+        for invalidated in [false, true] {
+            let cache = Mutex::new(LayoutCache::default());
+            let answer = read_layout(&cache, true, || {
+                let mut guard = cache.lock().unwrap();
+                // Model a second refresh starting before this one finishes.
+                guard.revision += 1;
+                guard.pending = true;
+                if invalidated {
+                    guard.context_revision += 1;
+                }
+                Some(Language::Hebrew)
+            });
+            assert_eq!(answer, (!invalidated).then_some(Language::Hebrew));
+            assert!(
+                cache.lock().unwrap().value.is_none(),
+                "an older query must not populate the cache"
+            );
+        }
+    }
+
+    #[test]
+    fn superseded_reads_do_not_return_expired_layouts() {
+        let cache = Mutex::new(LayoutCache {
+            value: Some((Instant::now() - LAYOUT_TTL, Language::English)),
+            ..LayoutCache::default()
+        });
+        let answer = read_layout(&cache, false, || {
+            // The watcher started a refresh but has yet to publish its answer.
+            cache.lock().unwrap().revision += 1;
+            Some(Language::Hebrew)
+        });
+        assert_eq!(answer, None);
+        assert_eq!(
+            read_layout(&cache, true, || Some(Language::Hebrew)),
+            Some(Language::Hebrew)
+        );
+    }
+
+    #[test]
     fn both_spellings_of_a_layout_name_are_understood() {
         // xkb codes, as Hyprland and X11 report them.
         assert_eq!(language_of_keymap("us"), Some(Language::English));
@@ -393,6 +487,14 @@ mod tests {
         // Variants keep their base language.
         assert_eq!(language_of_keymap("il(biblical)"), Some(Language::Hebrew));
         assert_eq!(language_of_keymap("us(dvorak)"), Some(Language::English));
+    }
+
+    #[test]
+    fn layout_diagnostics_require_both_languages() {
+        for names in [["us", "English (US)"], ["il", "Hebrew"], ["us", "ru"]] {
+            assert!(!has_layout_pair(&names.map(str::to_owned)), "{names:?}");
+        }
+        assert!(has_layout_pair(&["us", "il"].map(str::to_owned)));
     }
 
     #[test]

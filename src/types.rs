@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -24,43 +24,19 @@ impl Language {
 
 /// Runtime configuration. Menu edits replace values under a short-held lock;
 /// callers take snapshots so dictionary searches never hold up a settings edit.
-static GLOBAL_CONFIG: OnceLock<Mutex<Config>> = OnceLock::new();
+static GLOBAL_CONFIG: OnceLock<Mutex<Arc<Config>>> = OnceLock::new();
 
 impl Config {
-    /// Access the global config, falling back to defaults if not yet set
-    /// (matches the `from_env` defaults: short-word switching on, split on,
-    /// spelling autocorrect on).
-    pub fn global() -> Config {
-        lock_forgiving(GLOBAL_CONFIG.get_or_init(|| {
-            Mutex::new(Config {
-                excluded_apps: Vec::new(),
-                layout_only_apps: Vec::new(),
-                manual_only_apps: Vec::new(),
-                undo_shortcut: "none".into(),
-                action_shortcut: "ctrl".into(),
-                completion_shortcut: "right_shift".into(),
-                correction_shortcut: "left_shift".into(),
-                personal_enabled: false,
-                rule_stats_enabled: false,
-                language_preference: crate::config::LanguagePreference::Balanced,
-                short_enabled: true,
-                split_enabled: true,
-                freq_enabled: true,
-                spell_enabled: true,
-                spell_min_len: crate::config::DEFAULT_SPELL_MIN_LEN,
-                spell_max_rank: crate::config::DEFAULT_SPELL_MAX_RANK,
-                spell_max_dist: crate::config::DEFAULT_SPELL_MAX_DIST,
-                complete_enabled: true,
-                complete_min_len: crate::config::DEFAULT_COMPLETE_MIN_LEN,
-                complete_max_rank: crate::config::DEFAULT_COMPLETE_MAX_RANK,
-            })
-        }))
-        .clone()
+    fn store() -> &'static Mutex<Arc<Self>> {
+        GLOBAL_CONFIG.get_or_init(|| Mutex::new(Arc::default()))
+    }
+
+    pub fn global() -> Arc<Self> {
+        Arc::clone(&lock_forgiving(Self::store()))
     }
 
     pub fn update_live(update: impl FnOnce(&mut Config)) {
-        let _ = Self::global();
-        update(&mut lock_forgiving(GLOBAL_CONFIG.get().unwrap()));
+        update(Arc::make_mut(&mut *lock_forgiving(Self::store())));
     }
 }
 
@@ -162,6 +138,18 @@ impl<S: Replaceable> Drop for ReplaceGuard<'_, S> {
             self.clear(&mut st);
         }
     }
+}
+
+/// Privacy-safe description of an inference that stayed unchanged.
+///
+/// Carries only a stable bucket tag and the margin to the joint threshold; it
+/// never carries a typed word. Counts are kept only when `rule_stats = true`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Abstain {
+    pub(crate) tag: &'static str,
+    /// How close the rejected winner came to the shared threshold, if it was
+    /// competitive enough to score against it.
+    pub(crate) lead: Option<f32>,
 }
 
 /// Longest run of keys that can still be treated as one word.
@@ -310,6 +298,7 @@ impl FixKind {
 pub struct Correction {
     /// What was on screen before.
     pub from: String,
+    spelling_word: Option<String>,
     /// What replaced it.
     pub to: String,
     pub kind: FixKind,
@@ -324,6 +313,15 @@ pub struct Correction {
 }
 
 impl Correction {
+    /// Existing rules may use the displayed token, including its punctuation.
+    pub fn ignore_status(&self) -> Option<(&str, bool)> {
+        if crate::complete::ignored(&self.from) {
+            return Some((&self.from, true));
+        }
+        let word = self.spelling_word.as_deref()?;
+        Some((word, crate::complete::ignored(word)))
+    }
+
     pub fn inspection(&self) -> String {
         format!(
             "Original: \u{2068}{:?}\u{2069}\nReplacement: \u{2068}{:?}\u{2069}\nOperation: {}\nStatus: {}\n\n{}\n\nEvidence was captured when this replacement was applied. It stays in memory with Recent corrections.",
@@ -469,7 +467,7 @@ impl AppControl {
         let excluded_apps = Mutex::new(cfg.excluded_apps.clone());
         let layout_only_apps = Mutex::new(cfg.layout_only_apps.clone());
         let manual_only_apps = Mutex::new(cfg.manual_only_apps.clone());
-        let _ = GLOBAL_CONFIG.set(Mutex::new(cfg));
+        let _ = GLOBAL_CONFIG.set(Mutex::new(Arc::new(cfg)));
         Self {
             excluded_apps,
             layout_only_apps,
@@ -496,28 +494,7 @@ impl AppControl {
     /// the defaults rather than anything a single test would want to vary.
     #[cfg(test)]
     pub fn new_for_test() -> Self {
-        Self::new_with_config(Config {
-            excluded_apps: Vec::new(),
-            layout_only_apps: Vec::new(),
-            manual_only_apps: Vec::new(),
-            undo_shortcut: "none".into(),
-            action_shortcut: "ctrl".into(),
-            completion_shortcut: "right_shift".into(),
-            correction_shortcut: "left_shift".into(),
-            personal_enabled: false,
-            rule_stats_enabled: false,
-            language_preference: crate::config::LanguagePreference::Balanced,
-            short_enabled: true,
-            split_enabled: true,
-            freq_enabled: true,
-            spell_enabled: true,
-            spell_min_len: crate::config::DEFAULT_SPELL_MIN_LEN,
-            spell_max_rank: crate::config::DEFAULT_SPELL_MAX_RANK,
-            spell_max_dist: crate::config::DEFAULT_SPELL_MAX_DIST,
-            complete_enabled: true,
-            complete_min_len: crate::config::DEFAULT_COMPLETE_MIN_LEN,
-            complete_max_rank: crate::config::DEFAULT_COMPLETE_MAX_RANK,
-        })
+        Self::new_with_config(Config::default())
     }
 
     /// As [`new_with_config`](Self::new_with_config), but starting from the
@@ -570,11 +547,10 @@ impl AppControl {
         {
             let mut paused = lock_forgiving(&self.paused_app);
             if let Some(id) = paused.as_ref() {
-                let app = app.filter(|app| !app.is_empty());
-                if own_focus || app.is_none() {
+                if own_focus {
                     return None;
                 }
-                if app.unwrap().eq_ignore_ascii_case(id) {
+                if app.filter(|app| !app.is_empty())?.to_lowercase() == *id {
                     return Some(crate::config::AppMode::Off);
                 }
                 *paused = None;
@@ -610,12 +586,14 @@ impl AppControl {
 
     /// Flip the switch, and remember it: an app that forgets it was turned off
     /// every time the machine reboots is one the user has to turn off twice.
-    pub fn set_enabled(&self, value: bool) {
+    pub fn set_enabled(&self, value: bool) -> Result<(), String> {
         #[cfg(target_os = "macos")]
         crate::platform::macos::dismiss_candidates();
         self.enabled.store(value, Ordering::Relaxed);
         self.resume();
-        crate::prefs::save_enabled(value);
+        crate::prefs::save_enabled(value).map_err(|error| {
+            format!("Could not save the correction switch. This change applies only to this session. {error}")
+        })
     }
 
     /// Stop correcting for `how_long`, then carry on by itself.
@@ -664,10 +642,17 @@ impl AppControl {
 
     #[cfg(test)]
     pub fn record_fix(&self, from: &str, to: &str, kind: FixKind) {
-        self.record_fix_with_details(from, to, kind, String::new());
+        self.record_fix_with_details(from, to, kind, String::new(), None);
     }
 
-    pub fn record_fix_with_details(&self, from: &str, to: &str, kind: FixKind, details: String) {
+    pub fn record_fix_with_details(
+        &self,
+        from: &str,
+        to: &str,
+        kind: FixKind,
+        details: String,
+        spelling_word: Option<&str>,
+    ) {
         self.fixed_count.fetch_add(1, Ordering::Relaxed);
         self.live_log.correction(from, to, kind);
         if let Ok(mut log) = self.history.lock() {
@@ -676,6 +661,7 @@ impl AppControl {
             }
             log.push_front(Correction {
                 from: from.to_string(),
+                spelling_word: spelling_word.map(str::to_owned),
                 to: to.to_string(),
                 kind,
                 details,
@@ -684,6 +670,32 @@ impl AppControl {
             });
         }
         crate::notify::first_correction_hint();
+    }
+
+    /// Cycling replaces the active offer. Returning from the original starts a new fix.
+    pub fn record_suggestion(
+        &self,
+        from: &str,
+        to: String,
+        previous: Option<&str>,
+        details: String,
+    ) {
+        if let Some(previous) = previous {
+            if let Ok(mut history) = self.history.lock() {
+                if let Some(last) = history.front_mut().filter(|last| {
+                    !last.undone
+                        && last.kind == FixKind::Complete
+                        && last.from == from
+                        && last.to == previous
+                }) {
+                    self.live_log.correction(previous, &to, FixKind::Complete);
+                    last.to = to;
+                    last.details = details;
+                    return;
+                }
+            }
+        }
+        self.record_fix_with_details(from, &to, FixKind::Complete, details, None);
     }
 
     /// A fix was taken back by the undo gesture, so it stops counting as one —
@@ -865,6 +877,26 @@ mod tests {
         let log = c.history();
         assert_eq!(log[0].from, "b");
         assert_eq!(log[1].from, "a");
+    }
+
+    #[test]
+    fn temporary_app_pause_matches_unicode_application_ids() {
+        use crate::config::AppMode;
+
+        let control = control();
+        control.pause_in_app("Äpp.exe");
+        assert_eq!(control.effective_app_mode(None, false), None);
+        assert_eq!(control.effective_app_mode(Some("recast"), true), None);
+        assert_eq!(
+            control.effective_app_mode(Some("ÄPP.EXE"), false),
+            Some(AppMode::Off)
+        );
+        assert_eq!(control.paused_app().as_deref(), Some("äpp.exe"));
+        assert_eq!(
+            control.effective_app_mode(Some("other.exe"), false),
+            Some(AppMode::Full)
+        );
+        assert!(control.paused_app().is_none());
     }
 
     #[test]

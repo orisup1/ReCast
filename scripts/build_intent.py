@@ -9,6 +9,7 @@ import tarfile
 import unicodedata
 
 from build_phrases import ROOT, SOURCES, TOKEN
+from expand_dictionary import replace_contents
 
 ORDER = 4
 MIN_COUNT = 2
@@ -148,7 +149,7 @@ def main(argv=None):
                 print(f"{args.output}: generated counts differ")
                 return 1
             return 0
-        args.output.write_text(output, encoding="utf-8")
+        replace_contents(args.output.resolve(), output.encode("utf-8"))
     except (OSError, ValueError, KeyError, tarfile.TarError) as error:
         parser.error(str(error))
     row_count = sum(not line.startswith("#") for line in output.splitlines())

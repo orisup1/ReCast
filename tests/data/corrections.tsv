@@ -984,3 +984,8 @@ he	ufanjaaccho	וכשמחששבבים	וכשמחשבים
 en	ufanjaaccho	וכשמחששבבים	וכשמחשבים
 he	njaaccho	מחששבבים	מחששבבים
 he	thbyrrbbyy	אינטררננטט	אינטררננטט
+# Unranked inflections can recover small slips using ranked relatives.
+en	pockeitng	פםבלקןאמע	pocketing
+he	n,fchvo	מתכביהם	מכתביהם
+he	nf,,chvo	מכתתביהם	מכתביהם
+he	nf,hcvo	מכתיבהם	מכתיבהם

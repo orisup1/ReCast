@@ -45,7 +45,7 @@ use std::process;
 use std::sync::Arc;
 
 const HELP: &str = "\
-recast — automatic English/Hebrew layout correction + English autocorrect
+recast — automatic English/Hebrew layout and spelling correction
 
 Usage: recast [OPTIONS]
 
@@ -112,7 +112,8 @@ Settings:
                       left_ctrl, right_ctrl, or none. Must not share another gesture.
   RECAST_CORRECTION_SHORTCUT=  Spelling suggestions: left_shift (default), right_shift,
                       left_ctrl, right_ctrl, or none. Must not share another gesture.
-  RECAST_DESKTOP_HELPER=1 Enable optional Linux AT-SPI focus/selection support.
+  RECAST_WAYLAND_INPUT=0 Disable fast Wayland input; use uinput keyboard replay.
+  RECAST_DESKTOP_HELPER=0 Disable automatic Linux AT-SPI focus/suffix/selection support.
   RECAST_LAYOUT_BACKEND=  Linux: what drives the keyboard layout — hyprland,
                       sway, kde, gnome, x11 or none. Detected when unset;
                       --status prints what was chosen.
@@ -157,19 +158,20 @@ Undo or convert (Ctrl tapped twice within half a second):
   Undo the latest correction, abbreviation expansion, or completion. If the last
   word was unchanged, convert it to the other layout, even for unknown words.
   Conversion works before or after Space; repeat to convert back without
-  changing saved word exceptions. Extra spaces preserve undo. Other typing,
-  Enter, or cursor movement ends the gesture. Enter never triggers a rewrite.
+  changing saved word exceptions. Extra spaces preserve undo. Supported native
+  fields also preserve up to 32 following characters. Enter or cursor movement
+  ends the gesture. Enter never triggers a rewrite.
   The optional single-Ctrl undo shortcut only restores corrections; it never unlists
   skipped words. Practice recommends an available separate Ctrl for immediate undo.
   Existing bindings are preserved. Shared bindings wait half a second so double taps take priority.
   Select text in a supported editable field and double-tap Ctrl to convert
   its layout. Repeat to restore the original. Requires accessibility selection
-  editing (Linux needs the optional desktop helper); the clipboard is untouched.
+  editing (Linux automatically tries its desktop helper); the clipboard is untouched.
 
 Your files (<config dir>/recast/):
   config.toml `key = value` per line, everything under Settings above
   abbrev.txt  `abbr = expansion` per line
-  ignore.txt  one word per line, never corrected
+  ignore.txt  skip spelling fixes for these words, one per line
   personal/   created with RECAST_PERSONAL=1 or RECAST_RULE_STATS=1;
               word files exist only with RECAST_PERSONAL=1
   The two lists are re-read within a couple of seconds of being edited;
@@ -182,7 +184,14 @@ fn main() {
     #[cfg(target_os = "windows")]
     platform::windows::attach_parent_console();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let Ok(args) = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string())
+        .collect::<Result<Vec<_>, _>>()
+    else {
+        eprintln!("Command-line arguments must be valid Unicode.");
+        process::exit(2);
+    };
     if args
         .iter()
         .any(|arg| matches!(arg.as_str(), "--explain" | "--layout" | "--context"))
@@ -192,6 +201,25 @@ fn main() {
             process::exit(2);
         }
         return;
+    }
+    if args.len() > 1 {
+        if let Some(command) = args.iter().find(|arg| {
+            matches!(
+                arg.as_str(),
+                "-s" | "--stop"
+                    | "--status"
+                    | "--write-config"
+                    | "--clear-personal-data"
+                    | "-v"
+                    | "-V"
+                    | "--version"
+                    | "-h"
+                    | "--help"
+            )
+        }) {
+            eprintln!("Use {command} without other options.");
+            process::exit(2);
+        }
     }
     let mut with_gui = false;
     let mut with_window = false;
@@ -274,7 +302,21 @@ fn main() {
         return;
     }
 
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    {
+        use std::io::IsTerminal;
+        let uses_dashboard = with_gui && !(cfg!(target_os = "linux") && with_window);
+        if uses_dashboard && !std::io::stdout().is_terminal() {
+            eprintln!("--gui requires an interactive terminal.");
+            process::exit(1);
+        }
+    }
     require_readable_config();
+    #[cfg(target_os = "linux")]
+    if let Err(problem) = platform::linux::preflight() {
+        eprintln!("{problem}");
+        process::exit(1);
+    }
 
     if banner::ran_from_terminal() {
         banner::print_logo();
@@ -335,11 +377,14 @@ fn main() {
 ///
 /// Silent when nothing else was running, which is almost always. Everything it
 /// does print is something the user would otherwise have to work out from
-/// symptoms: a service that is now off, or a duplicate that could not be
-/// stopped and is about to double every correction.
+/// symptoms: a service that stopped or a peer that blocked startup.
 fn clear_the_way() {
-    let mut supervised = None;
-    for (pid, outcome) in instance::replace_running() {
+    let replaced = instance::replace_running().unwrap_or_else(|error| {
+        eprintln!("Could not inspect the running ReCast: {error}");
+        process::exit(1);
+    });
+    let mut survived = false;
+    for (pid, outcome) in replaced {
         match outcome {
             instance::Outcome::Ended => {
                 println!("Replaced the running ReCast (pid {pid}).");
@@ -348,26 +393,22 @@ fn clear_the_way() {
                 println!("Replaced the running ReCast service (pid {pid}).");
                 println!("  The service stays stopped until you start it again: {restart}");
             }
-            // Nothing was signalled — see `instance`. Collected rather than
-            // printed in the loop so the exit happens after every one of them
-            // has been named.
+            #[cfg(target_os = "macos")]
             instance::Outcome::Supervised(stop) => {
                 eprintln!("ReCast is already running under a service manager (pid {pid}).");
-                supervised = Some(stop);
+                eprintln!(
+                    "Stopping it here would only make the service manager start it again.\n\
+                     To stop it: {stop}"
+                );
+                process::exit(1);
             }
             instance::Outcome::Survived => {
-                eprintln!(
-                    "Warning: could not stop the ReCast already running (pid {pid}) — \
-                     with two running, every correction happens twice."
-                );
+                eprintln!("Could not stop the ReCast already running (pid {pid}).");
+                survived = true;
             }
         }
     }
-    if let Some(stop) = supervised {
-        eprintln!(
-            "Stopping it here would only make the service manager start it again.\n\
-             To stop it: {stop}"
-        );
+    if survived {
         process::exit(1);
     }
 }

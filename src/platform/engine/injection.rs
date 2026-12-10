@@ -1,6 +1,5 @@
 //! Replacement workers, guarded injection, replay, and retry context.
 
-use super::correction_pipeline::completion_correction;
 use super::word_buffer::{PendingLearning, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX};
 use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Platform, Typed,
@@ -9,7 +8,6 @@ use super::{
 use crate::types::{FixKind, Language, ReplaceGuard};
 use std::sync::{Arc, MutexGuard};
 use std::thread;
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 /// Restore tracked text only when a rewrite failed before injection started.
@@ -66,9 +64,19 @@ impl<P: Platform> RetryContext<P> {
     }
 }
 
+fn last_finished_word<P: Platform>(text: &[Typed<P::Key>]) -> Option<(usize, usize, usize)> {
+    let end = text.iter().rposition(|typed| P::is_terminator(typed.key))?;
+    let word_end = text[..=end]
+        .iter()
+        .rposition(|typed| !P::is_terminator(typed.key))?;
+    let start = text[..word_end]
+        .iter()
+        .rposition(|typed| P::is_terminator(typed.key))
+        .map_or(0, |index| index + 1);
+    Some((start, word_end, end))
+}
+
 pub(super) enum Commit {
-    /// Cycling may change language without counting another corrected word.
-    Suggestion { layout: Language },
     Fix {
         from: String,
         to: String,
@@ -98,15 +106,125 @@ pub struct Plan<P: Platform> {
     /// completion, which is triggered by a key that types nothing and therefore
     /// has nothing to restore.
     pub terminator: Option<P::Key>,
-    /// When set, only a verified native replacement may run: the text
-    /// immediately before the caret must equal this string, and the
-    /// replacement is applied around it atomically. `None` for the normal
-    /// erase-and-retype flow. Platforms that cannot verify must refuse
-    /// rather than erase.
-    pub verify: Option<String>,
+    /// Require a native match of `expected` plus buffered typing read under
+    /// this source layout. Preserve that typing verbatim in the same edit,
+    /// even when undo changes the live layout. None allows keyboard fallback;
+    /// backends without native verification must refuse Some rather than erase.
+    pub verify: Option<Language>,
+}
+
+pub enum Injection<K> {
+    /// The editor confirmed the expected replacement and caret.
+    Verified(Vec<Typed<K>>),
+    /// The platform queued events whose final delivery could not be confirmed.
+    #[cfg(any(test, not(target_os = "macos")))]
+    Queued(Vec<Typed<K>>),
+}
+
+impl<P: Platform> Plan<P> {
+    /// Only a verified native edit can preserve letters across a layout change.
+    pub fn preserves_buffered_layout(
+        &self,
+        buffered: &[Typed<P::Key>],
+        source: Option<Language>,
+        target: Option<Language>,
+    ) -> bool {
+        self.verify.is_some()
+            || target.is_none_or(|target| {
+                source == Some(target)
+                    || buffered
+                        .iter()
+                        .all(|typed| P::is_terminator(typed.key) && !P::is_line_break(typed.key))
+            })
+    }
 }
 
 impl<P: Platform> AppState<P> {
+    /// Account for keys that reached the editor while the refused edit was waiting.
+    fn recover_buffered_typing(&mut self, focus: Option<Arc<P::Focus>>, layout: Language) {
+        let buffered = self.buffered_keys.to_vec();
+        let mut text = self.keys.to_vec();
+        let first_complete = !self.no_fix;
+        let leading_spaces = buffered
+            .iter()
+            .take_while(|typed| P::is_terminator(typed.key))
+            .count();
+        let preserves_finished_word = text.is_empty() && leading_spaces == buffered.len();
+        let accepted_offer = leading_spaces != 0
+            && !text.is_empty()
+            && self
+                .pending_learning
+                .as_ref()
+                .is_some_and(|pending| pending.from.is_none());
+        text.extend_from_slice(&buffered);
+        self.recheck_replayed_words(
+            &text,
+            first_complete && !accepted_offer,
+            focus,
+            Some(layout),
+        );
+
+        if let Some((start, word_end, end)) = last_finished_word::<P>(&text) {
+            self.deletion_tail = ((first_complete || start > 0)
+                && word_end + 1 - start <= crate::types::MAX_WORD_KEYS
+                && end - word_end <= MAX_UNDO_SPACES)
+                .then(|| text[start..=end].to_vec());
+        } else if preserves_finished_word {
+            if let Some(tail) = &mut self.deletion_tail {
+                if tail.len() + buffered.len() <= crate::types::MAX_WORD_KEYS + MAX_UNDO_SPACES {
+                    tail.extend_from_slice(&buffered);
+                } else {
+                    self.deletion_tail = None;
+                }
+            }
+        }
+        if let Some(boundary) = text.iter().rposition(|typed| P::is_terminator(typed.key)) {
+            text.drain(..=boundary);
+            self.no_fix = false;
+        }
+        self.keys.replace_with(text.iter().copied());
+        self.no_fix |= !text.is_empty() && self.keys.is_empty();
+
+        match &mut self.last_action {
+            Some(LastAction::Fixed(fix)) => {
+                if leading_spaces != 0 && fix.suffix.chars().all(|ch| ch == ' ') {
+                    fix.trailing_spaces
+                        .extend_from_slice(&buffered[..leading_spaces]);
+                    fix.keep.clear();
+                }
+                for typed in buffered {
+                    self.push_fix_suffix_key(typed, Some(layout));
+                }
+            }
+            Some(action) if preserves_finished_word => {
+                if let Some(spaces) = action
+                    .trailing_spaces_mut()
+                    .filter(|spaces| spaces.len() + buffered.len() <= MAX_UNDO_SPACES)
+                {
+                    spaces.extend(buffered);
+                } else {
+                    self.last_action = None;
+                }
+            }
+            _ => self.last_action = None,
+        }
+        if self.keys.is_empty() && !self.no_fix && self.last_action.is_none() {
+            self.last_action = self.deletion_tail.as_ref().and_then(|tail| {
+                let end = tail.iter().position(|typed| P::is_terminator(typed.key))?;
+                let (separator, spaces) = tail[end..].split_first()?;
+                (spaces.len() <= MAX_UNDO_SPACES).then(|| LastAction::Unchanged {
+                    keys: tail[..end].to_vec(),
+                    terminator: Some(separator.key),
+                    trailing_spaces: spaces.to_vec(),
+                    layout: Some(layout),
+                })
+            });
+        }
+        self.cycle = None;
+        self.pending_learning = None;
+        self.finish_completion_use(accepted_offer);
+    }
+
     /// Physical replay keys and modifiers must be up before a keycode batch.
     #[cfg(target_os = "linux")]
     pub(super) fn replay_keys_held(&self, keys: &[P::Key]) -> bool {
@@ -144,10 +262,40 @@ impl<P: Platform> Engine<P> {
                 let st = self.lock();
                 keys.iter().any(|k| st.held_keys.contains(k))
             };
-            if !held || start.elapsed() >= ceiling {
+            if !held || !crate::timing::pause_for_poll(start, ceiling, poll) {
                 return;
             }
-            crate::timing::pause(poll);
+        }
+    }
+
+    /// Drain an already-fetched input batch before freezing a replay suffix.
+    /// This does not require physical keys to be released for native text edits.
+    #[cfg(target_os = "linux")]
+    pub fn wait_for_capture(&self, generation: u64, ceiling: Duration) -> bool {
+        self.captured_state(generation, ceiling).is_some()
+    }
+
+    /// A press may release the state lock for focus I/O before updating its
+    /// text tail. Workers must not treat that partial dispatch as stale text.
+    pub(super) fn captured_state(
+        &self,
+        generation: u64,
+        ceiling: Duration,
+    ) -> Option<MutexGuard<'_, AppState<P>>> {
+        let poll = crate::timing::injection().held_poll;
+        let start = Instant::now();
+        loop {
+            let st = self.lock();
+            if st.generation != generation {
+                return None;
+            }
+            if !P::capture_pending(&self.injector) {
+                return Some(st);
+            }
+            drop(st);
+            if !crate::timing::pause_for_poll(start, ceiling, poll) {
+                return None;
+            }
         }
     }
 
@@ -169,14 +317,13 @@ impl<P: Platform> Engine<P> {
                 return None;
             }
             let held = st.replay_keys_held(keys);
-            if !held {
+            if !held && !P::capture_pending(&self.injector) {
                 return Some(st.buffered_keys.to_vec());
             }
             drop(st);
-            if start.elapsed() >= ceiling {
+            if !crate::timing::pause_for_poll(start, ceiling, poll) {
                 return None;
             }
-            crate::timing::pause(poll);
         }
     }
 
@@ -192,79 +339,111 @@ impl<P: Platform> Engine<P> {
         st.generation == generation
             && st.buffered_keys.len() == buffered_len
             && !st.replay_keys_held(keys)
+            && !P::capture_pending(&self.injector)
     }
 
     /// Keys the user managed to type while a correction was landing. Read while
     /// holding the lock and returned by value: the injected keystrokes re-enter
     /// the listener, which needs the same lock, so holding it across an
     /// injection is a deadlock.
-    #[cfg(any(target_os = "macos", target_os = "windows", test))]
     pub fn buffered(&self) -> Vec<Typed<P::Key>> {
         self.lock().buffered_keys.to_vec()
     }
 
     /// Called after waits and immediately before destructive injection.
     pub fn replacement_valid(&self, generation: u64) -> bool {
+        self.replacement_focus(generation).is_some()
+    }
+
+    /// Backends that already have the edit target can verify it in the same focus read.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub fn replacement_valid_for(&self, generation: u64, target: &P::Focus) -> bool {
+        self.replacement_focus(generation).flatten().as_ref() == Some(target)
+    }
+
+    /// A validated replacement may have no native focus on backends that don't require it.
+    pub fn replacement_focus(&self, generation: u64) -> Option<Option<P::Focus>> {
         let current_generation = self.lock().generation;
         if current_generation != generation
             || !self.control.is_enabled()
             || !P::replacement_allowed()
         {
-            return false;
+            return None;
         }
         let (focus, mode) = self.read_focus();
         let completion_layout = self.lock().cycle.as_ref().map(|cycle| cycle.lang);
         let layout_matches = completion_layout.is_none_or(|lang| P::current_layout() == Some(lang));
         let st = self.lock();
-        layout_matches
+        (layout_matches
             && mode.is_some_and(|mode| mode != crate::config::AppMode::Off && mode == st.mode)
             && st.generation == generation
             && st.focus == focus
-            && (!P::requires_focus() || focus.is_some())
+            && (!P::requires_focus() || focus.is_some()))
+        .then_some(focus)
     }
 
-    pub(super) fn rescue_selection(self: &Arc<Self>, mut st: MutexGuard<'_, AppState<P>>) {
-        let undo = st.last_action.take();
+    pub(super) fn rescue_selection(
+        self: &Arc<Self>,
+        mut st: MutexGuard<'_, AppState<P>>,
+        focus: P::Focus,
+    ) {
         let generation = st.generation;
+        st.retype = None;
         st.is_replacing = true;
+        st.replacement_generation = generation;
         st.selection_replacing = true;
         drop(st);
         let engine = Arc::clone(self);
         thread::spawn(move || {
-            let _gate = ReplaceGuard::new(&engine.state, P::injecting_flag(&engine.injector));
-            let Some(focus) = P::focus() else {
-                return;
-            };
-            if !engine.replacement_valid(generation) {
-                return;
-            }
-            let Some(selected) = P::selection(&focus) else {
-                return;
-            };
-            let text = match undo {
-                Some(LastAction::Selection { before, after }) if after == selected => before,
-                Some(LastAction::Selection { .. }) => return,
-                _ => crate::keymap::convert_selection(&selected.text),
-            };
-            if text == selected.text
-                || text.len() > MAX_SELECTION_BYTES
-                || !engine.replacement_valid(generation)
-            {
-                return;
-            }
-            let Some(after) = P::replace_selection(&engine, &focus, &selected, &text, generation)
-            else {
-                return;
-            };
-            let mut st = engine.lock();
-            if st.generation == generation {
-                st.last_action = Some(LastAction::Selection {
-                    before: selected.text,
-                    after,
-                });
-                st.no_fix = true;
-            }
+            engine.replace_selection(focus, generation);
+            engine.resume_after_replacement();
         });
+    }
+
+    fn replace_selection(&self, focus: P::Focus, generation: u64) {
+        let _gate = ReplaceGuard::new(&self.state, P::injecting_flag(&self.injector));
+        if !self.replacement_valid(generation) {
+            return;
+        }
+        let Some(selected) = P::selection(&focus) else {
+            return;
+        };
+        let original = {
+            let mut st = self.lock();
+            if st.generation != generation {
+                return;
+            }
+            match &st.last_action {
+                Some(LastAction::Selection { before, after }) if *after == selected => {
+                    Some(before.clone())
+                }
+                Some(LastAction::Selection { .. }) => {
+                    st.last_action = None;
+                    return;
+                }
+                _ => None,
+            }
+        };
+        // Keep the exact undo text on transient native failures. Every
+        // retry still has to match the converted selection before writing.
+        let text = original.unwrap_or_else(|| crate::keymap::convert_selection(&selected.text));
+        if text == selected.text
+            || text.len() > MAX_SELECTION_BYTES
+            || !self.replacement_valid(generation)
+        {
+            return;
+        }
+        let Some(after) = P::replace_selection(self, &focus, &selected, &text, generation) else {
+            return;
+        };
+        let mut st = self.lock();
+        if st.generation == generation {
+            st.last_action = Some(LastAction::Selection {
+                before: selected.text,
+                after,
+            });
+            st.no_fix = true;
+        }
     }
 
     /// Gate the listener and hand the replacement to a thread of its own.
@@ -282,9 +461,13 @@ impl<P: Platform> Engine<P> {
     ) {
         let generation = st.generation;
         st.is_replacing = true;
+        st.replacement_generation = generation;
         drop(st);
         let engine = Arc::clone(self);
-        thread::spawn(move || engine.replace_word(plan, keep, undo, generation, commit, retry));
+        thread::spawn(move || {
+            engine.replace_word(plan, keep, undo, generation, commit, retry);
+            engine.resume_after_replacement();
+        });
     }
 
     /// Erase what the user typed and put the replacement in its place.
@@ -295,45 +478,115 @@ impl<P: Platform> Engine<P> {
     /// `undo` carries visible keys and the original text, kept through bounded spaces.
     fn replace_word(
         self: &Arc<Self>,
-        plan: Plan<P>,
+        mut plan: Plan<P>,
         keep: Vec<Typed<P::Key>>,
         mut undo: Option<LastFix<P>>,
         generation: u64,
-        commit: Option<Commit>,
+        mut commit: Option<Commit>,
         retry: Option<RetryContext<P>>,
     ) {
         // Armed for the whole replacement: whatever happens below — including a
         // panic — `is_replacing` and the injecting gate are cleared, rather than
         // leaving the listener shut for the rest of the session.
         let gate = ReplaceGuard::new(&self.state, P::injecting_flag(&self.injector));
+        let automatic = matches!(&commit, Some(Commit::Fix { rule: Some(_), .. }));
 
         if !self.replacement_valid(generation) {
-            self.abort_before_injection(generation, retry);
+            self.abort_before_injection(generation, retry, true, gate);
             return;
         }
-        if !self.confirm_replacement_layout(commit.as_ref(), generation) {
-            self.abort_before_injection(generation, retry);
+        let mut target_layout = match &commit {
+            Some(Commit::Fix {
+                deferred_layout, ..
+            }) => *deferred_layout,
+            Some(Commit::Undo { layout, .. }) => *layout,
+            None => None,
+        };
+        let mut prepared = P::prepare_injection(self, &plan, generation, target_layout);
+        let previous_layout = P::current_layout();
+        if let Some(source) = previous_layout.filter(|source| {
+            automatic
+                && P::VERIFIED_REPLACEMENT
+                && target_layout.is_some_and(|target| target != *source)
+                && !plan.preserves_buffered_layout(&self.buffered(), Some(*source), target_layout)
+        }) {
+            // A following word may start while the platform prepares the edit.
+            // Pin the source layout and prepare an exact text edit before any switch.
+            plan.verify = Some(source);
+            if let Some(Commit::Fix {
+                deferred_layout, ..
+            }) = &mut commit
+            {
+                *deferred_layout = None;
+            }
+            if let Some(fix) = &mut undo {
+                fix.retain_active_layout(source);
+            }
+            target_layout = None;
+            prepared = P::prepare_injection(self, &plan, generation, None);
+        }
+        if !prepared {
+            self.abort_before_injection(generation, retry, true, gate);
+            return;
+        }
+        if plan
+            .verify
+            .is_some_and(|source| Some(source) != previous_layout)
+        {
+            self.abort_before_injection(generation, retry, false, gate);
+            return;
+        }
+        let layout_stayed = target_layout.is_none() || previous_layout == target_layout;
+        if !self.confirm_replacement_layout(commit.as_ref(), generation)
+            || !plan.preserves_buffered_layout(&self.buffered(), previous_layout, target_layout)
+        {
+            self.restore_unedited_layout(generation, previous_layout, target_layout);
+            self.abort_before_injection(generation, retry, layout_stayed, gate);
             return;
         }
         let phrase_boundary = plan.terminator.is_some_and(P::is_line_break);
-        let Some(buffered) = P::inject(self, plan, generation) else {
+        let verified_layout_undo = plan.verify.is_some()
+            && matches!(
+                &commit,
+                Some(Commit::Undo {
+                    layout: Some(_),
+                    ..
+                })
+            );
+        let check_kept_word = automatic
+            || (plan.verify.is_some()
+                && matches!(&commit, Some(Commit::Undo { layout: None, .. })));
+        let Some(injected) = P::inject(self, plan, generation) else {
+            if !P::injection_started(&self.injector) {
+                self.restore_unedited_layout(generation, previous_layout, target_layout);
+                self.abort_before_injection(generation, retry, layout_stayed, gate);
+                return;
+            }
             let mut st = self.lock();
             if st.generation == generation {
                 st.invalidate_text();
             }
             return;
         };
+        let (mut buffered, may_extend) = match injected {
+            Injection::Verified(keys) => (keys, layout_stayed),
+            #[cfg(any(test, not(target_os = "macos")))]
+            Injection::Queued(keys) => (keys, false),
+        };
         let (practice, mode) = {
             let mut st = self.lock();
             if st.generation != generation {
                 return;
             }
-            if st.buffered_keys.len() != buffered.len() {
+            if &st.buffered_keys[..] != buffered.as_slice() {
                 // Input arriving after the native replay snapshot moves the
                 // cursor beyond our undo payload. Never restore stale text state.
                 st.invalidate_text();
                 return;
             }
+            // The editor has confirmed delivery. Keep accounting for physical
+            // typing while history and learning records are still being written.
+            st.capture_after_verified_write = may_extend;
             if st.generation == generation {
                 if let Some(retry) = &retry {
                     if retry.finish_completion_on_commit {
@@ -346,7 +599,6 @@ impl<P: Platform> Engine<P> {
             }
             (st.practice, st.mode)
         };
-        let mut learn = None;
         let mut pending_learning = None;
         match commit {
             Some(Commit::Fix {
@@ -359,19 +611,37 @@ impl<P: Platform> Engine<P> {
             }) => {
                 if practice {
                     crate::practice::fixed(&self.control, &from, &to, kind);
-                }
-                if !practice {
+                } else if kind == FixKind::Complete {
+                    // Only an applied offer has a history entry to revise. A preview or
+                    // a page's original-text checkpoint leaves the next choice as a new fix.
+                    let previous = retry
+                        .as_ref()
+                        .and_then(|context| context.cycle.as_ref())
+                        .filter(|cycle| !cycle.preview)
+                        .and_then(|cycle| cycle.candidates.get(cycle.index));
+                    self.control.record_suggestion(
+                        &from,
+                        to,
+                        previous.map(String::as_str),
+                        details,
+                    );
+                } else {
+                    let spelling_word = if kind == FixKind::Spelling
+                        && matches!(rule, Some("spelling" | "split"))
+                    {
+                        undo.as_ref().and_then(|fix| fix.suppress.as_deref())
+                    } else {
+                        None
+                    };
                     self.control
-                        .record_fix_with_details(&from, &to, kind, details);
+                        .record_fix_with_details(&from, &to, kind, details, spelling_word);
                     if let Some(rule) = rule {
                         crate::personal::record_rule(rule, false);
                     }
-                    if mode == crate::config::AppMode::Full
-                        && kind != FixKind::Complete
-                        && rule.is_some()
-                    {
+                    if mode == crate::config::AppMode::Full && rule.is_some() {
                         pending_learning = Some(PendingLearning {
                             from: Some(from),
+                            record_pair: rule != Some("abbreviation"),
                             to,
                             phrase_boundary,
                             manual_pair: None,
@@ -400,7 +670,6 @@ impl<P: Platform> Engine<P> {
                 }
                 if let Some(word) = suppress.filter(|_| !practice) {
                     crate::complete::suppress(&word);
-                    learn = Some(word);
                 }
                 if !practice {
                     self.control.record_undo();
@@ -409,21 +678,43 @@ impl<P: Platform> Engine<P> {
                     }
                 }
             }
-            Some(Commit::Suggestion { .. }) | None => {}
+            None => {}
         }
 
         let mut st = self.lock();
-        if st.generation == generation && st.buffered_keys.len() != buffered.len() {
-            // Bookkeeping above can block while physical input keeps arriving.
-            // The replay snapshot must still describe the cursor at commit time.
-            st.invalidate_text();
+        let replay_context = if st.generation == generation
+            && !verified_layout_undo
+            && st
+                .buffered_keys
+                .iter()
+                .any(|typed| P::is_terminator(typed.key))
+            && ((check_kept_word && !keep.is_empty())
+                || st
+                    .buffered_keys
+                    .iter()
+                    .any(|typed| !P::is_terminator(typed.key)))
+        {
+            drop(st);
+            let context = (P::focus().map(Arc::new), P::current_layout());
+            st = self.lock();
+            Some(context)
+        } else {
+            None
+        };
+        if st.generation == generation && &st.buffered_keys[..] != buffered.as_slice() {
+            if may_extend
+                && st.buffered_keys.starts_with(&buffered)
+                && replay_context.as_ref().is_none_or(|(focus, layout)| {
+                    st.focus.as_ref() == focus.as_deref() && *layout == previous_layout
+                })
+            {
+                // These keys arrived after native confirmation, while bookkeeping ran.
+                buffered.extend_from_slice(&st.buffered_keys[buffered.len()..]);
+            } else {
+                st.invalidate_text();
+            }
         }
         if st.generation == generation {
-            if st.cycle.is_some() {
-                // An explicit successful edit establishes trusted text at the
-                // cursor, even if capture began after a click into an unknown field.
-                st.no_fix = false;
-            }
             if st
                 .cycle
                 .as_ref()
@@ -451,25 +742,44 @@ impl<P: Platform> Engine<P> {
             st.pending_learning = if let Some(cycle) = &st.cycle {
                 cycle.candidates.get(cycle.index).map(|to| PendingLearning {
                     from: None,
+                    record_pair: false,
                     to: to.clone(),
                     phrase_boundary: false,
-                    manual_pair: {
-                        let from = reading::<P>(&cycle.typed, cycle.original_lang);
-                        if cycle.correction && self.en_dict.contains(&from.to_lowercase()) {
-                            None
-                        } else {
-                            completion_correction(
-                                &from,
-                                to,
-                                cycle.original_lang,
-                                cycle.candidate_langs[cycle.index],
-                            )
-                        }
-                    },
+                    manual_pair: self.completion_correction(
+                        &reading::<P>(&cycle.typed, cycle.original_lang),
+                        to,
+                        cycle.original_lang,
+                        cycle.candidate_langs[cycle.index],
+                        cycle.correction,
+                    ),
                 })
             } else {
                 pending_learning
             };
+            // Undo may refer to an older word; editing follows the last finished replayed word.
+            let mut finished = if keep.is_empty() {
+                undo.as_ref()
+                    .filter(|fix| fix.terminator.is_none())
+                    .map_or_else(Vec::new, |fix| fix.visible.clone())
+            } else {
+                keep.clone()
+            };
+            let whole_first_word = !finished.is_empty()
+                || undo.as_ref().is_some_and(|fix| fix.terminator.is_some())
+                || (undo.is_none() && !st.no_fix);
+            // A completed explicit choice must not be reconsidered on acceptance.
+            let check_first_word = whole_first_word && (finished.is_empty() || check_kept_word);
+            finished.extend_from_slice(&buffered);
+            let finished_word = last_finished_word::<P>(&finished);
+            let deletion_tail = finished_word
+                .filter(|&(start, word_end, end)| {
+                    (whole_first_word || start > 0)
+                        && word_end + 1 - start <= crate::types::MAX_WORD_KEYS
+                        && end - word_end <= MAX_UNDO_SPACES
+                        && !verified_layout_undo
+                })
+                .map(|(start, _, end)| finished[start..=end].to_vec());
+            let finished_layout = undo.as_ref().map(|fix| fix.visible_layout);
             let tracked_spaces = undo.as_ref().map_or(0, |fix| fix.trailing_spaces.len());
             let only_spaces = tracked_spaces + buffered.len() <= MAX_UNDO_SPACES
                 && buffered
@@ -481,8 +791,10 @@ impl<P: Platform> Engine<P> {
             let suffix_full = undo
                 .as_ref()
                 .is_some_and(|fix| fix.suffix.chars().count() + buffered.len() > MAX_UNDO_SUFFIX);
+            let keep_nonempty = !keep.is_empty();
             if only_spaces && !buffered.is_empty() && !suffix_full {
                 st.keys.clear();
+                st.no_fix = false;
                 if let Some(fix) = &mut undo {
                     fix.trailing_spaces.extend(buffered.iter().copied());
                     fix.keep.clear();
@@ -492,6 +804,7 @@ impl<P: Platform> Engine<P> {
                 }
             } else if only_spaces && !buffered.is_empty() {
                 st.keys.clear();
+                st.no_fix = false;
                 undo = None;
             } else if let Some(boundary) = buffered
                 .iter()
@@ -508,6 +821,17 @@ impl<P: Platform> Engine<P> {
                 st.keys.replace_with(keep);
                 st.keys.extend(buffered.iter().copied());
             }
+            if verified_layout_undo && !buffered.is_empty() {
+                // Verbatim old-layout text cannot be tracked as keys in the restored layout.
+                st.keys.clear();
+                st.no_fix = !buffered
+                    .last()
+                    .is_some_and(|typed| P::is_terminator(typed.key));
+            }
+            // Respect an original-text choice until its boundary, without saving an exception.
+            if let Some(cycle) = &st.cycle {
+                st.no_fix = !st.keys.is_empty() && cycle.index >= cycle.candidates.len();
+            }
             if !only_spaces {
                 if let Some(fix) = &mut undo {
                     let suffix = reading::<P>(&buffered, fix.visible_layout);
@@ -521,31 +845,59 @@ impl<P: Platform> Engine<P> {
                 }
             }
             // Keep one correction and its exact bounded suffix for undo.
-            st.last_action = undo.map(LastAction::Fixed).or_else(|| {
-                if only_spaces {
-                    (|| {
-                        let cycle = st.cycle.as_ref()?;
-                        if cycle.index < cycle.candidates.len() || cycle.trailing_spaces.is_empty()
-                        {
-                            return None;
-                        }
-                        let mut trailing_spaces: Vec<_> =
-                            cycle.trailing_spaces.iter().skip(1).copied().collect();
-                        trailing_spaces.extend_from_slice(&buffered);
-                        Some(LastAction::Unchanged {
-                            keys: cycle.typed.clone(),
-                            terminator: cycle.trailing_spaces.first().map(|typed| typed.key),
-                            trailing_spaces,
-                            layout: Some(cycle.original_lang),
-                        })
-                    })()
-                } else {
-                    None
-                }
-            });
-            st.deletion_tail = match &st.last_action {
+            st.last_action = undo
+                .map(LastAction::Fixed)
+                .or_else(|| {
+                    if only_spaces {
+                        (|| {
+                            let cycle = st.cycle.as_ref()?;
+                            if cycle.index < cycle.candidates.len()
+                                || cycle.trailing_spaces.is_empty()
+                            {
+                                return None;
+                            }
+                            let mut trailing_spaces: Vec<_> =
+                                cycle.trailing_spaces.iter().skip(1).copied().collect();
+                            trailing_spaces.extend_from_slice(&buffered);
+                            Some(LastAction::Unchanged {
+                                keys: cycle.typed.clone(),
+                                terminator: cycle.trailing_spaces.first().map(|typed| typed.key),
+                                trailing_spaces,
+                                layout: Some(cycle.original_lang),
+                            })
+                        })()
+                    } else {
+                        None
+                    }
+                })
+                .or_else(|| {
+                    // Expired undo must not discard explicit help for the tracked word at the caret.
+                    if !st.keys.is_empty()
+                        || !buffered
+                            .last()
+                            .is_some_and(|typed| P::is_terminator(typed.key))
+                    {
+                        return None;
+                    }
+                    let layout = finished_layout?;
+                    let tail = deletion_tail.as_ref()?;
+                    let end = tail
+                        .iter()
+                        .rposition(|typed| !P::is_terminator(typed.key))?
+                        + 1;
+                    let (separator, spaces) = tail[end..].split_first()?;
+                    Some(LastAction::Unchanged {
+                        keys: tail[..end].to_vec(),
+                        terminator: Some(separator.key),
+                        trailing_spaces: spaces.to_vec(),
+                        layout: Some(layout),
+                    })
+                });
+            st.deletion_tail = deletion_tail.or_else(|| match &st.last_action {
                 Some(LastAction::Fixed(fix))
-                    if fix.terminator.is_some() && !fix.visible.is_empty() =>
+                    if finished_word.is_none()
+                        && fix.terminator.is_some()
+                        && !fix.visible.is_empty() =>
                 {
                     let mut tail = fix.visible.clone();
                     tail.extend(fix.terminator.map(|key| Typed { key, shift: false }));
@@ -553,43 +905,114 @@ impl<P: Platform> Engine<P> {
                     Some(tail)
                 }
                 _ => None,
-            };
-            st.last_key = None;
+            });
+            if let Some(mut preserved) = st.preserved_word_tail.take() {
+                // Restore the intervening finished word preserved verbatim by
+                // this correction, unless typing during the replacement
+                // already finished a newer word.
+                let mut seen_word = keep_nonempty;
+                let finished_newer = buffered.iter().any(|typed| {
+                    if P::is_terminator(typed.key) {
+                        seen_word
+                    } else {
+                        seen_word = true;
+                        false
+                    }
+                });
+                if !finished_newer {
+                    let leading = buffered
+                        .iter()
+                        .take_while(|typed| {
+                            P::is_terminator(typed.key) && !P::is_line_break(typed.key)
+                        })
+                        .count();
+                    preserved.extend(buffered[..leading].iter().copied());
+                    st.deletion_tail = Some(preserved);
+                }
+            }
+            #[cfg(target_os = "linux")]
+            st.recent_presses.clear();
+            if let Some((focus, layout)) = replay_context {
+                st.recheck_replayed_words(&finished, check_first_word, focus, layout);
+            }
         }
         gate.finish(&mut st);
-        drop(st);
+    }
 
+    pub(crate) fn resume_after_replacement(self: &Arc<Self>) {
         let mut st = self.lock();
-        let retry = RetryContext::capture(&st, None);
-        let pending = (!st.is_replacing && std::mem::take(&mut st.pending_undo))
-            .then(|| st.last_action.take())
-            .flatten();
-        let suggestion = if st.generation == generation && !st.is_replacing && st.cycle.is_some() {
-            st.pending_suggestion.take()
-        } else {
-            None
-        };
-        if let Some(LastAction::Fixed(fix)) = pending {
-            if std::mem::take(&mut st.pending_conversion) {
+        if st.is_replacing || P::input_replay_pending(&self.injector) {
+            return;
+        }
+        let undo = std::mem::take(&mut st.pending_undo);
+        let conversion = std::mem::take(&mut st.pending_conversion);
+        if undo && conversion && st.generation != st.replacement_generation {
+            st.suggestion_requests.clear();
+            self.perform_action(st, false);
+            self.ensure_word_check_worker();
+        } else if undo && matches!(st.last_action, Some(LastAction::Fixed(_))) {
+            st.suggestion_requests.clear();
+            let retry = RetryContext::capture(&st, None);
+            let Some(LastAction::Fixed(fix)) = st.last_action.take() else {
+                unreachable!();
+            };
+            if conversion {
                 self.double_tap_fixed(st, fix, retry);
             } else {
                 self.undo_fix(st, fix, retry);
             }
-        } else if let Some(correction) = suggestion {
-            self.request_suggestion(st, correction);
+        } else if !st.suggestion_requests.is_empty() {
+            self.start_suggestion_worker(st);
         } else {
             drop(st);
+            self.ensure_word_check_worker();
         }
-        // Persistence must not extend the injection window: real typing during
-        // a slow disk write used to be treated as an interrupted replacement.
-        if let Some(word) = learn {
-            crate::complete::learn(&word);
+    }
+
+    fn restore_unedited_layout(
+        &self,
+        generation: u64,
+        previous: Option<Language>,
+        target: Option<Language>,
+    ) {
+        let (Some(previous), Some(target)) = (previous, target) else {
+            return;
+        };
+        if previous == target
+            || P::injection_started(&self.injector)
+            || !self.control.is_enabled()
+            || P::current_layout() != Some(target)
+        {
+            return;
+        }
+        // The target mapping itself can be why injection was rejected. For
+        // layout-only rollback, require the initiating focus and policy.
+        let focus = P::focus();
+        let mode = self.focus_mode(focus.as_ref());
+        let focus_known = focus.is_some() || !P::requires_focus();
+        let st = self.lock();
+        if st.generation == generation
+            && st.focus == focus
+            && focus_known
+            && mode.is_some_and(|mode| mode != crate::config::AppMode::Off && mode == st.mode)
+        {
+            drop(st);
+            let _ = P::switch_layout_to(previous);
         }
     }
 
     /// A refused switch did not edit text. Preserve retry context only while
     /// focus and tracked input still match; never use this after injection.
-    fn abort_before_injection(&self, generation: u64, retry: Option<RetryContext<P>>) {
+    fn abort_before_injection(
+        self: &Arc<Self>,
+        generation: u64,
+        retry: Option<RetryContext<P>>,
+        layout_stayed: bool,
+        gate: ReplaceGuard<'_, AppState<P>>,
+    ) {
+        if self.lock().generation != generation {
+            return;
+        }
         let (focus, mode) = self.read_focus();
         let layout = P::current_layout();
         let mut st = self.lock();
@@ -597,9 +1020,11 @@ impl<P: Platform> Engine<P> {
             return;
         }
         if let Some(retry) = retry.filter(|retry| {
-            st.buffered_keys.is_empty()
-                && (layout.is_none() || retry.clear_phrase_on_commit || retry.layout == layout)
-                && st.focus == focus
+            (if st.buffered_keys.is_empty() {
+                layout.is_none() || retry.clear_phrase_on_commit || retry.layout == layout
+            } else {
+                layout_stayed && layout.is_some() && retry.layout == layout
+            }) && st.focus == focus
                 && (!P::requires_focus() || focus.is_some())
                 && mode == Some(st.mode)
                 && mode != Some(crate::config::AppMode::Off)
@@ -609,13 +1034,17 @@ impl<P: Platform> Engine<P> {
             st.deletion_tail = retry.deletion_tail;
             st.no_fix = retry.no_fix;
             st.last_action = retry.last_action;
-            st.cycle = retry.cycle;
+            st.cycle = retry.cycle.filter(|cycle| !cycle.preview);
             st.pending_learning = retry.pending_learning;
             st.pending_undo = false;
             st.pending_conversion = false;
-            st.pending_suggestion = None;
+            st.preserved_word_tail = None;
+            if let Some(layout) = layout.filter(|_| !st.buffered_keys.is_empty()) {
+                st.recover_buffered_typing(focus.map(Arc::new), layout);
+            }
         } else {
             st.invalidate_text();
         }
+        gate.finish(&mut st);
     }
 }

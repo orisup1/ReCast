@@ -1,8 +1,12 @@
 import contextlib
 from collections import Counter
+import errno
 import hashlib
 import io
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -107,6 +111,30 @@ class IntentCountTests(unittest.TestCase):
                     output.write_text("stale counts\n", encoding="utf-8")
                     self.assertEqual(main(args + ["--check"]), 1)
                     self.assertEqual(output.read_text(encoding="utf-8"), "stale counts\n")
+
+    @unittest.skipUnless(os.name == "posix", "requires a file size limit")
+    def test_failed_write_preserves_previous_generated_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "counts.tsv"
+            output.write_bytes(b"previous model\n")
+            result = subprocess.run(
+                [sys.executable, "-c", """
+import resource
+import signal
+import sys
+from unittest.mock import patch
+import build_intent
+
+with patch.object(build_intent, 'read_sentences', return_value=['good morning'] * 10):
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (64, 64))
+    build_intent.main(['english', 'hebrew', '--output', sys.argv[1]])
+""", str(output)], cwd=Path(__file__).parent, capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn(f"[Errno {errno.EFBIG}]", result.stderr)
+            self.assertEqual(output.read_bytes(), b"previous model\n")
+            self.assertEqual(list(output.parent.iterdir()), [output])
 
     def test_archive_member_must_be_regular_file(self):
         with tempfile.TemporaryDirectory() as directory:

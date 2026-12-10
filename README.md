@@ -6,22 +6,37 @@
 
 ReCast runs in the background and fixes English/Hebrew keyboard-layout mistakes
 as you type. It switches layouts and replaces the mistyped word, corrects English
-spelling (`recieve` → `receive`), and offers word completion and custom abbreviations.
+and Hebrew spelling, and offers word completion and custom abbreviations.
 Everything runs locally, with dictionaries embedded in the executable. Your
 clipboard is never touched.
 
 ## How it works
 
 ReCast checks words when you finish them with Space, preserving trailing punctuation.
+Automatic searches run off the keyboard capture thread, so a slow lookup does not
+hold up your next keystroke. Supported macOS, Windows, and Linux AT-SPI fields can apply a
+fix after up to 32 following characters when the full suffix matches. If the next
+word has started, ReCast can fix earlier wrong-layout text while preserving the
+following text and keeping the current keyboard layout. Extra spaces also preserve pending
+correction. Words finished while a search or replacement is running keep their
+checks in typing order, within the same bounded suffix. This includes words
+started before a replacement and finished during it; no pause between words is needed.
+Navigation, submission, and layout changes still cancel stale work.
 It uses the current keyboard layout, dictionary matches, and word frequency to decide
 whether to rewrite them. Each word gets one rewrite or none; capitalization and
-the terminator are preserved. Same-layout corrections keep an unchanged prefix
-on screen and rewrite only the remaining suffix, reducing visible deletion.
-Cycling suggestions also preserves all text shared by consecutive offers;
-undo still restores exactly what you typed.
-Enter accepts an already selected suggestion and clears typing context. It never
-starts an automatic rewrite or replays Enter, because that key may send a message
-or execute a command instead of inserting a line break.
+the terminator are preserved. Spelling corrections match the whole original word
+so a host application's own correction cannot be mistaken for the tracked typo.
+On macOS, ReCast replaces text only after accessibility confirms the exact
+selection. When an editor exposes a read-only range, ReCast can select the
+word using Shift and arrow keys. Unverifiable edits are skipped.
+Windows native Edit/RichEdit controls also decline keyboard fallback after a
+failed native match. Linux honors an explicit password-field refusal from its
+accessibility helper instead of falling through to keyboard injection.
+Cycling suggestions and undo also match the whole word; undo restores exactly
+what you typed.
+Enter clears typing context. It dismisses a macOS preview or keeps the suggestion
+already inserted on Windows and Linux. It never starts an automatic rewrite or
+replays Enter, because that key may send a message or execute a command.
 A confident English or Hebrew spelling fix can also correct a
 wrong-layout word in the same replacement. Combined Hebrew repairs preserve
 source punctuation and protect known English words, common names, ALL CAPS,
@@ -82,7 +97,10 @@ The release workflow produces these self-contained downloads; check
 | `ReCast.exe` | Windows x86-64, Windows 10+ |
 | `recastMac` | macOS, Intel and Apple Silicon |
 | `ReCast.app.zip` | macOS app bundle, Intel and Apple Silicon |
-| `LICENSES.txt` | Application and bundled English dictionary notices |
+| `recast@orisupino.shell-extension.zip` | GNOME Wayland keyboard-layout integration |
+| `recast-<tag>-source.tar.gz` | Exact source used to build the release |
+| `hspell-1.4-source-materials.tar.gz` | Hebrew dictionary and generator sources |
+| `LICENSES.txt` | Application and bundled dictionary notices |
 | `SHA256SUMS` | Download checksums |
 
 For a source build, install Rust/Cargo, clone this repository, and run the commands
@@ -96,6 +114,11 @@ and open it from Finder. To build and install the app from source:
 ```bash
 make app
 ```
+
+Run `make bundle` to build, sign, and verify the app in
+`target/bundle/ReCast.app`. Local builds use ad-hoc signing by default.
+Set `CODESIGN_ID` to your Developer ID Application identity to sign with that
+certificate.
 
 Setup opens on first launch or whenever a requirement is missing. It checks
 **Accessibility** and both keyboards, links to System Settings, and offers
@@ -116,9 +139,10 @@ Use **Settings > General > Start at login** in the menubar app for autostart. Al
 `make service-uninstall` removes that service. Terminal-launched binaries may have
 permissions attributed to the terminal rather than ReCast.
 
-After the keyboard listener is ready, **Practice correction and undo** opens once
-in the tray app or Linux control window. Close it to skip, or reopen it from
-**Help > Practice correction and undo** in the tray or the Linux controls.
+Once setup is complete, keep typing in your usual apps. No practice exercise is
+required. Optional **Practice correction and undo** is available from **Help**
+in the tray or the Linux controls. The tray app still opens keyboard setup when
+a required keyboard is missing.
 On macOS and Windows, practice shows one step at a time and checks both installed
 keyboards. Windows offers a link to Language settings; the checklist updates when
 you return. The exercise uses a real local text field: try layout correction,
@@ -130,18 +154,24 @@ can identify the active application; its field is disabled otherwise.
 
 ### Linux
 
-ReCast reads keyboards through `evdev` and writes corrections through `uinput`.
+ReCast reads keyboards through `evdev`. Corrections prefer verified AT-SPI text
+edits, then direct compositor input when the Wayland virtual-keyboard protocol
+is available (including supported Hyprland/Sway sessions), then `uinput` replay.
+The first two routes can replace text while Space is still held; kernel replay
+waits for conflicting physical keys to be released. Set `wayland_input = false`
+or `RECAST_WAYLAND_INPUT=0` to disable compositor input.
 Your user needs access to both devices. Add yourself to the `input` group, then
-log out and back in before installing the user service:
+log out and back in:
 
 ```bash
 sudo usermod -aG input "$USER"
-# After logging back in, from the repository:
-make service
 ```
 
-This builds and installs `~/.local/bin/recast` and starts a systemd user service.
-Ensure `~/.local/bin` is on your `PATH`.
+To try the downloaded executable after logging back in, run
+`chmod +x recastLinux` and `./recastLinux --window` from its download directory.
+For a source-based install with automatic startup, run `make service` from the
+repository. This builds and installs `~/.local/bin/recast` and starts a systemd
+user service. Ensure `~/.local/bin` is on your `PATH`.
 
 ```bash
 systemctl --user status recast
@@ -153,7 +183,7 @@ make service-uninstall
 Layout backends support Hyprland, Sway, KDE, GNOME on X11, and X11.
 GNOME Wayland additionally needs the optional ReCast Shell extension for live
 layout queries and switching. GNOME/KDE Wayland focused-app detection uses the
-optional AT-SPI helper. See [Linux desktop integration](integrations/README.md)
+automatically detected AT-SPI helper. See [Linux desktop integration](integrations/README.md)
 for dependencies, setup, supported controls, and limitations. Missing live layout
 or required focus information pauses edits; saved GSettings values never confirm a switch.
 
@@ -191,21 +221,34 @@ from each other, the double-tap action, and extra single-tap undo. Disable or mo
 the conflicting binding first.
 Only bare taps shorter than 300 ms count; double taps must finish within 500 ms
 of each other. Holding a modifier or using it in a chord keeps its normal behavior.
-Completion and spelling-suggestion Shift taps may overlap the release of the
-last typed letter. Rapid suggestion taps while an offer is landing queue one
-additional step; typing, cursor movement, or a focus change cancels that step.
+Completion, spelling-suggestion, and Ctrl action taps tolerate the last letter
+or Space still being released; pressing a new key under Ctrl remains a normal
+keyboard shortcut. Rapid suggestion taps while an offer is landing are processed
+in order. Typing, cursor movement, or a focus change cancels queued steps.
 On every platform, suggestion search runs off the keyboard capture thread, so
 slow lookups do not hold up your next keystroke. Rapid taps during a search are
 queued; typing, adding spaces, navigation, or changing shortcuts cancels stale
 results before they can edit your text.
-If a layout query or requested switch temporarily fails before editing starts,
-the same gesture can retry the tracked word without retyping it.
+When a correction fails before editing starts, typing in the same field and
+layout stays tracked. The same gesture can retry the tracked word without
+retyping it.
 After cursor movement, an explicit request can complete, correct, or convert the
 keys typed since that movement. Previously existing text stays untouched;
 clicking or starting in a newly focused target allows the first freshly typed
 word to be corrected automatically. No warmup word or Ctrl double tap is needed.
+Late focus or empty-field replies from an earlier cursor context cannot discard
+typing or cancel a correction in the new context.
 Keyboard navigation and deletion into untracked text still suspend automatic
 correction until a word boundary, protecting incomplete editing fragments.
+Erasing an unfinished next word and its preceding spaces keeps the previous
+tracked word available for editing and correction.
+Words finished while another correction lands also remain available for
+suggestions and Backspace editing; undo still restores the earlier correction.
+On verified native fields, a word finished while an earlier search is still
+running is preserved by that correction and then corrected itself, so two
+typos in a row need no pause between them.
+When the earlier correction's undo window expires, explicit suggestions and
+layout conversion can still use the latest fully tracked finished word.
 
 | Action | Gesture or control |
 | --- | --- |
@@ -214,7 +257,7 @@ correction until a word boundary, protecting incomplete editing fragments.
 | Reconsider an unchanged word | Tap **Ctrl twice** immediately, before or after its Space |
 | Rescue selected text (supported controls) | Select text in an editable field, then tap **Ctrl twice**; repeat to restore it |
 | Convert an unchanged last word to the other layout | Tap **Ctrl twice within half a second**, even for unknown words |
-| Undo the latest correction or completion | Tap **Ctrl twice** immediately, or use the optional single-Ctrl undo shortcut |
+| Undo the latest correction or completion | Tap **Ctrl twice**, or use the optional single-Ctrl undo shortcut |
 | Allow an ignored word again | Choose **Allow again** beside it in Recent corrections, or edit Settings > Word rules |
 | Enable/disable or pause | Tray/menubar, Linux control window, or terminal dashboard |
 | Inspect or ignore a correction | Open **Recent corrections…** in the tray, then choose **Details** or **Ignore word**; in the Linux window, expand a correction and choose **Ignore this word**. **Allow again** reverses ignoring. Save failures appear beside the action. |
@@ -228,10 +271,13 @@ dictionary word. Conversion works before or after Space and preserves the
 separator. Repeating a manual conversion converts the word back without changing
 saved exceptions or training spelling replacements. Up to 32 extra spaces preserve
 correction undo and explicit suggestions, and are restored with the original word. Enter or moving the cursor ends the opportunity to act on a finished word.
-On supported macOS text fields and Windows native Edit/RichEdit controls, undo
-also survives up to 32 characters typed after a correction. Those characters
-are preserved verbatim; the text before the caret must still match. Linux and
-unsupported controls retain undo across spaces only.
+On supported macOS text fields, Windows native Edit/RichEdit controls, and Linux
+AT-SPI editable controls, undo also survives up to 32 following characters.
+Those characters are preserved verbatim; the text before the caret must still
+match. Controls without native suffix support retain undo across spaces only.
+Linux automatically tries AT-SPI when available; `desktop_helper = false`
+disables it. Its multi-call edits and keyboard fallback have the limitations
+described in [Linux desktop integration](integrations/README.md).
 
 On macOS, completion and spelling alternatives appear only on explicit request in a compact, passive
 strip near the caret. The original sentence and keyboard layout stay unchanged while
@@ -268,7 +314,7 @@ line breaks, digits, and unmapped characters are preserved. Converted text stays
 selected, and double-Ctrl again restores the exact original, including case.
 It leaves the clipboard and keyboard layout untouched. macOS requires writable
 Accessibility selected-text and range attributes. Windows supports native Edit and
-RichEdit controls with UI Automation selection access. Linux uses the optional
+RichEdit controls with UI Automation selection access. Linux uses the auto-detected
 AT-SPI helper in supported editable controls. Password, read-only, and unsupported
 controls are skipped. Selections are limited to 64 KiB of UTF-8 text. Selection
 undo restores the original text; it does not promise to restore rich formatting.
@@ -277,7 +323,8 @@ can leave both texts rather than risk deleting the original. See the
 [integration limits](integrations/README.md).
 App exclusions, pause/disabled state, and Secure Input still apply.
 
-Holding Shift for capitals or Ctrl for shortcuts does not trigger these gestures.
+Holding Shift for capitals keeps automatic correction active without requesting
+suggestions. Ctrl chords remain ordinary shortcuts.
 **Settings > Shortcuts > Undo only** can additionally enable a single tap of
 Left Ctrl or Right Ctrl. The configured double-tap action remains available unless disabled. Holding Ctrl or using
 it in a chord never triggers the extra shortcut; the same cursor/focus safeguards
@@ -286,16 +333,24 @@ Extra spaces preserve undo. Supported native controls also preserve undo across
 a bounded typed suffix, as described above. Enter or cursor movement ends the undo
 opportunity. Undo restores the original text and, when changed, the previous layout.
 One undo suppresses that word
-for the session; undo counts are saved in `learned.txt`, and two occasions make the
-exception survive restarts. Allowing the word again clears its saved exception.
+for the session. Repeated undos never create persistent word exceptions.
+Use **Ignore this word** to save an explicit exception. Existing legacy exceptions
+remain editable in Word rules; allowing a word again clears its saved exception.
 On macOS, an undo gesture completed while a correction is landing waits for that
 correction to finish; later typing or cursor movement still cancels the queued undo.
-macOS prefers a verified native range replacement when the field supports it,
-preserving surrounding text and formatting. Other fields use paced keyboard events.
+macOS, Windows native Edit/RichEdit controls, and Linux AT-SPI editable controls
+prefer verified replacement when supported, preserving surrounding text.
+On macOS, controls with a verified selection can receive replacement text as
+keyboard input. Native undo grouping and formatting depend on the host application.
+Verified correction and undo preserve text typed while their worker is waiting
+to edit. Typing that arrives after native confirmation also stays tracked while
+ReCast records the correction. Undo uses the captured source layout to keep that text verbatim even
+when restoring another keyboard layout. A tracked trailing Space lets the next
+word correct normally without an extra warmup Space.
 During the destructive part of a macOS rewrite, keyboard events and mouse button
 events wait briefly until the replacement is complete, then replay in their original
-order. This keeps continued typing from canceling a partly erased word. Unsafe queued
-input clears correction and undo context; bare modifier taps and spaces retain it.
+order. Continued typing stays tracked for the next correction and for undo.
+Queued input that changes the cursor or makes the text unknown clears that context.
 
 The macOS/Windows tray opens a native **Settings** window with General, Shortcuts,
 Applications, and Word rules sections. General offers language preference,
@@ -400,7 +455,10 @@ split = true       # Merged-token last-word correction (default: true)
 personal = false   # Persistent personalization (default: false)
 ```
 
-When two words run together, ReCast can recognize a common prefix of at least
+ReCast restores missing spaces in a small list of common English phrases, such
+as `alot`, `eachother`, and `couldnot`. Spelling and `split` must both be enabled.
+
+When two words run together, ReCast can also recognize a common prefix of at least
 three letters and replace the entire merged token with its corrected final word.
 For example, `hellorecieve` becomes `receive`, and `helloakuo` becomes `שלום`.
 Trailing punctuation and the final word's capitalization are preserved. Undo
@@ -448,14 +506,13 @@ an unreadable config stops startup so exclusions are not silently discarded.
 | `config.toml` | Settings; optional until created or saved from the UI |
 | `abbrev.txt` | Custom `abbr = expansion` rules; `#` comments allowed |
 | `ignore.txt` | Words to leave alone, one per line; `#` comments allowed |
-| `learned.txt` | Undo counts used for persistent exceptions |
+| `learned.txt` | Legacy saved exceptions; no longer populated by undo |
 | `state.txt` | Saved enabled/disabled state |
 | `welcomed` | Marker for the one-time correction hint |
 | `setup-complete` | macOS setup marker; missing requirements still reopen setup |
-| `practice-offered` | Marker for the optional first-run practice window |
-| `personal/` | Opt-in personalization files, `rules.txt` rule counts, and `usefulness.txt` usage counts |
+| `personal/` | Opt-in personalization files, `rules.txt` rule counts, `abstains.txt` aggregate near-miss counts, and `usefulness.txt` usage counts |
 
-`abbrev.txt` and `ignore.txt` reload within about two seconds of edits.
+`abbrev.txt`, `ignore.txt`, and `learned.txt` reload within about two seconds of edits.
 **Settings > General > Advanced settings** opens the config file in your editor,
 creating it if needed without overwriting existing content. **Settings > Word
 rules** opens the native editors for ignored words, learned exceptions, and
@@ -466,9 +523,13 @@ For abbreviations, add rules to `abbrev.txt`:
 ```text
 btw = by the way
 addr = 1 Main Street, Tel Aviv
+תז = תזכורת
 ```
 
-Rules expand when you finish the word and take priority over automatic corrections.
+Rules expand in the active English or Hebrew layout when you finish the word,
+and take priority over automatic corrections.
+Keys may contain punctuation, such as `c++`. The longest matching rule wins;
+additional sentence punctuation is preserved.
 Right Shift also offers an expansion. Capitalization follows your input:
 `Btw` becomes `By the way`. No abbreviations ship enabled; `complete = false`
 disables both abbreviations and word completion.
@@ -479,8 +540,10 @@ and valid English words (`form` / `from`). It works with automatic spelling and
 completion disabled and stays in the word's language. On macOS it previews choices
 without editing until typing or Space accepts; Enter cancels. Windows/Linux keep
 direct cycling. Accepted replacements use the existing undo gesture.
-Requests stay bounded to four choices and preserve capitalization and trailing
-punctuation. Choosing an alternative to a valid dictionary word does not train
+Requests preserve capitalization and trailing punctuation. Choices use pages of
+four, with the original text between pages; keep tapping to reach later alternatives.
+Explicit correction includes dictionary words absent from the frequency corpus
+and supports tracked words up to 64 characters. Choosing an alternative to a valid dictionary word does not train
 an automatic replacement for that word.
 
 Word completion uses the active English or Hebrew layout. Two-letter prefixes
@@ -490,19 +553,26 @@ two letters are intact. Cycling and undo always restore your original prefix. Pr
 length limits count characters in either language. English apostrophe prefixes
 such as `don'` can complete to `don't`; saved apostrophe words are also candidates.
 Saved words in `ignore.txt` and persistent undo exceptions are also completion candidates, including names
-and technical terms absent from the bundled dictionary.
+and technical terms absent from the bundled dictionary. Saved identifiers remain
+completable after digits or punctuation, such as `sha2`, `my_`, and `node.`.
 Completion presents four choices, then restores the original prefix. Keep tapping
 to reach the next page instead of repeating the same four choices forever. After
 the final page, the sequence starts again. Undo always restores the original prefix.
 Bundled technical vocabulary is available even without a general-language frequency
-rank. Long, exact prefixes can also complete specific dictionary words beyond the
-ordinary rank cutoff; short and edited prefixes retain their confidence limits.
-Opening quotes and brackets are preserved around corrections and completions.
+rank. Later pages include every exact dictionary match within the tracked word
+length limit, even from short prefixes and without a frequency rank. Edited
+prefixes retain their confidence limits.
+Opening quotes, brackets, and trailing sentence punctuation are preserved around
+corrections and completions. Hebrew dictionary lookup accepts both ASCII quotes
+and Hebrew geresh/gershayim; quoted completion preserves the typed quote style.
 Completion and spelling suggestions also work on the last finished word while
 the cursor remains after its tracked spaces. Every choice and undo preserves
 those spaces; typing the next word accepts the choice without requiring another
 Space. Hebrew completion can attach supported prefixes to ranked dictionary
 stems or saved words even when the combined form has no separate dictionary entry.
+Choosing original text in either suggestion cycle keeps that occurrence unchanged
+on Space. It does not save an ignored word; later occurrences remain eligible for
+automatic correction.
 
 ### Application exclusions
 
@@ -533,15 +603,17 @@ correction_shortcut = "left_shift" # explicit spelling alternatives; same choice
 # macOS uses bundle IDs; Windows uses executable filenames including .exe.
 ```
 
-A conflicting shortcut configuration keeps action/undo bindings first, then completion,
-and disables conflicting completion or spelling-suggestion gestures at startup.
-Diagnostics report the disabled gesture. Abbreviation expansion is unaffected.
+At startup, action and undo bindings take priority, followed by completion.
+If the default spelling shortcut (Left Shift) is taken, spelling suggestions
+use Right Shift when it is free. An explicitly configured shortcut that
+conflicts is disabled and reported in diagnostics. Abbreviation expansion is
+unaffected.
 
 Excluded apps receive no corrections, expansions, completion, undo rewrites,
 word logging, or learning. Global events still track key releases. Off takes
 precedence over Manual only, then Layout only, if an app appears in multiple lists. With any application restrictions
 configured, an unknown active application also suspends processing.
-On **native GNOME/KDE Wayland**, correction requires the optional AT-SPI helper
+On **native GNOME/KDE Wayland**, correction requires the AT-SPI helper
 and an accessible focused control. Application rules use the executable basename
 there; Hyprland, Sway, and X11 retain their existing application identifiers.
 After returning to an allowed app, finish the current word with Space/Enter to resume.
@@ -565,7 +637,7 @@ Open **Settings** in the tray/menubar and select the **Word rules** section, or
 expand **Settings > Word rules** in the Linux control window.
 Choose **Ignored words**, **Learned exceptions**, or **Abbreviations**. Add or
 remove words one per line; write abbreviations as `shortcut = expansion`.
-Learned exceptions shows saved exceptions from repeated undos; single-undo
+Learned exceptions shows legacy saved exceptions; new undos never add entries. Single-undo
 session exceptions are not listed. Other lists still apply when you remove a word.
 
 **Save** applies changes immediately. **Cancel** leaves the rules unchanged.
@@ -608,6 +680,14 @@ timings. Manual conversions and completion taps are excluded. Counts update on
 successful text replacements and flush about every 30 seconds. This setting is
 independent of personalization and is off by default.
 
+The same setting saves aggregate abstention counts in `personal/abstains.txt`:
+which gate rejected a near-miss automatic decision, plus how many came within one
+unit of the shared acceptance threshold. These counters contain no typed words,
+application names, or key timings, flush about every 30 seconds, and appear in
+`recast --status`. They help tune recall gates from undo and ambiguity reports;
+ReCast does not automatically retune ranking from them. `--clear-personal-data`
+removes them.
+
 The same setting saves aggregate usefulness counters in `personal/usefulness.txt`:
 completion sessions, extra cycling taps, accepted choices, first-choice acceptance,
 abandoned offers, automatic corrections, and correction undos. One session begins
@@ -625,6 +705,12 @@ pairs only after subsequent typing retains the result; undo, deletion, and detec
 focus changes cancel pending learning. Completion offers do not train replacement
 pairs merely by being displayed: only a retained choice, finished with Space or
 Enter, can train word frequency or a manual spelling repair.
+When ReCast misses an English or Hebrew typo, use Backspace to fix it, then
+press Space. With personalization enabled, ReCast learns the word even when
+it has surrounding brackets or trailing sentence punctuation. Each repair
+contributes one vote when the original is unrecognized and the replacement is
+a ranked dictionary word within the edit limit. At least two votes are required
+for an automatic learned replacement.
 Completion ranks exact and edited prefix matches together, penalizing each edit
 tenfold (a hundredfold for two-error recovery) and accounting for the taps needed
 to reach each choice. Frequency and context
@@ -637,7 +723,8 @@ come first. Retained word frequency influences ranking when personalization is o
 
 Completion and manually requested spelling offers use bundled English and
 Hebrew phrase priors immediately, even with personalization off. Curated weights
-are supplemented by 994 measured pairs from two public Leipzig news samples,
+are supplemented by 994 measured pairs from two public Leipzig news samples
+([source and attribution](licenses/leipzig.txt)),
 each containing 10,000 sentences. Measured pairs require at least five occurrences,
 conditional frequency of 5%, and association of at least three times the independent
 word-frequency expectation. Weights remain bounded to four; counts and pinned source
@@ -702,8 +789,10 @@ requests can offer these long-stem repairs regardless of automatic settings.
 Automatic Hebrew corrections require at least four letters and a 20-point lead
 over both the next candidate and keeping the original; phrase context contributes
 at most eight points to candidate ranking. Neighboring physical keys and repeated
-letters receive lower costs. These cheap repairs use the configured spelling rank
-ceiling; speculative single edits retain a ceiling of 30,000. Inferred prefixes receive
+letters receive lower costs. A stray key after an otherwise exact word of at
+least four letters also receives a lower one-edit cost. These cheap repairs use
+the configured spelling rank ceiling; speculative single edits retain a ceiling
+of 30,000. Inferred prefixes receive
 a score surcharge rather than inheriting the stem's full confidence. Correction
 details show candidates, costs, frequency rejections, prefix evidence, learned
 discounts, and the keep-original comparison.
@@ -804,7 +893,7 @@ words or undo exceptions.
   and add the running copy shown in setup. `make app` resets privacy grants;
   for a manual reinstall, `tccutil reset All com.recast.app` resets them before you
   grant access again. Relaunch afterward if needed.
-- **Unwanted spelling fixes:** undo immediately, ignore the word, enable
+- **Unwanted spelling fixes:** undo the correction, ignore the word, enable
   Conservative spelling, or disable spelling in Settings.
 
 ## Development
@@ -855,6 +944,8 @@ make bench
 
 See [PERFORMANCE.md](PERFORMANCE.md) for search optimizations, benchmark scope,
 and further latency opportunities.
+See [cross-platform verification](tests/cross-platform-validation.md) for executed
+checks, feature coverage, known accuracy limits, and native acceptance still needed.
 
 The shared correction planner is in [src/dictionary/mod.rs](src/dictionary/mod.rs), with
 spelling in [src/spell/mod.rs](src/spell/mod.rs) and completion/lists in
@@ -874,8 +965,9 @@ screen; focus benchmarks require a desktop session.
 
 [CI](.github/workflows/ci.yml) checks formatting, tests, Clippy, release builds, and
 release CLI behavior on Linux, macOS, and Windows. The manual
-[Binaries workflow](.github/workflows/binaries.yml) publishes release assets and
-checksums, with signing/notarization when repository credentials are configured.
+[Binaries workflow](.github/workflows/binaries.yml) stages release assets and
+checksums, with an option to create the GitHub release. It signs and notarizes
+the supported downloads when repository credentials are configured.
 See [DISTRIBUTION.md](DISTRIBUTION.md) for the release steps and signing secrets.
 `make help` and `.\deploy.ps1 -Target help` list build, install, and service targets.
 
@@ -900,32 +992,130 @@ Do not reorder `en_freq.txt` or `he_freq.txt`: their line order defines frequenc
 rank, which controls correction decisions. Generated frequency blobs are sorted
 by word while preserving those ranks.
 
-English additions are imported automatically from the SCOWL-derived
-[wooorm English dictionary](https://github.com/wooorm/dictionaries/tree/8cfea406b505e4d7df52d5a19bce525df98c54ab/dictionaries/en).
-Only explicit lowercase entries of at least four letters that also occur in
-`en_freq.txt` are added. This cross-check avoids importing raw subtitle noise,
-capitalized names, or short layout collisions. Hunspell affixes are not expanded.
-Existing entries and frequency rankings are preserved. Hebrew already contains
-all pure Hebrew words of at least four letters in its bundled frequency list.
+English additions come from the expanded US and British **ESDB/SCOWL
+2026.02.25 large dictionaries** (size 70), including their inflected forms.
+The source snapshot is pinned to
+[`71d7dd07676edb60ade43552e10b41314b7e9287`](https://github.com/en-wl/wordlist-diff/tree/71d7dd07676edb60ade43552e10b41314b7e9287).
+Only lowercase alphabetic spellings of 2–64 characters are imported. Capitalized
+names, affix flags, phrases and possessive spellings are excluded; productive
+possessives remain handled by the correction engine. This import adds **15,387**
+spellings, taking `en_dict.txt` from **370,436 to 385,823** entries.
 
-To repeat the import (Python 3, no packages required):
+Hebrew additions come from [Wiktionary's structured Hebrew dictionary via
+Kaikki.org](https://kaikki.org/dictionary/Hebrew/index.html), extracted on
+2026-10-30 from the 2026-10-01 Wiktionary dump. Both headwords and explicitly listed
+inflections are imported. Niqqud is removed, geresh/gershayim are normalized, and
+construct-state trailing maqaf markers are removed. Internal hyphens and spaces
+are never deleted to manufacture single words. Names, roots, affix templates,
+extraction-error forms, and senses marked historical, rare or nonstandard are
+excluded. This adds **21,419** forms, taking `he_dict.txt` from **494,755 to 516,174**
+entries. No inflections are generated by ReCast's importer.
+
+These imports do not require membership in the smaller frequency lists. Existing
+entries and their byte order are preserved; **frequency files and ranks are never
+modified**. The full dictionary index is rebuilt automatically during compilation.
+Measure explicit search latency against the expanded dictionaries with:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/wooorm/dictionaries/8cfea406b505e4d7df52d5a19bce525df98c54ab/dictionaries/en/index.dic -o /tmp/recast-en.dic
-python3 scripts/expand_dictionary.py /tmp/recast-en.dic
-python3 scripts/expand_dictionary.py /tmp/recast-en.dic --check
+cargo test --release benchmark_explicit_dictionary_correction -- --ignored --nocapture
 ```
 
-The importer verifies the pinned source checksum and adds only missing entries.
-These additions are a filtered extract; SCOWL's notices and redistribution terms
-are retained in [licenses/scowl.txt](licenses/scowl.txt).
+Adding vocabulary does not make an unranked word a frequent automatic spelling
+suggestion; completion and explicit correction can use unranked entries.
+
+To download and repeat the import (Python 3 and curl, no Python packages):
+
+```bash
+python3 scripts/expand_dictionary.py --download
+python3 scripts/expand_dictionary.py --check
+```
+
+Sources are cached under `target/dictionary-sources`; use `--cache-dir PATH` to
+retain them elsewhere. Keep the cached Hebrew snapshot: its upstream URL is
+updated periodically. A changed upstream checksum is rejected until the snapshot
+and extraction results have been reviewed. `--check` verifies source checksums and
+reports any eligible source entries still missing from the bundled dictionaries.
+
+ESDB's redistribution notice is in [licenses/esdb.txt](licenses/esdb.txt).
+Earlier SCOWL notices remain in [licenses/scowl.txt](licenses/scowl.txt).
+The added Hebrew data is CC BY-SA 4.0, with its source, changes and full license in
+[licenses/hebrew-wiktionary.txt](licenses/hebrew-wiktionary.txt); each added form's
+source article is recorded in
+[licenses/hebrew-wiktionary-entries.tsv](licenses/hebrew-wiktionary-entries.tsv).
+Release `LICENSES.txt` includes these notices and the attribution table. The
+application's Rust source remains Apache-2.0.
 
 ## License
 
 Application code: Apache-2.0 — see [LICENSE](LICENSE).
+
+Bundled data has separate terms. See the notices for the
+[English base list](licenses/english-words.txt),
+[Hspell-derived Hebrew base list](licenses/hspell.txt),
+[English and Hebrew frequency lists](licenses/frequencywords.txt), and
+[Leipzig phrase and intent statistics](licenses/leipzig.txt).
 
 Native editing checks, including rapid Space/Enter, chat sends, focus interruption,
 selection undo, and mixed-language text, are documented in
 [the native test protocol](tests/native-ui.md). The disposable
 [browser fixture](tests/native-editing.html) records local traces; it does not
 simulate physical keyboard capture.
+
+### Offline correction calibration
+
+Run `make calibrate > /tmp/recast-calibration.txt` to replay the bundled synthetic
+corpora through the automatic correction pipeline. This is an ignored Rust test,
+not a running-app command. It uses shipped test defaults, embedded dictionaries,
+no personal data, and a simulated successful layout switch. It never captures
+keys, changes the OS layout, writes personal statistics, or retunes the app.
+You can also run the Cargo command shown in the `calibrate` Makefile target.
+
+The tab-separated report keeps the development corpus (`corrections.tsv`) and
+independent evaluation corpus (`evaluation.tsv`) separate. Desired output labels
+remain authoritative: documented existing failures and baseline updates are not
+counted as successes. Do not tune against the independent evaluation corpus;
+use it to check a change chosen on development data, then add fresh held-out cases.
+These are synthetic regression examples, not representative typing samples.
+
+Each experiment changes one required-lead family: English spelling, Hebrew
+spelling, bilingual competition, or joint intent. Scales 0.50, 0.75, and 1.25
+multiply that family's current score gap (50% lower, 25% lower, 25% higher).
+Spelling families include both candidate separation and keep-original separation.
+Their normalized evidence uses the experimental gap too, so downstream joint
+ranking evaluates the same experimental policy. Search budgets, candidate windows,
+dictionary protections, preference gates, and all other thresholds stay fixed.
+The report reruns the pipeline; it does not infer acceptance from saved margins.
+No-candidate and preference rejections are counted but not relaxed.
+
+Every experiment runs with and without phrase context, split by **input layout**
+English/Hebrew and combined. Language history remains enabled in both modes.
+Named sequences retain each replay's actual visible outputs, so changed earlier
+corrections can affect later decisions. Context resets at sequence and application
+mode boundaries, matching the existing corpus tests. Isolated rows have no phrase
+history. This models successful application of each proposed correction; live
+injection failures, undo behavior, and manual correction are outside its scope.
+
+Report rows:
+
+- `summary`: corpus, context, threshold family, scale, input layout, correct fixes,
+  unwanted changes to already-correct text, wrong replacements of typos, missed
+  fixes, correctly unchanged text, precision %, recall %, recovered fixes, newly
+  introduced false corrections, and lost previously correct outcomes.
+- `abstention`: corpus, context, family, scale, layout, reason, count.
+  `untagged_unchanged` includes protected/valid text and decisions without an
+  abstention tag; it is not evidence of a threshold failure.
+- `change`: corpus, context, family, scale, source line, original, desired,
+  baseline output, experimental output, and baseline abstention reason.
+  Text is debug-escaped. Only checked-in synthetic text appears here.
+
+Precision is correct fixes divided by all applied text changes. Recall is correct
+fixes divided by all cases needing a change, including wrong replacements.
+Undefined ratios print `n/a`. A recovered fix was unchanged at baseline and now
+matches its label. An introduced false correction was not a false correction at
+baseline. `lost` counts baseline-correct outcomes that become incorrect, including
+new abstentions. Counts are paired within the same corpus and context mode.
+Inspect changed cases as well as totals: moving one wrong replacement to another
+is still an error even though it does not increase the introduced count.
+
+Use the report to propose a deliberate, reviewed threshold change. The aggregate
+`abstains.txt` counters contain no labels and are not calibration training data.

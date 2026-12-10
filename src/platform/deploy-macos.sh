@@ -7,13 +7,7 @@
 # and assets/recast.icns. This script builds it and puts the result where macOS
 # expects to find it.
 #
-# The tccutil reset at the end is the part that is easy to leave out and then
-# spend an afternoon on. macOS keys Input Monitoring and Accessibility grants to
-# the bundle's code signature, not to its path: replace the executable inside a
-# bundle that already has them and TCC keeps saying yes while quietly handing
-# the app nothing. No keystrokes arrive, nothing is logged, and the permission
-# checkbox is still ticked. Resetting forces the prompt to come back, which is
-# the only way to re-grant against the new signature.
+# The tccutil reset lets users grant Accessibility to the newly signed bundle.
 #
 # Run it from anywhere; paths are resolved from the script's own location.
 
@@ -33,9 +27,15 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     exit 1
 fi
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+REPO_ROOT="$(CDPATH= cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SRC_BUNDLE="$REPO_ROOT/target/bundle/$APP_NAME"
-BINARY="$REPO_ROOT/target/release/recast"
+DEST_BUNDLE="$INSTALL_DIR/$APP_NAME"
+DEST_EXECUTABLE="$DEST_BUNDLE/Contents/MacOS/recast"
+
+if [[ -e "$DEST_EXECUTABLE" ]] && ! command -v lsof >/dev/null; then
+    echo "Cannot check for running ReCast. lsof must be available to upgrade $DEST_BUNDLE." >&2
+    exit 1
+fi
 
 # ─── 2. Build the bundle ─────────────────────────────────────────────────────
 # `make bundle` builds the release binary and assembles the whole .app around
@@ -43,11 +43,6 @@ BINARY="$REPO_ROOT/target/release/recast"
 # anything, because since the binaries were untracked it usually does not.
 echo "==> Building (release) and assembling the bundle"
 make -C "$REPO_ROOT" bundle
-
-if [[ ! -x "$BINARY" ]]; then
-    echo "Build reported success but $BINARY is not there." >&2
-    exit 1
-fi
 
 # ─── 3. Install the bundle ───────────────────────────────────────────────────
 # /Applications is group-writable by admins on most machines but not all, so
@@ -59,51 +54,91 @@ if [[ ! -w "$INSTALL_DIR" ]]; then
     SUDO="sudo"
 fi
 
-# A running copy holds its own executable open, and TCC keeps bookkeeping for a
-# live process. Stop it before the files move under it. `quit` first because
-# ReCast is an LSUIElement with no window to close politely otherwise; the
-# pkill is for the case where it is wedged or was never registered.
-if pgrep -f "$INSTALL_DIR/$APP_NAME" >/dev/null 2>&1; then
+# Stage on the destination volume so copy or signature failures leave the
+# installed app intact. Keep the previous bundle until the move succeeds.
+STAGING="$($SUDO mktemp -d "$INSTALL_DIR/.recast-install.XXXXXXXX")"
+STAGED_BUNDLE="$STAGING/$APP_NAME"
+PREVIOUS_BUNDLE="$STAGING/previous.app"
+cleanup() {
+    if $SUDO test -e "$PREVIOUS_BUNDLE" || $SUDO test -L "$PREVIOUS_BUNDLE"; then
+        if [[ ! -e "$DEST_BUNDLE" && ! -L "$DEST_BUNDLE" ]]; then
+            if ! $SUDO mv "$PREVIOUS_BUNDLE" "$DEST_BUNDLE"; then
+                echo "Could not restore the previous bundle from $PREVIOUS_BUNDLE." >&2
+                return
+            fi
+        fi
+    fi
+    $SUDO rm -rf "$STAGING"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+$SUDO ditto "$SRC_BUNDLE" "$STAGED_BUNDLE"
+# A source archive can carry quarantine onto the locally built bundle.
+$SUDO xattr -dr com.apple.quarantine "$STAGED_BUNDLE" 2>/dev/null || true
+$SUDO test -x "$STAGED_BUNDLE/Contents/MacOS/recast"
+$SUDO codesign --verify --deep --strict "$STAGED_BUNDLE"
+
+# TCC tracks the live process, so confirm the installed copy has exited before
+# replacing its bundle. Match the executable file even for relative launches.
+installed_processes() {
+    [[ -e "$DEST_EXECUTABLE" ]] || return 0
+    local listing status=0
+    local pid_list=$'^[1-9][0-9]*(\n[1-9][0-9]*)*$'
+    listing=$(lsof -nPt -a -d txt "$@" -- "$DEST_EXECUTABLE" 2>&1) || status=$?
+    # lsof exits 1 for both an empty result and an inspection error.
+    if [[ $status -eq 1 && -z "$listing" ]]; then
+        return 0
+    fi
+    if [[ $status -ne 0 || ! $listing =~ $pid_list ]]; then
+        echo "Cannot check for running ReCast with lsof (exit $status)." >&2
+        if [[ -n "$listing" ]]; then
+            printf '%s\n' "$listing" >&2
+        fi
+        return 1
+    fi
+    printf '%s\n' "$listing"
+}
+pids=$(installed_processes)
+if [[ -n "$pids" ]]; then
     echo "==> Stopping the running ReCast"
-    osascript -e 'quit app "ReCast"' >/dev/null 2>&1 || true
+    osascript -e 'on run argv' -e 'with timeout of 2 seconds' \
+        -e 'tell application (item 1 of argv) to quit' \
+        -e 'end timeout' -e 'end run' "$DEST_BUNDLE" >/dev/null 2>&1 || true
     sleep 1
-    pkill -f "$INSTALL_DIR/$APP_NAME" >/dev/null 2>&1 || true
+    pids=$(installed_processes)
+    if [[ -n "$pids" ]]; then
+        while IFS= read -r pid; do
+            still_running=$(installed_processes -p "$pid")
+            if [[ -n "$still_running" ]]; then
+                kill "$pid" 2>/dev/null || true
+            fi
+        done <<< "$pids"
+        sleep 1
+    fi
+    pids=$(installed_processes)
+    if [[ -n "$pids" ]]; then
+        echo "ReCast is still running. Quit $DEST_BUNDLE before retrying." >&2
+        exit 1
+    fi
 fi
 
-# Remove before copying rather than copying over the top: ditto merges, so a
-# file dropped from the bundle between versions would live on in the installed
-# copy forever.
-echo "==> Installing to $INSTALL_DIR/$APP_NAME"
-$SUDO rm -rf "${INSTALL_DIR:?}/$APP_NAME"
-$SUDO ditto "$SRC_BUNDLE" "$INSTALL_DIR/$APP_NAME"
-
-# ─── 3a. Clear quarantine, confirm the signature ─────────────────────────────
-# A locally built bundle is not normally quarantined, but the ingredients can
-# be: unpack the repository from a downloaded .zip and every file in it —
-# assets/recast.icns included — carries com.apple.quarantine, which then rides
-# into the bundle on the copy. Gatekeeper judges the bundle by the flag, and an
-# app it will not vouch for is reported as "damaged", not as unsigned. Stripping
-# the flag from a bundle we just built ourselves costs nothing and removes the
-# whole class of failure.
-$SUDO xattr -dr com.apple.quarantine "$INSTALL_DIR/$APP_NAME" 2>/dev/null || true
-
-# The signature is what makes this bundle survive a trip to another machine, so
-# a broken one is worth hearing about here rather than over there.
-if ! codesign --verify --strict "$INSTALL_DIR/$APP_NAME" 2>/dev/null; then
-    echo "    warning: the installed bundle has no valid signature." >&2
-    echo "    It will run here but report itself damaged if you copy it elsewhere." >&2
-    echo "    Re-run 'make bundle' to sign it." >&2
+echo "==> Installing to $DEST_BUNDLE"
+if [[ -e "$DEST_BUNDLE" || -L "$DEST_BUNDLE" ]]; then
+    $SUDO mv "$DEST_BUNDLE" "$PREVIOUS_BUNDLE"
 fi
+$SUDO mv "$STAGED_BUNDLE" "$DEST_BUNDLE"
 
 # ─── 4. Reset the privacy grants ─────────────────────────────────────────────
 # Non-fatal: tccutil exits non-zero when the bundle id has no records yet, which
 # is exactly the state a first install is in and is not a problem.
 echo "==> Resetting privacy permissions for $BUNDLE_ID"
-if ! tccutil reset All "$BUNDLE_ID"; then
+if ! tccutil reset Accessibility "$BUNDLE_ID"; then
     echo "    (nothing to reset — first install, or the id was never registered)"
 fi
 
 echo
-echo "Installed: $INSTALL_DIR/$APP_NAME"
+echo "Installed: $DEST_BUNDLE"
 echo "Launch ReCast and follow setup to grant Accessibility access and enable"
 echo "English and Hebrew keyboards. Quit and reopen if permission changes require it."

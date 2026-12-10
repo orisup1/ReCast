@@ -73,8 +73,11 @@
 
 pub(crate) mod hebrew;
 mod lexicon;
+mod morphology;
+pub(crate) use lexicon::{apostrophe_form_rank, reviewed_repair};
 mod rules;
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use rules::{rules_by_last_byte, LOOKBACK, RULES};
@@ -83,6 +86,7 @@ use rules::{COST_HOMOPHONE, COST_SPELLING, MAX_RULE_LEN};
 
 use crate::config::Config;
 use crate::dictionary::{Dict, Freq};
+use crate::types::Abstain;
 
 /// Longest word we try to correct. Beyond this a "word" is almost certainly a
 /// URL fragment, a path or an identifier, and scanning for a correction gets
@@ -239,6 +243,39 @@ fn typo_discount(typed: &str, corrected: &str, counts: [u64; 3]) -> f32 {
     class_discount(typo_class(typed, corrected), counts)
 }
 
+// A single letter slip in a known negative contraction can otherwise leave
+// only the corpus fragment ("wouldn") within reach of the ordinary search.
+fn negative_contraction_with_slip(word: &str) -> Option<(&'static str, u32)> {
+    if !word.ends_with("nt") && !word.ends_with("tn") {
+        return None;
+    }
+    let mut repairs = lexicon::CONTRACTIONS
+        .iter()
+        .filter_map(|&(folded, target)| {
+            if !target.ends_with("n't") {
+                return None;
+            }
+            let cost = match typo_class(word, folded) {
+                Some(0) => COST_TRANSPOSE,
+                Some(2) if word.ends_with("nt") => {
+                    let before_vowel = word
+                        .bytes()
+                        .zip(folded.bytes())
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    if before_vowel < 2 || !b"aeiou".contains(&folded.as_bytes()[before_vowel]) {
+                        return None;
+                    }
+                    COST_EDIT
+                }
+                _ => return None,
+            };
+            Some((folded, cost))
+        });
+    let repair = repairs.next()?;
+    repairs.next().is_none().then_some(repair)
+}
+
 fn class_discount(class: Option<usize>, counts: [u64; 3]) -> f32 {
     class.map_or(0.0, |class| {
         if counts[class] < 2 {
@@ -259,28 +296,43 @@ pub(crate) fn suggestions(
     context: Option<&crate::complete::PhraseContext>,
 ) -> Vec<String> {
     let cfg = Config::global();
+    suggestions_with(word, dict, freq, context, &cfg)
+}
+
+fn suggestions_with(
+    word: &str,
+    dict: Dict,
+    freq: Freq,
+    context: Option<&crate::complete::PhraseContext>,
+    cfg: &Config,
+) -> Vec<String> {
     if !cfg.spell_enabled || word.len() > MAX_LEN || dict.contains(word) {
         return Vec::new();
     }
-    if let Some((stem, suffix)) = crate::dictionary::english_form(word) {
-        return suggestions(stem, dict, freq, context)
-            .into_iter()
-            .map(|stem| format!("{stem}{suffix}"))
-            .filter(|form| crate::dictionary::english_form_rank(form, dict, freq).is_some())
-            .collect();
-    }
+    let (word, suffix) = if let Some((stem, suffix)) = crate::dictionary::english_form(word) {
+        if dict.contains(stem) {
+            return Vec::new();
+        }
+        (stem, Some(suffix))
+    } else {
+        (word, None)
+    };
     let Some(budget) = budget_for(word, cfg.spell_min_len, cfg.spell_max_dist) else {
         return Vec::new();
     };
     let mut search = Search::new(word, budget, cfg.spell_max_rank.min(20_000));
     search.offers = Some(Vec::new());
     search.context = context;
+    search.completion_suffix = suffix.map(|suffix| (suffix, freq, cfg.spell_max_rank));
     search.run(word, dict, freq);
     search
         .offers
         .unwrap_or_default()
         .into_iter()
-        .map(|(_, _, word)| word)
+        .map(|(_, _, mut word)| {
+            word.push_str(suffix.unwrap_or_default());
+            word
+        })
         .collect()
 }
 
@@ -293,31 +345,99 @@ pub(crate) fn correction_suggestions(
     freq: Freq,
     context: Option<&crate::complete::PhraseContext>,
 ) -> Vec<String> {
-    if word.len() > MAX_LEN {
+    if word.len() > crate::types::MAX_WORD_KEYS {
         return Vec::new();
+    }
+    if let Some((target, _)) = lexicon::misplaced_apostrophe(word, dict, freq) {
+        return vec![target.to_owned()];
     }
     if let Some((stem, suffix)) = crate::dictionary::english_form(word) {
         return correction_suggestions(stem, dict, freq, context)
             .into_iter()
             .map(|stem| format!("{stem}{suffix}"))
-            .filter(|form| crate::dictionary::english_form_rank(form, dict, freq).is_some())
+            .filter(|form| {
+                form.len() <= crate::types::MAX_WORD_KEYS
+                    && (lexicon::apostrophe_form_rank(form, dict, freq).is_some()
+                        || (suffix == "'s"
+                            && form
+                                .strip_suffix(suffix)
+                                .is_some_and(|stem| dict.contains(stem))))
+            })
             .collect();
     }
-    if !eligible(word, 2) {
+    if !manual_eligible(word, 2) {
         return Vec::new();
     }
     let budget = if word.len() < DIST2_MIN_LEN { 2 } else { 3 } * COST_EDIT;
-    let mut search = Search::new(word, budget, 50_000);
+    let mut search = Search::new(word, budget, u32::MAX);
     search.offers = Some(Vec::new());
     search.manual = true;
     search.context = context;
     freq.for_each_with_prefix("", |candidate, rank| search.consider(candidate, rank, dict));
+    // A dictionary-only single slip needs no corpus rank. Generate its small
+    // edit ring instead of aligning against hundreds of thousands of entries.
+    let mut consider = |bytes: &[u8]| {
+        let candidate = std::str::from_utf8(bytes).expect("ASCII spelling candidate");
+        if dict.contains(candidate) {
+            search.consider(candidate, freq.rank(candidate).unwrap_or(100_000), dict);
+        }
+    };
+    let mut edited = word.as_bytes().to_vec();
+    for index in 0..word.len() {
+        let original = edited.remove(index);
+        consider(&edited);
+        edited.insert(index, original);
+        for letter in b'a'..=b'z' {
+            edited[index] = letter;
+            consider(&edited);
+        }
+        edited[index] = original;
+        if index + 1 < edited.len() {
+            edited.swap(index, index + 1);
+            consider(&edited);
+            edited.swap(index, index + 1);
+        }
+    }
+    for index in 0..=word.len() {
+        for letter in b'a'..=b'z' {
+            edited.insert(index, letter);
+            consider(&edited);
+            edited.remove(index);
+        }
+    }
+    // Longer dictionary-only repairs keep a narrow intact opening.
+    if word.len() >= DIST2_MIN_LEN {
+        dict.for_each_with_prefix(&word[..2], |candidate| {
+            if manual_eligible(candidate, 1) {
+                search.consider(candidate, freq.rank(candidate).unwrap_or(100_000), dict);
+            }
+        });
+    }
     search.consider_derivatives(word, dict, freq);
-    search
-        .offers
-        .unwrap_or_default()
+    let mut offers = search.offers.unwrap_or_default();
+    offers.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    let preferred = lexicon::missing_apostrophe(word, dict, freq)
+        .or_else(|| {
+            let (folded, _) = negative_contraction_with_slip(word)?;
+            lexicon::missing_apostrophe(folded, dict, freq)
+        })
+        .map(|(target, _)| target);
+    preferred
         .into_iter()
-        .map(|(_, _, word)| word)
+        .map(str::to_owned)
+        .chain(
+            offers
+                .into_iter()
+                .map(|(_, _, word)| {
+                    lexicon::missing_apostrophe(&word, dict, freq)
+                        .map_or(word, |(target, _)| target.to_owned())
+                })
+                .filter(|word| preferred != Some(word.as_str())),
+        )
         .collect()
 }
 
@@ -338,6 +458,9 @@ pub(crate) struct Assessment {
     /// Minimum lead over keeping the original and the next candidate, in
     /// shared policy units: four means this language's acceptance threshold.
     pub lead: f32,
+    /// Why this assessment left the text unchanged, if it got close enough to
+    /// matter. Only a tag and score margin; never the word itself.
+    pub(crate) abstain: Option<Abstain>,
 }
 
 impl Assessment {
@@ -347,6 +470,7 @@ impl Assessment {
             details: reason.into(),
             best: None,
             lead: 0.0,
+            abstain: None,
         }
     }
 }
@@ -510,22 +634,27 @@ fn assess_with_visible_context(
         let mut assessment = assess_with_visible_context(
             stem, visible, en_dict, en_freq, min_len, max_rank, max_dist, context,
         );
+        let stem_accepted = assessment.correction.is_some();
         assessment.correction = assessment.correction.and_then(|corrected| {
             let form = format!("{corrected}{suffix}");
-            crate::dictionary::english_form_rank(&form, en_dict, en_freq)
+            lexicon::apostrophe_form_rank(&form, en_dict, en_freq)
                 .filter(|rank| *rank <= max_rank)
                 .map(|_| form)
         });
         assessment.best = assessment.best.and_then(|mut best| {
             let form = format!("{}{suffix}", best.text);
-            crate::dictionary::english_form_rank(&form, en_dict, en_freq)
+            lexicon::apostrophe_form_rank(&form, en_dict, en_freq)
                 .filter(|rank| *rank <= max_rank)
                 .map(|_| {
                     best.text = form;
                     best
                 })
         });
-        assessment.details.push_str("\nPreserved the apostrophe suffix and required dictionary and frequency evidence for the resulting form.");
+        assessment.details.push_str(if stem_accepted && assessment.correction.is_none() {
+            "\nThe corrected stem passed, but the complete apostrophe form failed the dictionary or frequency-rank gate."
+        } else {
+            "\nPreserved the apostrophe suffix and required dictionary and frequency evidence for the resulting form."
+        });
         return assessment;
     }
     let min_len = if min_len <= crate::config::DEFAULT_SPELL_MIN_LEN
@@ -535,6 +664,37 @@ fn assess_with_visible_context(
     } else {
         min_len
     };
+    let has_apostrophe = word.contains('\'');
+    let letters = word.len() - usize::from(has_apostrophe);
+    if max_dist > 0 && letters >= min_len && word.len() <= MAX_LEN {
+        let (repair, cost, reason) = if has_apostrophe {
+            (
+                lexicon::misplaced_apostrophe(word, en_dict, en_freq),
+                COST_TRANSPOSE,
+                "Moved the misplaced apostrophe",
+            )
+        } else {
+            (
+                lexicon::missing_apostrophe(word, en_dict, en_freq),
+                COST_EDIT,
+                "Restored the missing apostrophe",
+            )
+        };
+        if let Some((target, rank)) = repair.filter(|(_, rank)| *rank <= max_rank) {
+            return Assessment {
+                correction: Some(target.into()),
+                details: format!("{reason} in {target} (frequency rank {rank})."),
+                best: Some(Candidate {
+                    text: target.into(),
+                    score: score(cost, rank, target),
+                    cost,
+                    rank,
+                }),
+                lead: 16.0,
+                abstain: None,
+            };
+        }
+    }
     let Some(mut budget) = budget_for(word, min_len, max_dist) else {
         return Assessment::unchanged(if max_dist == 0 {
             "English spelling is disabled by the edit-distance limit."
@@ -579,6 +739,7 @@ fn assess_with_visible_context(
                     details: format!("Reviewed misspelling: {word} / {target}; dictionary membership does not confer spelling trust.\n  {target}: score {:.2}, edit cost {}, frequency rank {}.\nThe reviewed repair passed the configured length, edit, dictionary, and rank gates.", candidate.score, candidate.cost, candidate.rank),
                     best: Some(candidate),
                     lead: 16.0,
+                    abstain: None,
                 },
                 None => Assessment::unchanged("The reviewed spelling repair failed the configured edit, dictionary, or frequency-rank gate."),
             };
@@ -588,9 +749,6 @@ fn assess_with_visible_context(
             max_rank = max_rank.min(1_000);
         }
         lexicon::Trust::Unknown => {}
-    }
-    if word.len() < DIST3_MIN_LEN {
-        max_rank = max_rank.min(20_000);
     }
     // Not in the dictionary, but common enough in the corpus that people
     // clearly type it on purpose: names and internet spellings ("sami", "ori",
@@ -608,6 +766,26 @@ fn assess_with_visible_context(
         );
     }
 
+    if let Some((folded, cost)) = negative_contraction_with_slip(word) {
+        if let Some((target, rank)) = lexicon::missing_apostrophe(folded, en_dict, en_freq) {
+            if max_dist < 2 || cost > budget || rank > max_rank {
+                return Assessment::unchanged(
+                    "The contraction repair exceeds the configured spelling limits.",
+                );
+            }
+            return Assessment {
+                correction: Some(target.to_owned()),
+                details: format!("Repaired a letter slip and restored its apostrophe: {target} (frequency rank {rank})."),
+                best: Some(Candidate { text: target.to_owned(), score: score(cost, rank, target), cost, rank }),
+                lead: 16.0,
+                abstain: None,
+            };
+        }
+    }
+
+    if word.len() < DIST3_MIN_LEN {
+        max_rank = max_rank.min(20_000);
+    }
     let mut search = Search::new(word, budget, max_rank);
     search.context = context;
     search.run(word, en_dict, en_freq);
@@ -626,14 +804,20 @@ fn assess_with_visible_context(
     }
 
     let Some((best_score, cost, rank, fixed)) = search.best else {
-        return Assessment::unchanged(&format!(
+        let mut assessment = Assessment::unchanged(&format!(
             "No candidate passed the spelling gates (weighted edit budget {budget}, maximum frequency rank {max_rank}; speculative edits use tighter rank limits)."
         ));
+        assessment.abstain = Some(Abstain {
+            tag: "english_no_candidate",
+            lead: None,
+        });
+        return assessment;
     };
+    let minimum_gap = crate::intent::threshold("english", MIN_SCORE_GAP);
     let clear_gap = search
         .runner_up
         .as_ref()
-        .is_none_or(|(second, ..)| second - best_score >= MIN_SCORE_GAP);
+        .is_none_or(|(second, ..)| second - best_score >= minimum_gap);
     let phrase_evidence = search
         .context
         .is_some_and(|context| context.boost(&fixed) >= 2.0);
@@ -645,8 +829,8 @@ fn assess_with_visible_context(
     if let Some((second, ..)) = &search.runner_up {
         scores.push(*second);
     }
-    let confident = crate::intent::select(&scores, MIN_SCORE_GAP) == Some(1);
-    let lead = crate::intent::normalized_lead(&scores, 1, MIN_SCORE_GAP);
+    let confident = crate::intent::select(&scores, minimum_gap) == Some(1);
+    let lead = crate::intent::normalized_lead(&scores, 1, minimum_gap);
     let rank_evidence = if en_freq.rank(&fixed).is_some() {
         "frequency rank"
     } else {
@@ -662,24 +846,35 @@ fn assess_with_visible_context(
             "inferred rank from a dictionary stem"
         };
         details.push_str(&format!(
-            "\nOther evaluated candidate: {word}: score {second:.2}, edit cost {second_cost}, {rank_evidence} {second_rank}\nScore gap: {:.2}; required minimum: {MIN_SCORE_GAP:.2}.", second - best_score
+            "\nOther evaluated candidate: {word}: score {second:.2}, edit cost {second_cost}, {rank_evidence} {second_rank}\nScore gap: {:.2}; required minimum: {minimum_gap:.2}.", second - best_score
         ));
     } else {
         details.push_str("\nNo competing candidate was found within the confidence window.");
     }
     details.push_str(&context_details);
     details.push_str(&format!(
-        "\nKeep original: score {keep_score:.2} ({keep_reason}); replacement lead {:.2}; required minimum: {MIN_SCORE_GAP:.2}.", keep_score - best_score
+        "\nKeep original: score {keep_score:.2} ({keep_reason}); replacement lead {:.2}; required minimum: {minimum_gap:.2}.", keep_score - best_score
     ));
+    // The spelling search ranks the letters. Restoring punctuation in a
+    // reviewed contraction is a separate change to that winning spelling.
+    let contraction = lexicon::missing_apostrophe(&fixed, en_dict, en_freq);
+    let fits_contraction = contraction.is_none() || (max_dist >= 2 && cost <= COST_EDIT);
     details.push_str(if confident {
-        "\nAccepted the best spelling candidate."
+        if !fits_contraction {
+            "\nThe spelling plus missing apostrophe exceeds the contraction edit limit."
+        } else if contraction.is_some() {
+            "\nAccepted the best spelling candidate and restored its apostrophe."
+        } else {
+            "\nAccepted the best spelling candidate."
+        }
     } else if !clear_gap {
         "\nLeft unchanged: the leading candidates are too close in score."
     } else {
         "\nLeft unchanged: the spelling candidate did not overcome keeping the original token."
     });
+    let fixed = contraction.map_or(fixed, |(target, _)| target.to_owned());
     Assessment {
-        correction: confident.then(|| fixed.clone()),
+        correction: (confident && fits_contraction).then(|| fixed.clone()),
         details,
         best: Some(Candidate {
             text: fixed,
@@ -688,6 +883,14 @@ fn assess_with_visible_context(
             rank,
         }),
         lead,
+        abstain: (!confident).then_some(Abstain {
+            tag: if clear_gap {
+                "english_keep_original"
+            } else {
+                "english_candidate_gap"
+            },
+            lead: Some(lead),
+        }),
     }
 }
 
@@ -712,6 +915,9 @@ struct Search<'a> {
     best: Option<(f32, u32, u32, String)>,
     runner_up: Option<(f32, u32, u32, String)>,
     offers: Option<Vec<(f32, u32, String)>>,
+    /// Check the complete apostrophe form before it can take a suggestion slot.
+    completion_suffix: Option<(&'a str, Freq, u32)>,
+    manual_offers: HashSet<String>,
     /// Only the dedicated correction gesture bypasses automatic rank gates.
     manual: bool,
     context: Option<&'a crate::complete::PhraseContext>,
@@ -729,6 +935,8 @@ impl<'a> Search<'a> {
             best: None,
             runner_up: None,
             offers: None,
+            completion_suffix: None,
+            manual_offers: HashSet::new(),
             manual: false,
             context: None,
             typo_counts: crate::personal::typo_counts(),
@@ -755,12 +963,12 @@ impl<'a> Search<'a> {
     /// sample. Search only doubled letters and transpositions, using ranked
     /// stems as weaker evidence, before accepting a distant unrelated word.
     fn consider_derivatives(&mut self, word: &str, dict: Dict, freq: Freq) {
-        if word.len() < 8 {
+        if word.len() + 1 < morphology::MIN_DERIVED_WORD_LEN {
             return;
         }
         let mut consider = |bytes: &[u8]| {
             let candidate = std::str::from_utf8(bytes).expect("ASCII spelling candidate");
-            if let Some(rank) = lexicon::derived_rank(candidate, dict, freq) {
+            if let Some(rank) = morphology::english_derived_rank(candidate, dict, freq) {
                 self.consider(candidate, rank, dict);
             }
         };
@@ -807,11 +1015,13 @@ impl<'a> Search<'a> {
         // Cheap gates first: the whole point of scanning the list is that almost
         // every entry is thrown out before the matrix is touched.
         let cb = cand.as_bytes();
-        if self
-            .offers
-            .as_ref()
-            .is_some_and(|offers| offers.iter().any(|(_, _, word)| word == cand))
-        {
+        if if self.manual {
+            self.manual_offers.contains(cand)
+        } else {
+            self.offers
+                .as_ref()
+                .is_some_and(|offers| offers.iter().any(|(_, _, word)| word == cand))
+        } {
             return;
         }
         if self
@@ -824,7 +1034,7 @@ impl<'a> Search<'a> {
         if rank > self.max_rank || lexicon::reviewed_misspelling(cand).is_some() {
             return;
         }
-        if self.manual && (!eligible(cand, 1) || !en_dict.contains(cand)) {
+        if self.manual && !manual_eligible(cand, 1) {
             return;
         }
         // Keep candidates close enough to the winner to establish ambiguity,
@@ -851,18 +1061,38 @@ impl<'a> Search<'a> {
             return;
         }
         let candidate = score(cost, rank, cand) - self.discount(cand);
+        if lexicon::contraction_fragment(cand) {
+            // A strong fragment can expose an ambiguous typo without being a
+            // valid replacement or an option shown to the user.
+            if self.offers.is_none() && en_dict.contains(cand) {
+                self.consider_runner_up((candidate, cost, rank, cand.to_owned()));
+            }
+            return;
+        }
         if lexicon::reviewed_repair(cand, en_dict).is_some() {
             return;
         }
         if let Some(offers) = &mut self.offers {
-            if en_dict.contains(cand) {
+            if en_dict.contains(cand)
+                && self
+                    .completion_suffix
+                    .is_none_or(|(suffix, freq, max_rank)| {
+                        lexicon::apostrophe_form_rank(&format!("{cand}{suffix}"), en_dict, freq)
+                            .is_some_and(|rank| rank <= max_rank)
+                    })
+            {
                 offers.push((candidate, rank, cand.to_owned()));
-                offers.sort_by(|a, b| {
-                    a.0.total_cmp(&b.0)
-                        .then_with(|| a.1.cmp(&b.1))
-                        .then_with(|| a.2.cmp(&b.2))
-                });
-                offers.truncate(crate::complete::MAX_CANDIDATES);
+                if self.manual {
+                    // Full correction pages can contain hundreds of offers.
+                    self.manual_offers.insert(cand.to_owned());
+                } else {
+                    offers.sort_by(|a, b| {
+                        a.0.total_cmp(&b.0)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| a.2.cmp(&b.2))
+                    });
+                    offers.truncate(crate::complete::MAX_CANDIDATES);
+                }
             }
             return;
         }
@@ -1106,6 +1336,14 @@ fn eligible(word: &str, min_len: usize) -> bool {
     !word.is_empty()
         && word.len() >= min_len
         && word.len() <= MAX_LEN
+        && word.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// Requested corrections can use the entire tracked word, with the same edit budget.
+fn manual_eligible(word: &str, min_len: usize) -> bool {
+    !word.is_empty()
+        && word.len() >= min_len
+        && word.len() <= crate::types::MAX_WORD_KEYS
         && word.bytes().all(|b| b.is_ascii_lowercase())
 }
 
@@ -1625,6 +1863,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn explicit_spelling_reaches_long_words_without_relaxing_automatic_limits() {
+        let target = "electroencephalographically";
+        let d = Dict::of(&[target]);
+        let typed = target.replacen("graph", "garph", 1);
+        assert!(correction_suggestions(&typed, d, Freq::EMPTY, None).contains(&target.to_owned()));
+        assert_eq!(correct_with(&typed, d, Freq::EMPTY, 4, 50_000, 3), None);
+        let target = "a".repeat(crate::types::MAX_WORD_KEYS);
+        let d = Dict::of(&[&target]);
+        let typed = format!("{}b", &target[..target.len() - 1]);
+        assert!(correction_suggestions(&typed, d, Freq::EMPTY, None).contains(&target));
+        assert!(correction_suggestions(&format!("{typed}b"), d, Freq::EMPTY, None).is_empty());
+    }
+
+    #[test]
+    fn explicit_correction_reaches_unranked_words_and_all_pages() {
+        let d = Dict::of(&[
+            "cat",
+            "bat",
+            "hat",
+            "mat",
+            "pat",
+            "rat",
+            "sat",
+            "vat",
+            "quizzical",
+        ]);
+        let offers = correction_suggestions("zat", d, Freq::EMPTY, None);
+        for expected in ["cat", "bat", "hat", "mat", "pat", "rat", "sat", "vat"] {
+            assert!(
+                offers.iter().any(|word| word == expected),
+                "{expected}: {offers:?}"
+            );
+        }
+        for typed in [
+            "quizzicla",
+            "quizzicall",
+            "quizzicl",
+            "quizzicxl",
+            "quizzicla's",
+        ] {
+            let expected = if typed.ends_with("'s") {
+                "quizzical's"
+            } else {
+                "quizzical"
+            };
+            assert!(
+                correction_suggestions(typed, d, Freq::EMPTY, None)
+                    .iter()
+                    .any(|word| word == expected),
+                "{typed}"
+            );
+            assert_eq!(correct_with(typed, d, Freq::EMPTY, 4, 50_000, 3), None);
+        }
+    }
+
+    #[test]
     fn zero_minimum_length_still_rejects_an_empty_word() {
         assert_eq!(
             correct_with("", Dict::new("hello"), Freq::new("hello\t0"), 0, 100, 3),
@@ -1703,6 +1997,77 @@ mod tests {
             None,
             "a rare valid word is not a reviewed nonword"
         );
+    }
+
+    #[test]
+    fn spelling_a_contraction_preserves_its_apostrophe_and_edit_limit() {
+        let dict = Dict::of(&["did", "didnt"]);
+        let freq = Freq::of(&[("did", 100), ("didnt", 1_000)]);
+        assert_eq!(
+            correct_with("dindt", dict, freq, 4, 50_000, 2).as_deref(),
+            Some("didn't")
+        );
+        assert_eq!(correct_with("dindt", dict, freq, 4, 50_000, 1), None);
+        assert_eq!(
+            correct_with("didnt", dict, freq, 4, 50_000, 1).as_deref(),
+            Some("didn't")
+        );
+        let offers = correction_suggestions("dindt", dict, freq, None);
+        assert!(offers.iter().any(|offer| offer == "didn't"));
+        assert!(!offers.iter().any(|offer| offer == "didnt"));
+    }
+
+    #[test]
+    fn misplaced_apostrophes_require_ranked_contractions_and_one_edit() {
+        let dict = Dict::of(&["did", "didnt", "cant", "wont"]);
+        let freq = Freq::of(&[("didnt", 100), ("cant", 120), ("wont", 140)]);
+        let typed = "did'nt";
+        assert_eq!(
+            correct_with(typed, dict, freq, 4, 100, 1).as_deref(),
+            Some("didn't")
+        );
+        assert_eq!(correction_suggestions(typed, dict, freq, None), ["didn't"]);
+        for (minimum, rank, edits) in [(6, 100, 1), (4, 99, 1), (4, 100, 0)] {
+            assert_eq!(correct_with(typed, dict, freq, minimum, rank, edits), None);
+        }
+        for word in ["di'dnt", "did''nt", "didn't", "cant", "wont"] {
+            assert_eq!(correct_with(word, dict, freq, 4, 200, 1), None, "{word}");
+        }
+    }
+
+    #[test]
+    fn negative_contractions_use_reviewed_forms_instead_of_corpus_fragments() {
+        let dict = Dict::of(&["did", "didn", "have", "haven", "haunt", "would", "wouldn"]);
+        let freq = Freq::of(&[
+            ("didn", 104),
+            ("wouldn", 275),
+            ("haven", 304),
+            ("haunt", 8_652),
+            ("havent", 29_535),
+            ("wouldnt", 35_707),
+        ]);
+        for (typed, target) in [
+            ("didtn", "didn't"),
+            ("havnt", "haven't"),
+            ("wuoldnt", "wouldn't"),
+        ] {
+            assert_eq!(
+                correct_with(typed, dict, freq, 4, 50_000, 2).as_deref(),
+                Some(target)
+            );
+            assert_eq!(correct_with(typed, dict, freq, 4, 50_000, 1), None);
+            let offers = correction_suggestions(typed, dict, freq, None);
+            assert_eq!(offers.first().map(String::as_str), Some(target));
+            assert_eq!(
+                offers.iter().filter(|word| word.as_str() == target).count(),
+                1
+            );
+            assert!(!offers
+                .iter()
+                .any(|word| lexicon::contraction_fragment(word)));
+        }
+        assert_eq!(correct_with("wuoldnt", dict, freq, 4, 20_000, 2), None);
+        assert_eq!(correct_with("haven", dict, freq, 4, 50_000, 2), None);
     }
 
     #[test]
@@ -1842,7 +2207,7 @@ mod tests {
                 "{typed}: {offers:?}"
             );
             assert!(!offers.iter().any(|word| word == typed));
-            assert!(offers.len() <= crate::complete::MAX_CANDIDATES);
+            assert!(!offers.is_empty());
             assert_eq!(offers, correction_suggestions(typed, d, f, None));
             if typed == "hte" {
                 assert_eq!(fix(typed, d, f).as_deref(), Some("the"));
@@ -1908,6 +2273,71 @@ mod tests {
         ] {
             assert_eq!(fix(word, d, f), None, "{word}");
         }
+    }
+
+    #[test]
+    fn completion_spelling_checks_the_rank_of_the_whole_apostrophe_form() {
+        let d = crate::dictionary::en_dict();
+        let f = crate::dictionary::en_freq();
+        let mut config = Config {
+            spell_max_rank: 6_000,
+            ..Config::default()
+        };
+        let conservative = suggestions_with("recieve's", d, f, None, &config);
+        assert!(!conservative.iter().any(|word| word == "receive's"));
+        let rejected = assess_with("recieve's", d, f, 4, config.spell_max_rank, 1);
+        assert_eq!(rejected.correction, None);
+        assert!(rejected.details.contains("complete apostrophe form failed"));
+        config.spell_max_rank = 15_000;
+        let permissive = suggestions_with("recieve's", d, f, None, &config);
+        assert!(permissive.iter().any(|word| word == "receive's"));
+    }
+
+    #[test]
+    fn completion_checks_apostrophe_forms_before_limiting_offers() {
+        let d = dict(&["karap", "kafap", "kagap", "kayap", "kazap"]);
+        let f = freq(&[
+            ("karap", 1),
+            ("kafap", 2),
+            ("kagap", 3),
+            ("kayap", 4),
+            ("kazap", 300),
+            ("karaps", 10_000),
+            ("kafaps", 10_001),
+            ("kagaps", 10_002),
+            ("kayaps", 10_003),
+        ]);
+        let config = Config {
+            spell_max_rank: 1_000,
+            spell_max_dist: 1,
+            ..Config::default()
+        };
+        let stems = suggestions_with("katap", d, f, None, &config);
+        assert_eq!(stems.len(), crate::complete::MAX_CANDIDATES);
+        assert!(!stems.iter().any(|stem| stem == "kazap"));
+        assert_eq!(
+            suggestions_with("katap's", d, f, None, &config),
+            ["kazap's"]
+        );
+    }
+
+    #[test]
+    fn ranked_contraction_stem_can_repair_an_existing_apostrophe_form() {
+        let d = dict(&["could", "might", "should", "will", "would"]);
+        let f = freq(&[("could", 200), ("should", 100), ("would", 300)]);
+        let typed = "shuold've";
+        assert_eq!(
+            correct_with(typed, d, f, 4, 100, 1).as_deref(),
+            Some("should've")
+        );
+        assert!(correction_suggestions(typed, d, f, None)
+            .iter()
+            .any(|word| word == "should've"));
+        for (minimum, rank, edits) in [(7, 100, 1), (4, 99, 1), (4, 100, 0)] {
+            assert_eq!(correct_with(typed, d, f, minimum, rank, edits), None);
+        }
+        assert_eq!(fix("shuold'll", d, f), None);
+        assert_eq!(fix("should've", d, f), None);
     }
 
     #[test]
@@ -2857,6 +3287,8 @@ mod real_data {
     fn repairs_reviewed_misses_inflections_and_unranked_derivatives() {
         for (typed, intended) in [
             ("hte", "the"),
+            ("excercise", "exercise"),
+            ("conciousness", "consciousness"),
             ("cemetary", "cemetery"),
             ("committment", "commitment"),
             ("happend", "happened"),
@@ -2880,6 +3312,9 @@ mod real_data {
             ("langauges", "languages"),
             ("mispelling", "misspelling"),
             ("mispelled", "misspelled"),
+            ("disalow", "disallow"),
+            ("mispell", "misspell"),
+            ("acented", "accented"),
             ("unhelpfull", "unhelpful"),
             ("probeml", "problem"),
             ("ropblem", "problem"),

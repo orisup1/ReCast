@@ -41,6 +41,36 @@ it does not verify native drawing, privacy grants, focus, or display scaling.
 10. Navigate with Tab, Shift+Tab, Space, and arrow keys. Check VoiceOver/Narrator
    labels. Minimize and reopen each window from the tray. Closing a secondary
    window must leave correction running; closing the log must stop logging.
+11. On Windows, rapidly scroll Settings past partially clipped controls, tab to
+    offscreen fields, switch sections after scrolling, and resize repeatedly.
+    Cover and uncover the window. Vacated control areas must repaint with the
+    system form background; no stale text trails or duplicated controls remain.
+
+The Windows GDI regression test checks background erasure and movement of clipped
+and fully offscreen controls without taking focus:
+
+```powershell
+cargo test native_form_erases_stale_pixels_and_moves_offscreen_controls
+```
+
+## Upgrade and startup acceptance
+
+On each platform, start with v0.8.0 and disposable settings. Save a nondefault
+shortcut, an ignored word, and an abbreviation. Quit, replace the installed
+copy with the release candidate, and confirm those settings still work.
+Enable start at login, sign out and back in, and confirm one running listener.
+Disable start at login and confirm it stays off at the next login.
+
+On Linux and macOS, run `--status` from the portable download while the installed
+copy is running. Verify that it reports the installed process. On Linux,
+disconnect the last keyboard while leaving a mouse connected. Status should
+show keyboard capture unavailable and recover after reconnecting a keyboard.
+Start Linux ReCast separately with `--window` and `--gui`. From another terminal,
+run `recast --stop` and verify the interface closes and the listener exits.
+Check that the dashboard restores normal terminal input and display.
+With ReCast already running on Linux or Windows, run `recast --gui` with output
+redirected to a file. Verify that it reports the terminal requirement and that
+the original listener keeps running.
 
 ## Editing and replay acceptance
 
@@ -51,7 +81,7 @@ must never occur. Explicit conversion/completion/undo must remain available.
 
 Open `tests/native-editing.html` locally for a browser fixture with a textarea,
 rich-text chat, a second focus target, password and read-only probes. It provides
-seven scenarios and exports bounded event traces locally. Type physically:
+eight scenarios and exports bounded event traces locally. Type physically:
 JavaScript keyboard events do not exercise OS capture, and Windows ignores
 foreign injected keyboard events. An unchanged selection counts as unsupported,
 not a passing conversion test. Exported traces contain fixture text; use sample
@@ -117,7 +147,16 @@ read-only rejection. Run in a logged-in Windows desktop and keep it foreground:
 cargo test native_selection_round_trip -- --ignored --nocapture
 ```
 
-The existing Linux/Hyprland replay runner can exercise real evdev/uinput replay:
+The layout regression test opens a host that ignores layout requests and an
+embedded Edit control that accepts them. With English and Hebrew installed, it
+checks that layout reads and switches follow the focused control. Keep its window
+foreground until it closes:
+
+```powershell
+cargo test layout_switch_reaches_focused_control_instead_of_host -- --ignored --nocapture
+```
+
+The Linux/Hyprland replay runner exercises real capture and replacement delivery:
 
 ```sh
 python3 scripts/check_linux_replay.py --binary /path/to/candidate/recast \
@@ -129,12 +168,46 @@ binary afterward. Read its help and use a disposable desktop session. It is not 
 GNOME/KDE harness. macOS Carbon main-thread/worker access is checked separately by
 `cargo test --test macos_layout`; that test does not prove editing correctness.
 
-No new native Windows/Linux editing trials were executed during this implementation.
-Cross-target compilation, engine simulations, and fixture checks must not be
-reported as native acceptance or measured end-to-end typing latency.
+Linux Hyprland/GTK trials are recorded in `CORRECTION-UX.md` and `PERFORMANCE.md`.
+Other native desktops and Windows still require runtime checks. Cross-target
+compilation, engine simulations, and fixture checks must not be reported as
+native acceptance or measured end-to-end typing latency.
 
 ## Fluid correction regression checks
 
+- While a correction is pending, type a short sentence ending in `keyb ` so the
+  following text exceeds 32 characters. Completion and spelling alternatives must
+  still act on the latest word; double Ctrl converts that word when the older
+  undo has expired. Undo-only must remain a no-op. Repeat at exactly 32 and 33
+  following characters, with extra spaces and Hebrew. New typing, navigation,
+  Enter, secure input, exclusions, and a focus change must not revive an old word.
+- Type `recieve Next` continuously, capitalizing with each Shift key in separate
+  trials. The first word's correction must not require waiting for Shift release,
+  and undo must preserve `Next` exactly. Repeat with an initially capitalized
+  `Recieve `. A bare configured Shift tap must still request suggestions and
+  prevent an older automatic result from changing the preview. Ctrl+Shift,
+  navigation, and real layout changes must continue canceling stale work.
+- While a correction is landing, finish another word with one or three spaces.
+  Request spelling or completion immediately afterward, then try Backspace into
+  that word. Both actions must use the latest word and preserve the earlier
+  corrected text. Separately, undo the earlier correction: later text must survive.
+  Repeat in English and Hebrew, and with Space accepting a completion while its
+  replacement is pending. Navigation, unknown fragments, and layout restoration
+  must not revive older or incomplete word tracking.
+- Type a mixed-language draft continuously, including `recieve next` and several
+  extra spaces after a typo. Do not pause to let correction finish. In supported
+  native fields, a delayed same-layout spelling fix must preserve the following
+  text and remain undoable. Check Hebrew spelling too. Repeat in unsupported
+  fields: a missed fix is acceptable; blind deletion of later text is not.
+  Enter, navigation, focus changes, and layout changes during lookup must cancel
+  stale edits. Record correction misses separately from corruption and latency.
+- After `recieve ` becomes `receive `, type `next`, request undo, and keep typing
+  without waiting. Supported native fields should preserve the added text while
+  restoring `recieve`. Repeat with a Space before the undo gesture and a Space
+  typed while undo is pending; the next typo should correct without a warmup.
+  Repeat after a layout correction, including text typed before layout restoration:
+  its characters must survive verbatim. Text that cannot be verified, Enter,
+  focus changes, and navigation must prevent a stale edit.
 - In TextEdit plain and rich text, correct a word in the middle of a document.
   Check that surrounding formatting, text, and caret survive native replacement.
   Repeat in a control without writable Accessibility text ranges; keyboard fallback
@@ -147,3 +220,32 @@ reported as native acceptance or measured end-to-end typing latency.
 - Change text externally, move the caret, or switch focus before extended undo.
   Stale text must never be rewritten. Verify separate single-Ctrl undo acts without
   the shared-key 500 ms wait, and Settings explains shared bindings.
+
+
+### Linux continuous typing and injector layout
+
+The disposable GTK harness requires a foreground Hyprland session, PyGObject,
+GTK 3, libevdev, and input/uinput access. It takes focus temporarily, injects
+only into its own field, and restores the prior layout/window. Stop any supervised
+instance first; use `--restore /absolute/path/to/recast` only if a standalone
+instance should be restarted afterward. The helper-enabled trial enables the GTK
+accessibility bridge in its own process, even if the invoking shell disables it.
+
+```sh
+python3 scripts/check_linux_replay.py --binary target/release/recast --output /tmp/recast-suffix.json --rounds 6 --queued --suffix next --spaces 1
+python3 scripts/check_linux_replay.py --binary target/release/recast --output /tmp/recast-undo.json --rounds 1 --queued --suffix next --spaces 1 --undo-expected 'recieve next'
+python3 scripts/check_linux_replay.py --binary target/release/recast --output /tmp/recast-injector.json --rounds 6 --queued --helper 0 --wayland 0 --injector-layout 1 --expected-layout 0
+python3 scripts/check_linux_replay.py --binary target/release/recast --output /tmp/recast-layout.json --rounds 6 --queued --helper 0 --word akuo --expected שלום --spaces 1 --expected-layout 1
+python3 scripts/check_linux_replay.py --binary target/release/recast --output /tmp/recast-speed.json --rounds 8 --helper 0 --spaces 1 --space-hold-ms 125 --max-latency-ms 100
+```
+
+`--helper 0 --wayland 0` explicitly tests kernel replay. `--helper 0` alone
+allows compositor input. `replacement_ms` measures the first trigger Space press
+to the expected GTK text-buffer change, not display paint. Latency checks are
+opt-in; queued trials and following text measure different workloads. Set
+`GDK_BACKEND=x11` to exercise GTK through XWayland in the same Wayland session.
+`--caps` requires an actual Caps Lock binding and rejects remapped keys.
+
+Undo deliberately suppresses a rejected word for the session, so undo trials use
+one round. Run separate trials for actual native GNOME/KDE Wayland, Sway and X11,
+and for native macOS/Windows apps; cross-compilation cannot validate their UI.

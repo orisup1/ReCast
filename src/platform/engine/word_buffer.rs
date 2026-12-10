@@ -6,7 +6,9 @@ use crate::types::{Language, Replaceable, WordBuffer};
 #[cfg(target_os = "linux")]
 use std::collections::HashMap;
 use std::collections::{HashSet, VecDeque};
-use std::time::{Duration, Instant, SystemTime};
+#[cfg(any(target_os = "linux", test))]
+use std::time::Duration;
+use std::time::SystemTime;
 
 /// Keep correction undo bounded while the cursor advances through spaces.
 pub(super) const MAX_UNDO_SPACES: usize = 32;
@@ -16,12 +18,13 @@ pub(super) const MAX_UNDO_SPACES: usize = 32;
 /// correction — letters and spaces both — is recorded here; past the limit
 /// the correction can no longer be undone.
 pub(super) const MAX_UNDO_SUFFIX: usize = MAX_UNDO_SPACES;
+pub(super) const MAX_SUGGESTION_REQUESTS: usize = 32;
 
 /// One key of the word being typed, with the shift state it was typed under.
 /// The buffer holds key *positions*, which carry no case of their own, so the
 /// shift has to be recorded here or the capitalization is lost by the time a
 /// correction is typed back.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Typed<K> {
     pub key: K,
     pub shift: bool,
@@ -83,8 +86,8 @@ pub struct LastFix<P: Platform> {
     /// erases this along with the correction and retypes it verbatim, so it
     /// must hold exactly the characters that reached the screen.
     pub(super) suffix: String,
-    /// Word buffer to leave behind: a completion's original prefix, empty for a
-    /// word the terminator already finished.
+    /// Word buffer after undo: the original unfinished prefix, empty once a
+    /// separator has finished the word.
     pub(super) keep: Vec<Typed<P::Key>>,
     /// The reading to stop correcting for the rest of the session. Undo that
     /// only rewrote the screen would be undone again by the next repetition of
@@ -199,9 +202,26 @@ impl<P: Platform> Clone for LastFix<P> {
 pub(super) struct PendingLearning {
     /// A correction's original text; None for an unaccepted completion offer.
     pub(super) from: Option<String>,
+    pub(super) record_pair: bool,
     pub(super) to: String,
     pub(super) phrase_boundary: bool,
     pub(super) manual_pair: Option<(String, String)>,
+}
+
+/// A tracked word before the user edits it with Backspace.
+pub(super) struct Retype {
+    pub(super) original: String,
+    pub(super) layout: Language,
+    pub(super) backspaced: bool,
+}
+
+impl<P: Platform> LastFix<P> {
+    pub(super) fn retain_active_layout(&mut self, layout: Language) {
+        self.layout = None;
+        self.visible_layout = layout;
+        // The converted word cannot be reconstructed from keys in the active layout.
+        self.visible.clear();
+    }
 }
 
 /// Listener state, shared by every capture thread of a platform.
@@ -210,6 +230,8 @@ pub struct AppState<P: Platform> {
     pub(super) practice: bool,
     pub keys: WordBuffer<Typed<P::Key>>,
     pub is_replacing: bool,
+    pub(super) replacement_generation: u64,
+    pub(super) capture_after_verified_write: bool,
     pub(super) selection_replacing: bool,
     pub buffered_keys: WordBuffer<Typed<P::Key>>,
     /// Physical keys currently held down. Tracked from press/release events so
@@ -224,20 +246,18 @@ pub struct AppState<P: Platform> {
     /// whether a letter came out capitalized.
     pub caps_lock: bool,
     /// When the configured completion modifier went down alone.
-    pub completion_down: Option<Instant>,
+    pub completion_down: Option<SystemTime>,
     /// When an action modifier went down with nothing pressed since. `None` once
     /// another key joins it, because that makes it a shortcut rather than a
     /// tap.
-    pub action_down: Option<Instant>,
+    pub action_down: Option<SystemTime>,
     /// When the last completed action tap happened; a second one inside
     /// [`super::DOUBLE_TAP_WINDOW`] is the undo gesture.
-    pub last_action_tap: Option<Instant>,
+    pub last_action_tap: Option<SystemTime>,
     /// An action completed while the current correction was landing.
     pub(super) pending_undo: bool,
     /// Whether the queued action uses double-tap undo/conversion semantics.
     pub(super) pending_conversion: bool,
-    /// Coalesce rapid suggestion taps while the previous offer is landing.
-    pub(super) pending_suggestion: Option<bool>,
     pub(super) shortcut_bindings: Option<(String, String, String, String)>,
     /// A key combination shaped like a layout-switch hotkey has been pressed and
     /// the modifiers holding it have not all come back up yet. When they do, the
@@ -248,10 +268,17 @@ pub struct AppState<P: Platform> {
     pub last_action: Option<LastAction<P>>,
     /// The completion cycle in progress, if the user is tapping through guesses.
     pub cycle: Option<Cycle<P>>,
+    /// Ordered completion and spelling taps, including those received during an edit.
     pub(super) suggestion_requests: VecDeque<bool>,
     pub(super) suggestion_worker: bool,
+    pub(super) word_checks: VecDeque<super::correction_pipeline::WordCheck<P>>,
+    pub(super) word_check_worker: bool,
+    /// Non-Shift presses, Shift chords, and deliberate taps; typing Shift adds no text event.
     pub(super) press_revision: u64,
+    /// Total captured text presses, including those aged out of the bounded suffix.
+    pub(super) text_presses: u64,
     pub(super) pending_learning: Option<PendingLearning>,
+    pub(super) retype: Option<Retype>,
     pub(super) phrase: crate::complete::PhraseContext,
     pub(super) completion_use: Option<bool>,
     /// What language the last few finished words were in — the context every
@@ -261,20 +288,25 @@ pub struct AppState<P: Platform> {
     /// finished, and cleared alongside the gestures whenever the cursor moves
     /// somewhere else: the run is a claim about the text being written *here*.
     pub history: History,
-    /// The last key seen and its source timestamp, for multi-node deduplication.
-    /// Only read where [`Platform::DEDUP_WINDOW`] is set, which is Linux.
-    pub(super) last_key: Option<P::Key>,
-    pub(super) last_key_at: SystemTime,
+    /// Recent physical presses, for deduplicating interleaved evdev readers.
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) recent_presses: VecDeque<(P::Key, usize, SystemTime)>,
     /// Incremented whenever the cursor or text can no longer be trusted.
     pub(super) generation: u64,
-    /// Every input event, including releases, invalidates an in-flight query.
+    /// Text/cursor changes, command modifiers, and deliberate taps invalidate queries.
     pub(super) revision: u64,
     pub(super) focus: Option<P::Focus>,
     pub(super) no_fix: bool,
-    /// Known finished text immediately before the cursor, retained for deletion.
+    /// Last known finished word and separators, retained while the next word is typed.
     /// Some(empty) means the tracked word was fully erased; repeated Backspace
     /// must not suppress the next freshly captured word. None means unknown text.
     pub(super) deletion_tail: Option<Vec<Typed<P::Key>>>,
+    /// Finished word preserved across an earlier correction that retypes it
+    /// verbatim, so its own check can still land after that correction.
+    pub(super) preserved_word_tail: Option<Vec<Typed<P::Key>>>,
+    /// Bounded suffix of tracked text/space presses, so a delayed check can
+    /// reconstruct everything typed after the word it is checking.
+    pub(super) tracked_text: VecDeque<Typed<P::Key>>,
 }
 
 impl<P: Platform> AppState<P> {
@@ -284,6 +316,8 @@ impl<P: Platform> AppState<P> {
             practice: false,
             keys: WordBuffer::new(),
             is_replacing: false,
+            replacement_generation: 0,
+            capture_after_verified_write: false,
             selection_replacing: false,
             buffered_keys: WordBuffer::new(),
             held_keys: HashSet::new(),
@@ -295,51 +329,72 @@ impl<P: Platform> AppState<P> {
             last_action_tap: None,
             pending_undo: false,
             pending_conversion: false,
-            pending_suggestion: None,
             shortcut_bindings: None,
             layout_hotkey: false,
             last_action: None,
             cycle: None,
             suggestion_requests: VecDeque::new(),
             suggestion_worker: false,
+            word_checks: VecDeque::new(),
+            word_check_worker: false,
             press_revision: 0,
+            text_presses: 0,
             pending_learning: None,
+            retype: None,
             phrase: crate::complete::PhraseContext::default(),
             completion_use: None,
             history: History::default(),
-            last_key: None,
-            last_key_at: SystemTime::now(),
+            #[cfg(any(target_os = "linux", test))]
+            recent_presses: VecDeque::new(),
             generation: 0,
             revision: 0,
             focus: None,
             no_fix: false,
             deletion_tail: None,
+            preserved_word_tail: None,
+            tracked_text: VecDeque::new(),
         }
     }
 
     /// Ignore mirrored device reports using their event timestamps. Delivery
     /// can be delayed or reordered between readers; processing time would make
     /// genuine repeated letters and spaces in a queued batch look duplicated.
+    #[cfg(any(target_os = "linux", test))]
     pub(super) fn duplicate_press(
         &mut self,
+        device: usize,
         key: P::Key,
         repeat: bool,
         timestamp: SystemTime,
         window: Option<Duration>,
     ) -> bool {
-        if let Some(window) = window.filter(|_| !repeat) {
-            let separation = timestamp
-                .duration_since(self.last_key_at)
-                .unwrap_or_else(|error| error.duration());
-            if self.last_key == Some(key) && separation < window {
-                // A delayed mirror can arrive after another reader's release.
-                // Deduplicate text without losing this source's physical hold.
-                self.held_keys.insert(key);
-                return true;
-            }
+        let Some(window) = window.filter(|_| !repeat) else {
+            return false;
+        };
+        if self
+            .recent_presses
+            .iter()
+            .rev()
+            .any(|&(seen, source, time)| {
+                seen == key
+                    && source != device
+                    && timestamp
+                        .duration_since(time)
+                        .unwrap_or_else(|error| error.duration())
+                        < window
+            })
+        {
+            // A delayed mirror can arrive after another reader's release.
+            // Deduplicate text without losing this source's physical hold.
+            self.held_keys.insert(key);
+            return true;
         }
-        self.last_key_at = timestamp;
-        self.last_key = Some(key);
+        // One reader can dispatch a whole batch before another starts.
+        const HISTORY_LIMIT: usize = 64;
+        if self.recent_presses.len() == HISTORY_LIMIT {
+            self.recent_presses.pop_front();
+        }
+        self.recent_presses.push_back((key, device, timestamp));
         false
     }
 
@@ -391,16 +446,12 @@ impl<P: Platform> AppState<P> {
     /// Record the character that one typed key put on screen. Resolving the
     /// key needs the live layout; without one, the correction can no longer
     /// be trusted for undo.
-    pub(super) fn push_fix_suffix_key(&mut self, typed: super::Typed<P::Key>) {
+    pub(super) fn push_fix_suffix_key(&mut self, typed: Typed<P::Key>, layout: Option<Language>) {
         if !matches!(self.last_action, Some(LastAction::Fixed(_))) {
             return;
         }
-        match P::current_layout().map(|lang| super::reading::<P>(&[typed], lang)) {
-            Some(text) => {
-                for ch in text.chars() {
-                    self.push_fix_suffix(ch);
-                }
-            }
+        match layout.and_then(|lang| reading::<P>(&[typed], lang).chars().next()) {
+            Some(ch) => self.push_fix_suffix(ch),
             None => self.last_action = None,
         }
     }
@@ -413,6 +464,8 @@ impl<P: Platform> AppState<P> {
         if let Some(LastAction::Fixed(fix)) = &mut self.last_action {
             if fix.suffix.pop().is_none() {
                 self.last_action = None;
+            } else if fix.suffix.chars().all(|ch| ch == ' ') {
+                fix.trailing_spaces.truncate(fix.suffix.len());
             }
         }
     }
@@ -420,10 +473,23 @@ impl<P: Platform> AppState<P> {
     /// Add a key to whichever buffer is live: the word being typed, or the one
     /// holding what the user got in while a correction was landing.
     pub(super) fn push_key(&mut self, typed: Typed<P::Key>) {
-        if self.is_replacing {
+        if self.captures_replacement() {
             self.buffered_keys.push(typed);
         } else {
             self.keys.push(typed);
+        }
+    }
+
+    /// A canceled worker still owns the injector, but cannot consume a new context's typing.
+    pub(super) fn captures_replacement(&self) -> bool {
+        self.is_replacing && self.replacement_generation == self.generation
+    }
+
+    pub(super) fn track_text_press(&mut self, typed: Typed<P::Key>) {
+        self.text_presses = self.text_presses.wrapping_add(1);
+        self.tracked_text.push_back(typed);
+        if self.tracked_text.len() > 256 {
+            self.tracked_text.pop_front();
         }
     }
 
@@ -433,9 +499,13 @@ impl<P: Platform> AppState<P> {
         self.generation = self.generation.wrapping_add(1);
         self.keys.clear();
         self.buffered_keys.clear();
+        self.word_checks.clear();
         self.forget_gestures();
         self.pending_learning = None;
+        self.retype = None;
         self.deletion_tail = None;
+        self.preserved_word_tail = None;
+        self.tracked_text.clear();
         self.phrase.clear();
         self.history.clear();
         self.no_fix = true;
@@ -455,10 +525,9 @@ impl<P: Platform> Replaceable for AppState<P> {
     fn set_replacing(&mut self, replacing: bool) {
         self.is_replacing = replacing;
         if !replacing {
+            self.capture_after_verified_write = false;
             self.selection_replacing = false;
-            if P::injection_finished() {
-                self.invalidate_text();
-            }
+            P::injection_finished();
         }
     }
     fn clear_buffered(&mut self) {

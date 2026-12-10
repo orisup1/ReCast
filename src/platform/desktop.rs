@@ -71,6 +71,11 @@ impl Element {
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn windows_lines(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
 pub struct Window {
     // Tear down callbacks and native controls before dropping their Tao parent.
     native: Native,
@@ -156,6 +161,13 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn windows_controls_accept_mixed_line_endings() {
+        let native = "one\r\nשתיים\r\n\r\n";
+        assert_eq!(windows_lines("one\nשתיים\r\n\n"), native);
+        assert_eq!(windows_lines(native), native);
+    }
+
     #[test]
     fn words_align_independently_of_punctuation() {
         assert!(

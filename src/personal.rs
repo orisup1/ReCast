@@ -36,6 +36,18 @@ const RULES: [&str; 5] = [
 ];
 
 const USEFULNESS_FILE: &str = "usefulness.txt";
+const ABSTAIN_FILE: &str = "abstains.txt";
+const ABSTAIN_TAGS: [&str; 9] = [
+    "english_no_candidate",
+    "english_candidate_gap",
+    "english_keep_original",
+    "hebrew_no_candidate",
+    "hebrew_candidate_gap",
+    "hebrew_keep_original",
+    "bilingual_ambiguous",
+    "joint_intent_ambiguous",
+    "preference_rejected",
+];
 const USE_NAMES: [&str; 7] = [
     "completion_sessions",
     "completion_cycle_taps",
@@ -46,6 +58,7 @@ const USE_NAMES: [&str; 7] = [
     "correction_undos",
 ];
 static USE_DIRTY: AtomicBool = AtomicBool::new(false);
+static ABSTAIN_DIRTY: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy)]
 pub(crate) enum UseEvent {
@@ -62,7 +75,7 @@ fn usefulness() -> &'static Mutex<[u64; 7]> {
     static COUNTS: OnceLock<Mutex<[u64; 7]>> = OnceLock::new();
     COUNTS.get_or_init(|| {
         let text = personal_path(USEFULNESS_FILE)
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|path| crate::settings::read_user_text(&path).ok())
             .unwrap_or_default();
         Mutex::new(parse_usefulness(&text))
     })
@@ -145,7 +158,7 @@ fn rule_stats() -> &'static Mutex<[[u64; 2]; RULES.len()]> {
     static STATS: OnceLock<Mutex<[[u64; 2]; RULES.len()]>> = OnceLock::new();
     STATS.get_or_init(|| {
         let saved = personal_path(RULE_STATS_FILE)
-            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|path| crate::settings::read_user_text(&path).ok())
             .unwrap_or_default();
         Mutex::new(parse_rule_stats(&saved))
     })
@@ -209,6 +222,90 @@ fn flush_rule_stats() -> std::io::Result<()> {
     write_private(&path, &out)
 }
 
+fn abstain_stats() -> &'static Mutex<[[u64; 2]; ABSTAIN_TAGS.len()]> {
+    static STATS: OnceLock<Mutex<[[u64; 2]; ABSTAIN_TAGS.len()]>> = OnceLock::new();
+    STATS.get_or_init(|| {
+        let saved = personal_path(ABSTAIN_FILE)
+            .and_then(|path| crate::settings::read_user_text(&path).ok())
+            .unwrap_or_default();
+        Mutex::new(parse_abstain_stats(&saved))
+    })
+}
+
+/// Aggregate abstentions by deciding gate. `near` counts slots with lead at
+/// least 3.0 against the shared threshold; it is a recall hint, not a score.
+fn parse_abstain_stats(text: &str) -> [[u64; 2]; ABSTAIN_TAGS.len()] {
+    let mut counts = [[0; 2]; ABSTAIN_TAGS.len()];
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let mut fields = line.split('\t');
+        let (Some(tag), Some(total), Some(near), None) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        if let (Some(index), Ok(total), Ok(near)) = (
+            ABSTAIN_TAGS.iter().position(|known| *known == tag),
+            total.parse(),
+            near.parse(),
+        ) {
+            counts[index] = [total, near];
+        }
+    }
+    counts
+}
+
+fn abstain_stats_text(counts: [[u64; 2]; ABSTAIN_TAGS.len()]) -> String {
+    let mut out = String::from("# gate\tabstentions\tnear-threshold\n");
+    for (tag, [total, near]) in ABSTAIN_TAGS.iter().zip(counts) {
+        out.push_str(&format!("{tag}\t{total}\t{near}\n"));
+    }
+    out
+}
+
+pub(crate) fn record_abstain(abstain: crate::types::Abstain) {
+    if !Config::global().rule_stats_enabled {
+        return;
+    }
+    let Some(index) = ABSTAIN_TAGS.iter().position(|known| *known == abstain.tag) else {
+        return;
+    };
+    if let Ok(mut counts) = abstain_stats().lock() {
+        increment(&mut counts[index][0]);
+        if abstain.lead.is_some_and(|lead| lead >= 3.0) {
+            increment(&mut counts[index][1]);
+        }
+        ABSTAIN_DIRTY.store(true, Ordering::Relaxed);
+    }
+}
+
+fn flush_abstain_stats() -> std::io::Result<()> {
+    let Some(path) = personal_path(ABSTAIN_FILE) else {
+        return Ok(());
+    };
+    let counts = *abstain_stats()
+        .lock()
+        .map_err(|_| std::io::Error::other("abstention statistics lock poisoned"))?;
+    write_private(&path, &abstain_stats_text(counts))
+}
+
+pub(crate) fn abstention_summary() -> String {
+    let counts = abstain_stats()
+        .lock()
+        .map(|counts| *counts)
+        .unwrap_or_default();
+    let parts: Vec<String> = ABSTAIN_TAGS
+        .iter()
+        .zip(counts)
+        .filter(|(_, [total, _])| *total != 0)
+        .map(|(tag, [total, near])| format!("{tag}={total} ({near} near)"))
+        .collect();
+    if parts.is_empty() {
+        "none recorded".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Personal frequency
 // ─────────────────────────────────────────────────────────────────────────────
@@ -224,7 +321,7 @@ fn load_personal_freq() -> HashMap<String, u64> {
     let Some(path) = personal_path(PERSONAL_FREQ_FILE) else {
         return HashMap::new();
     };
-    std::fs::read_to_string(&path)
+    crate::settings::read_user_text(&path)
         .ok()
         .as_deref()
         .map(parse_freq_file)
@@ -233,7 +330,7 @@ fn load_personal_freq() -> HashMap<String, u64> {
 
 /// Parse `word<TAB>count` lines.
 fn parse_freq_file(text: &str) -> HashMap<String, u64> {
-    let mut map = HashMap::new();
+    let mut map = HashMap::<String, u64>::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -241,15 +338,31 @@ fn parse_freq_file(text: &str) -> HashMap<String, u64> {
         }
         if let Some((word, count)) = line.split_once('\t') {
             if let Ok(count) = count.trim().parse::<u64>() {
-                let word = word.trim().to_lowercase();
-                if !word.is_empty() && (map.len() < MAX_PERSONAL_ENTRIES || map.contains_key(&word))
-                {
-                    map.insert(word, count);
+                if let Some(word) = frequency_word(word) {
+                    if map.len() < MAX_PERSONAL_ENTRIES || map.contains_key(&word) {
+                        let visits = map.entry(word).or_default();
+                        *visits = visits.saturating_add(count);
+                    }
                 }
             }
         }
     }
     map
+}
+
+/// Count a word once across different surrounding sentence punctuation.
+fn frequency_word(text: &str) -> Option<String> {
+    let text = text.trim();
+    let word = if text.starts_with(['(', '[', '{', '\'', '"']) {
+        correction_body(text)
+    } else {
+        text
+    };
+    let word = word.trim_end_matches(['.', ',', '!', '?', ':', ';']);
+    (!word.is_empty()
+        && !word.starts_with('#')
+        && !word.contains(|c: char| c.is_whitespace() || c.is_control()))
+    .then(|| word.to_lowercase())
 }
 
 /// Record that `word` was typed/accepted. Call for every finished word that
@@ -258,10 +371,10 @@ pub fn record_word(word: &str) {
     if !enabled() {
         return;
     }
-    let word = word.trim().to_lowercase();
-    if word.chars().count() < MIN_WORD_LEN {
+    let Some(word) = frequency_word(word).filter(|word| word.chars().count() >= MIN_WORD_LEN)
+    else {
         return;
-    }
+    };
     if let Ok(mut map) = personal_freq_map().lock() {
         // Keep the first 5,000 unique words; evict the least common
         // only if tail learning proves more useful than a hard memory bound.
@@ -278,7 +391,7 @@ pub fn personal_count(word: &str) -> Option<u64> {
     if !enabled() {
         return None;
     }
-    let word = word.trim().to_lowercase();
+    let word = frequency_word(word)?;
     personal_freq_map().lock().ok()?.get(&word).copied()
 }
 
@@ -381,7 +494,7 @@ fn load_confusions() -> Confusions {
     let Some(path) = personal_path(CONFUSIONS_FILE) else {
         return HashMap::new();
     };
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(text) = crate::settings::read_user_text(&path) else {
         return HashMap::new();
     };
     let map = parse_confusions_file(&text);
@@ -447,25 +560,49 @@ pub(crate) fn record_explicit_confusion(typed: &str, corrected: &str) {
     record_confusion_with_weight(typed, corrected, 3);
 }
 
+/// Learned pairs use the same unwrapped word that the planner looks up.
+pub(crate) fn correction_word(text: &str) -> String {
+    let text = text.trim().to_lowercase();
+    correction_body(&text)
+        .trim_end_matches(|c: char| !c.is_alphanumeric() && !crate::spell::hebrew::is_mark(c))
+        .to_owned()
+}
+
+fn correction_body(text: &str) -> &str {
+    let language = if text.chars().any(|c| ('א'..='ת').contains(&c)) {
+        crate::types::Language::Hebrew
+    } else {
+        crate::types::Language::English
+    };
+    crate::dictionary::without_word_frame(text, language)
+}
+
 fn record_confusion_with_weight(typed: &str, corrected: &str, weight: u64) {
     if !enabled() {
         return;
     }
-    let typed = typed.trim().to_lowercase();
-    let corrected = corrected.trim().to_lowercase();
+    let typed = correction_word(typed);
+    let corrected = correction_word(corrected);
     if typed.is_empty() || corrected.is_empty() || typed == corrected {
         return;
     }
     if let Ok(mut map) = confusions_map().lock() {
+        let now = confusion_time();
         let known = map
             .get(&typed)
             .is_some_and(|corrections| corrections.contains_key(&corrected));
-        // This O(n) count runs only for a new correction pair; keep a
-        // separate counter if adding pairs at the 5,000-entry ceiling is hot.
+        // Reclaim expired evidence before refusing a new pair at capacity.
         if !known && map.values().map(HashMap::len).sum::<usize>() >= MAX_PERSONAL_ENTRIES {
-            return;
+            let mut retained = 0;
+            map.retain(|_, corrections| {
+                corrections.retain(|_, evidence| evidence.count_at(now) != 0);
+                retained += corrections.len();
+                !corrections.is_empty()
+            });
+            if retained >= MAX_PERSONAL_ENTRIES {
+                return;
+            }
         }
-        let now = confusion_time();
         let evidence = map
             .entry(typed)
             .or_default()
@@ -521,8 +658,8 @@ pub(crate) fn reject_confusion(typed: &str, corrected: &str) {
     }
     if let Ok(mut map) = confusions_map().lock() {
         if let Some(evidence) = map
-            .get_mut(&typed.to_lowercase())
-            .and_then(|inner| inner.get_mut(&corrected.to_lowercase()))
+            .get_mut(&correction_word(typed))
+            .and_then(|inner| inner.get_mut(&correction_word(corrected)))
         {
             evidence.decay(confusion_time());
             evidence.count = evidence.count.saturating_sub(3);
@@ -544,7 +681,7 @@ pub(crate) fn personal_candidate(typed: &str) -> Option<(String, f32)> {
     if !enabled() {
         return None;
     }
-    let typed = typed.trim().to_lowercase();
+    let typed = correction_word(typed);
     let map = confusions_map().lock().ok()?;
     let inner = map.get(&typed)?;
     let now = confusion_time();
@@ -761,6 +898,7 @@ fn spawn_periodic_flusher() {
             flush_if_dirty(&CONFUSIONS_DIRTY, flush_confusions);
             flush_if_dirty(&PROFILE_DIRTY, flush_profile);
             flush_if_dirty(&RULE_STATS_DIRTY, flush_rule_stats);
+            flush_if_dirty(&ABSTAIN_DIRTY, flush_abstain_stats);
             flush_if_dirty(&USE_DIRTY, flush_usefulness);
         })
         .ok();
@@ -785,6 +923,7 @@ pub fn init() {
         }
         if Config::global().rule_stats_enabled {
             rule_stats();
+            abstain_stats();
             usefulness();
         }
         spawn_periodic_flusher();
@@ -815,11 +954,13 @@ pub fn clear_data() -> Result<Option<PathBuf>, String> {
 }
 
 fn clear_dir(dir: &std::path::Path) -> Result<(), String> {
+    check_personal_directory(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
     let names = [
         PERSONAL_FREQ_FILE,
         CONFUSIONS_FILE,
         PROFILE_FILE,
         RULE_STATS_FILE,
+        ABSTAIN_FILE,
         USEFULNESS_FILE,
     ];
     for name in names {
@@ -833,7 +974,7 @@ fn clear_dir(dir: &std::path::Path) -> Result<(), String> {
             }
         }
     }
-    // The atomic writer includes its PID in snapshot names. A crashed process
+    // The atomic writer uses a numeric ID in snapshot names. A crashed process
     // can leave those behind, so clear snapshots from previous runs as well.
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => Some(entries),
@@ -882,7 +1023,20 @@ fn personal_path(name: &str) -> Option<PathBuf> {
     data_dir().map(|dir| dir.join(name))
 }
 
+// A linked personal directory can point at unrelated files with the same names.
+fn check_personal_directory(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::other(
+            "Personal data directory is a symlink",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
+    check_personal_directory(path)?;
     std::fs::create_dir_all(path)?;
     #[cfg(unix)]
     {
@@ -902,6 +1056,73 @@ fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correction_words_preserve_internal_punctuation_and_hebrew_marks() {
+        for (text, expected) in [
+            (" (Watre), ", "watre"),
+            ("'teacher's'", "teacher's"),
+            ("צה\"ל,", "צה\"ל"),
+            ("[מִקְלֶדֶת]", "מִקְלֶדֶת"),
+            ("'שלום", "'שלום"),
+            ("API_URL", "api_url"),
+            ("...", ""),
+        ] {
+            assert_eq!(correction_word(text), expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn saved_frequencies_merge_punctuation_and_keep_identifier_characters() {
+        let counts = parse_freq_file(
+            "(Example!),\t2\nexample!\t3\narray[0]\t2\nbuild++?\t1\nbuild++\t2\nmultiple words\t5\n",
+        );
+        assert_eq!(
+            counts,
+            HashMap::from([
+                ("example".into(), 5),
+                ("array[0]".into(), 2),
+                ("build++".into(), 3),
+            ])
+        );
+    }
+
+    #[test]
+    fn personal_files_keep_the_first_data_row_with_a_utf8_bom() {
+        const CHILD: &str = "RECAST_PERSONAL_BOM_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "personal::tests::personal_files_keep_the_first_data_row_with_a_utf8_bom",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            return;
+        }
+
+        let dir = data_dir().unwrap();
+        create_private_dir(&dir).unwrap();
+        for (file, first_row) in [
+            (CONFUSIONS_FILE, "legacy\tfixed\t3"),
+            (RULE_STATS_FILE, "layout\t7\t2"),
+            (ABSTAIN_FILE, "english_no_candidate\t4\t1"),
+            (USEFULNESS_FILE, "completion_sessions\t9"),
+        ] {
+            std::fs::write(dir.join(file), format!("\u{feff}{first_row}\r\n")).unwrap();
+        }
+        assert_eq!(load_confusions()["legacy"]["fixed"].count, 3);
+        assert_eq!(rule_stats().lock().unwrap()[0], [7, 2]);
+        assert_eq!(abstain_stats().lock().unwrap()[0], [4, 1]);
+        assert_eq!(usefulness().lock().unwrap()[0], 9);
+        std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]
@@ -934,6 +1155,7 @@ mod tests {
             (CONFUSIONS_FILE, flush_confusions),
             (PROFILE_FILE, flush_profile),
             (RULE_STATS_FILE, flush_rule_stats),
+            (ABSTAIN_FILE, flush_abstain_stats),
             (USEFULNESS_FILE, flush_usefulness),
         ] {
             let path = dir.join(name);
@@ -970,6 +1192,19 @@ mod tests {
     #[test]
     fn usefulness_counts_accept_only_known_aggregate_fields() {
         assert_eq!(parse_usefulness("completion_sessions\t8\ncompletion_accepted\t3\nprivateword\t999\ncompletion_cycle_taps\tinvalid\n"), [8, 0, 3, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn abstention_counts_keep_only_fixed_tags_and_near_counts() {
+        let mut counts = [[0; 2]; ABSTAIN_TAGS.len()];
+        counts[7] = [11, 3];
+        let text = abstain_stats_text(counts);
+        assert_eq!(parse_abstain_stats(&text), counts);
+        assert!(!text.contains("privateword"));
+        assert_eq!(
+            parse_abstain_stats("privateword\t10\t1\njoint_intent_ambiguous\tinvalid\t1\n"),
+            [[0; 2]; ABSTAIN_TAGS.len()]
+        );
     }
 
     #[test]
@@ -1091,6 +1326,22 @@ mod tests {
         assert!(confusions_map().lock().unwrap().is_empty());
         Config::update_live(|config| config.personal_enabled = true);
 
+        record_word("(Qzcustomword!)");
+        record_word("qzcustomword!");
+        assert_eq!(personal_count("qzcustomword"), Some(2));
+        let keys: Vec<_> = "qzc!".chars().collect();
+        assert_eq!(
+            crate::dictionary::all_completion_candidates(
+                &keys,
+                Some,
+                |_| false,
+                crate::dictionary::Dict::new(""),
+                Some(crate::types::Language::English),
+                None,
+            ),
+            ["qzcustomword!"]
+        );
+
         record_confusion("typo", "passive");
         assert_eq!(personal_correction("typo"), None);
         record_explicit_confusion("typo", "chosen");
@@ -1123,6 +1374,45 @@ mod tests {
             confusions_map().lock().unwrap()["typo"]["chosen"].count,
             u64::MAX
         );
+
+        // Sentence punctuation must not make retained word pairs unreachable.
+        for (typed, corrected, word, target) in [
+            ("(watre),", "(water),", "watre", "water"),
+            ("מחבש,", "מחשב,", "מחבש", "מחשב"),
+        ] {
+            record_confusion(typed, corrected);
+            record_confusion(typed, corrected);
+            assert_eq!(personal_correction(word).as_deref(), Some(target));
+            reject_confusion(typed, corrected);
+            assert_eq!(personal_correction(word), None);
+        }
+
+        let now = confusion_time();
+        {
+            let mut map = confusions_map().lock().unwrap();
+            map.clear();
+            let expired = Confusion {
+                count: 1,
+                decayed_at: now - CONFUSION_HALF_LIFE,
+            };
+            for i in 0..MAX_PERSONAL_ENTRIES - 1 {
+                map.insert(format!("old{i}"), HashMap::from([("word".into(), expired)]));
+            }
+            map.insert(
+                "still".into(),
+                HashMap::from([(
+                    "current".into(),
+                    Confusion {
+                        count: 2,
+                        decayed_at: now,
+                    },
+                )]),
+            );
+        }
+        record_explicit_confusion("fresh", "replacement");
+        assert_eq!(personal_correction("fresh").as_deref(), Some("replacement"));
+        assert_eq!(personal_correction("still").as_deref(), Some("current"));
+        assert_eq!(confusions_map().lock().unwrap().len(), 2);
     }
 
     #[test]
@@ -1187,6 +1477,7 @@ mod tests {
             CONFUSIONS_FILE,
             PROFILE_FILE,
             RULE_STATS_FILE,
+            ABSTAIN_FILE,
             USEFULNESS_FILE,
         ] {
             let path = dir.join(name);
@@ -1226,6 +1517,7 @@ mod tests {
             CONFUSIONS_FILE,
             PROFILE_FILE,
             RULE_STATS_FILE,
+            ABSTAIN_FILE,
             USEFULNESS_FILE,
         ] {
             assert!(!dir.join(name).exists(), "{name} was not removed");
@@ -1247,6 +1539,31 @@ mod tests {
         clear_dir(&dir).expect("remove empty personal data directory");
         assert!(!dir.exists());
         clear_dir(&dir).expect("clearing missing data remains harmless");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_personal_directory_preserves_target_files_and_permissions() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let root = config_dir().unwrap().join("linked-personal-dir");
+        let target = root.join("other");
+        let linked = root.join("personal");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(target.join(PROFILE_FILE), "unrelated").unwrap();
+        symlink(&target, &linked).unwrap();
+        assert!(write_private(&linked.join(PROFILE_FILE), "new profile").is_err());
+        assert!(clear_dir(&linked).is_err());
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            std::fs::read_to_string(target.join(PROFILE_FILE)).unwrap(),
+            "unrelated"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(unix)]

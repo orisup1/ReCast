@@ -25,7 +25,7 @@ const WELCOME_FILE: &str = "welcomed";
 /// unreadable file.
 pub fn load_enabled() -> bool {
     user_path(STATE_FILE)
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| crate::settings::read_user_text(&p).ok())
         .as_deref()
         .map(parse_enabled)
         .unwrap_or(true)
@@ -43,16 +43,15 @@ fn parse_enabled(text: &str) -> bool {
     true
 }
 
-/// Remember the enabled state. Silently does nothing if the config directory
-/// can't be created — the app still works, it just forgets.
-pub fn save_enabled(enabled: bool) {
+/// Remember the enabled state across runs.
+pub fn save_enabled(enabled: bool) -> std::io::Result<()> {
     write_user_file(
         STATE_FILE,
         &format!(
             "# Written by ReCast — the state of the Enable/Disable switch.\nenabled={}\n",
             u8::from(enabled)
         ),
-    );
+    )
 }
 
 /// Whether the user has already been told, once, that corrections can be taken
@@ -63,7 +62,7 @@ pub fn welcomed() -> bool {
 
 /// Record that the one-time hint has been shown.
 pub fn mark_welcomed() {
-    write_user_file(
+    let _ = write_user_file(
         WELCOME_FILE,
         "ReCast has shown its one-time hint about the undo gesture.\n\
          Delete this file to see it again.\n",
@@ -72,16 +71,9 @@ pub fn mark_welcomed() {
 
 /// Write one of our own small files under the config directory, creating the
 /// directory if it isn't there yet.
-fn write_user_file(name: &str, contents: &str) {
-    let Some(path) = user_path(name) else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        if std::fs::create_dir_all(dir).is_err() {
-            return;
-        }
-    }
-    let _ = std::fs::write(path, contents);
+fn write_user_file(name: &str, contents: &str) -> std::io::Result<()> {
+    let path = user_path(name).ok_or_else(|| std::io::Error::other("No config directory"))?;
+    crate::settings::write_atomic(&path, contents)
 }
 
 // ---------------------------------------------------------------------------
@@ -160,6 +152,7 @@ const AUTOSTART_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 fn cached_autostart_enabled(
     cached: &mut Option<(std::time::Instant, bool)>,
+    fallback: bool,
     now: impl Fn() -> std::time::Instant,
     query: impl FnOnce() -> Result<Option<bool>, ()>,
 ) -> bool {
@@ -168,7 +161,10 @@ fn cached_autostart_enabled(
             return enabled;
         }
     }
-    let enabled = query().is_ok_and(|state| state == Some(true));
+    let enabled = match query() {
+        Ok(state) => state == Some(true),
+        Err(()) => cached.map_or(fallback, |(_, enabled)| enabled),
+    };
     // Timestamp completion so a slow query does not expire its own result.
     *cached = Some((now(), enabled));
     enabled
@@ -176,6 +172,7 @@ fn cached_autostart_enabled(
 
 #[cfg(any(target_os = "macos", test))]
 mod macos_autostart {
+    use std::io::Read;
     use std::path::{Path, PathBuf};
     #[cfg(target_os = "macos")]
     use std::process::Command;
@@ -209,7 +206,8 @@ mod macos_autostart {
         let Ok(mut cached) = cached_state().lock() else {
             return true;
         };
-        super::cached_autostart_enabled(&mut cached, std::time::Instant::now, || {
+        // The plist indicates registration when launchd has not answered yet.
+        super::cached_autostart_enabled(&mut cached, true, std::time::Instant::now, || {
             let domain = format!("gui/{}", unsafe { nix::libc::getuid() });
             let disabled = Command::new("/bin/launchctl")
                 .args(["print-disabled", &domain])
@@ -217,13 +215,12 @@ mod macos_autostart {
                 .ok()
                 .filter(|out| out.status.success())
                 .and_then(|out| launch_agent_disabled(&String::from_utf8_lossy(&out.stdout)));
-            // Keep the previous file-based answer if launchd cannot be queried.
-            Ok(Some(disabled != Some(true)))
+            disabled.map(|disabled| Some(!disabled)).ok_or(())
         })
     }
 
     fn launch_agent_disabled(listing: &str) -> Option<bool> {
-        let mut lines = listing.lines().map(str::trim);
+        let mut lines = listing.trim_start().lines().map(str::trim);
         if lines.next()? != "disabled services = {" {
             return None;
         }
@@ -249,12 +246,16 @@ mod macos_autostart {
         let Some(path) = plist_path() else {
             return false;
         };
+        let Some(library) = path.parent().and_then(Path::parent) else {
+            return false;
+        };
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
         let changed = set_with(
             &path,
             &exe,
+            &library.join("Logs/ReCast"),
             unsafe { nix::libc::getuid() },
             enable,
             |args| {
@@ -264,8 +265,9 @@ mod macos_autostart {
                     .is_ok_and(|status| status.success())
             },
         );
-        if let Ok(mut cached) = cached_state().lock() {
-            *cached = changed.then(|| (std::time::Instant::now(), enable));
+        if changed {
+            *crate::types::lock_forgiving(cached_state()) =
+                Some((std::time::Instant::now(), enable));
         }
         changed
     }
@@ -273,6 +275,7 @@ mod macos_autostart {
     fn set_with(
         path: &Path,
         exe: &Path,
+        log_dir: &Path,
         uid: u32,
         enable: bool,
         mut run: impl FnMut(&[&str]) -> bool,
@@ -280,37 +283,46 @@ mod macos_autostart {
         if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return false;
         }
-        let previous = match std::fs::read_to_string(path) {
-            Ok(text) => Some(text),
+        let previous = match crate::settings::open_user_file(path).and_then(|mut file| {
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }) {
+            Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return false,
         };
-        // KeepAlive matches the Makefile's agent: the point of asking for this
-        // is that ReCast is running, and a tap the OS tore down should come
-        // back rather than quietly stay dead until the next login.
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        let changed = if enable {
+            if std::fs::create_dir_all(log_dir).is_err() {
+                return false;
+            }
+            let escape_path = |path: &Path| {
+                path.to_string_lossy()
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            };
+            let executable = escape_path(exe);
+            let logs = escape_path(log_dir);
+            // KeepAlive lets launchd restart a tap the OS tore down.
+            let plist = format!(
+                r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
     <key>Label</key><string>{LABEL}</string>
     <key>ProgramArguments</key>
     <array>
-        <string>{}</string>
+        <string>{executable}</string>
     </array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
-    <key>StandardOutPath</key><string>/tmp/recast.out.log</string>
-    <key>StandardErrorPath</key><string>/tmp/recast.err.log</string>
+    <key>StandardOutPath</key><string>{logs}/recast.out.log</string>
+    <key>StandardErrorPath</key><string>{logs}/recast.err.log</string>
 </dict>
 </plist>
-"#,
-            exe.to_string_lossy()
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-        );
-        let changed = if enable {
+"#
+            );
             crate::settings::write_atomic(path, &plist)
         } else {
             match std::fs::remove_file(path) {
@@ -329,7 +341,7 @@ mod macos_autostart {
         }
         // A failed launchd update must not replace or discard the old plist.
         if let Some(previous) = previous {
-            let _ = crate::settings::write_atomic(path, &previous);
+            let _ = crate::settings::write_atomic_bytes(path, &previous);
         } else {
             let _ = std::fs::remove_file(path);
         }
@@ -352,7 +364,9 @@ mod macos_autostart {
         #[test]
         fn disabled_overrides_match_only_the_recast_service() {
             assert_eq!(
-                launch_agent_disabled("disabled services = {\n \"org.recast\" => disabled\n}\n"),
+                launch_agent_disabled(
+                    "\n\tdisabled services = {\n\t\t\"org.recast\" => disabled\n\t}\n"
+                ),
                 Some(true)
             );
             assert_eq!(
@@ -382,10 +396,11 @@ mod macos_autostart {
         fn toggling_registration_preserves_the_running_launch_agent() {
             let dir = test_dir("toggle");
             let path = dir.join("org.recast.plist");
+            let logs = dir.join("Logs/ReCast");
             let exe = Path::new("/Applications/ReCast.app/Contents/MacOS/recast");
             for enable in [true, true, false, false] {
                 let mut commands = Vec::new();
-                assert!(set_with(&path, exe, 501, enable, |args| {
+                assert!(set_with(&path, exe, &logs, 501, enable, |args| {
                     commands.push(args.iter().map(|arg| arg.to_string()).collect::<Vec<_>>());
                     true
                 }));
@@ -410,8 +425,16 @@ mod macos_autostart {
         fn failed_registration_commands_preserve_the_previous_plist() {
             let dir = test_dir("failure");
             let path = dir.join("org.recast.plist");
+            let logs = dir.join("Logs/ReCast");
             let exe = Path::new("/Applications/new-recast");
-            for previous in [None, Some("previous registration\n")] {
+            let binary_plist = b"bplist00\xd1\x01\x02ULabelZorg.recast\x08\x0b\x11\
+                \x00\x00\x00\x00\x00\x00\x01\x01\x00\x00\x00\x00\x00\x00\x00\x03\
+                \x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x1c";
+            for previous in [
+                None,
+                Some(b"previous registration\n".as_slice()),
+                Some(binary_plist.as_slice()),
+            ] {
                 for enable in [false, true] {
                     match previous {
                         Some(text) => std::fs::write(&path, text).unwrap(),
@@ -419,10 +442,17 @@ mod macos_autostart {
                             let _ = std::fs::remove_file(&path);
                         }
                     }
-                    assert!(!set_with(&path, exe, 501, enable, |_| false));
-                    assert_eq!(std::fs::read_to_string(&path).ok().as_deref(), previous);
+                    let mut called = false;
+                    assert!(!set_with(&path, exe, &logs, 501, enable, |_| {
+                        called = true;
+                        false
+                    }));
+                    assert!(called);
+                    assert_eq!(std::fs::read(&path).ok().as_deref(), previous);
                 }
             }
+            assert!(set_with(&path, exe, &logs, 501, false, |_| true));
+            assert!(!path.exists());
             std::fs::remove_dir_all(dir).unwrap();
         }
 
@@ -430,18 +460,19 @@ mod macos_autostart {
         fn failed_file_updates_do_not_change_launchd_registration() {
             let dir = test_dir("file-failure");
             let path = dir.join("org.recast.plist");
+            let logs = dir.join("Logs/ReCast");
             let exe = Path::new("/Applications/recast");
             std::fs::create_dir(&path).unwrap();
             for enable in [false, true] {
-                assert!(!set_with(&path, exe, 501, enable, |_| {
+                assert!(!set_with(&path, exe, &logs, 501, enable, |_| {
                     panic!("unreadable registration must leave launchd untouched")
                 }));
             }
             std::fs::remove_dir(&path).unwrap();
             std::fs::write(&path, "previous registration\n").unwrap();
             let temp = path.with_extension(format!("{}.tmp", std::process::id()));
-            std::fs::write(&temp, "occupied").unwrap();
-            assert!(!set_with(&path, exe, 501, true, |_| {
+            std::fs::create_dir(&temp).unwrap();
+            assert!(!set_with(&path, exe, &logs, 501, true, |_| {
                 panic!("failed save must leave launchd untouched")
             }));
             assert_eq!(
@@ -455,12 +486,16 @@ mod macos_autostart {
         fn launch_agent_paths_escape_xml_metacharacters() {
             let dir = test_dir("xml");
             let path = dir.join("org.recast.plist");
+            let logs = dir.join("Work & Play");
             let exe = Path::new("/Applications/Work & <Play>/ReCast.app/Contents/MacOS/recast");
-            assert!(set_with(&path, exe, 501, true, |_| true));
+            assert!(set_with(&path, exe, &logs, 501, true, |_| true));
             let plist = std::fs::read_to_string(path).unwrap();
             assert!(plist.contains(
                 "/Applications/Work &amp; &lt;Play&gt;/ReCast.app/Contents/MacOS/recast"
             ));
+            assert!(logs.is_dir());
+            assert!(plist.contains("Work &amp; Play/recast.out.log"));
+            assert!(plist.contains("Work &amp; Play/recast.err.log"));
             std::fs::remove_dir_all(dir).unwrap();
         }
     }
@@ -482,6 +517,7 @@ mod tests {
         let read = |cache: &mut Option<(Instant, bool)>| {
             cached_autostart_enabled(
                 cache,
+                false,
                 || clock.get(),
                 || {
                     queries.set(queries.get() + 1);
@@ -515,6 +551,50 @@ mod tests {
         clock.set(clock.get() + AUTOSTART_CACHE_TTL);
         assert!(read(&mut cache), "a query failure must expire too");
         assert_eq!(queries.get(), before + 1);
+
+        task.set(Err(()));
+        clock.set(clock.get() + AUTOSTART_CACHE_TTL);
+        assert!(
+            read(&mut cache),
+            "a query error does not disable a known task"
+        );
+        task.set(Ok(None));
+        assert!(
+            read(&mut cache),
+            "failed queries still observe the retry interval"
+        );
+        clock.set(clock.get() + AUTOSTART_CACHE_TTL);
+        assert!(
+            !read(&mut cache),
+            "a successful query can confirm task removal"
+        );
+    }
+
+    #[test]
+    fn launch_agent_cache_keeps_confirmed_disable_when_query_fails() {
+        use std::time::Instant;
+
+        let start = Instant::now();
+        let mut cache = None;
+        assert!(cached_autostart_enabled(
+            &mut cache,
+            true,
+            || start,
+            || Err(())
+        ));
+        let disabled_at = start + AUTOSTART_CACHE_TTL;
+        assert!(!cached_autostart_enabled(
+            &mut cache,
+            true,
+            || disabled_at,
+            || Ok(Some(false))
+        ));
+        assert!(!cached_autostart_enabled(
+            &mut cache,
+            true,
+            || disabled_at + AUTOSTART_CACHE_TTL,
+            || Err(())
+        ));
     }
 
     #[test]
@@ -609,6 +689,43 @@ mod tests {
     }
 
     #[test]
+    fn correction_switch_reports_a_failed_save_without_leaving_correction_on() {
+        const CHILD: &str = "RECAST_SWITCH_SAVE_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "prefs::tests::correction_switch_reports_a_failed_save_without_leaving_correction_on",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+
+        let control = crate::types::AppControl::new_for_test();
+        let state = super::user_path(super::STATE_FILE).unwrap();
+        control.set_enabled(true).unwrap();
+        let temp = state.with_extension(format!("{}.tmp", std::process::id()));
+        std::fs::create_dir(&temp).unwrap();
+
+        let error = control.set_enabled(false).unwrap_err();
+        assert!(error.contains("only to this session"), "{error}");
+        assert!(!control.is_switched_on());
+        assert!(super::load_enabled());
+
+        std::fs::remove_dir(temp).unwrap();
+        control.set_enabled(false).unwrap();
+        assert!(!super::load_enabled());
+        std::fs::remove_dir_all(state.parent().unwrap()).unwrap();
+    }
+
+    #[test]
     fn an_unreadable_state_file_leaves_recast_working() {
         assert!(parse_enabled(""));
         assert!(parse_enabled("nonsense\n"));
@@ -619,7 +736,7 @@ mod tests {
 
 #[cfg(target_os = "windows")]
 mod windows_autostart {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::ptr;
@@ -679,11 +796,8 @@ try {
         bytes: Vec<u8>,
     }
 
-    fn wide(s: &str) -> Vec<u16> {
-        OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+    fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
+        s.as_ref().encode_wide().chain(std::iter::once(0)).collect()
     }
 
     fn read_run() -> Result<Option<RunValue>, ()> {
@@ -824,7 +938,7 @@ try {
         }
         // Limit per-frame queries while still noticing external task changes.
         let mut cached = crate::types::lock_forgiving(&TASK_ENABLED);
-        super::cached_autostart_enabled(&mut cached, Instant::now, || scheduled_task(None))
+        super::cached_autostart_enabled(&mut cached, false, Instant::now, || scheduled_task(None))
     }
 
     pub fn set(enable: bool) -> bool {
@@ -838,9 +952,12 @@ try {
             let Ok(exe) = std::env::current_exe() else {
                 return false;
             };
+            let mut command = OsString::from("\"");
+            command.push(exe);
+            command.push("\"");
             Some(RunValue {
                 kind: REG_SZ,
-                bytes: wide(&format!("\"{}\"", exe.display()))
+                bytes: wide(command)
                     .into_iter()
                     .flat_map(u16::to_le_bytes)
                     .collect(),

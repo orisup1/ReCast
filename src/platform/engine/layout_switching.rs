@@ -64,7 +64,6 @@ impl<P: Platform> Engine<P> {
             st.action_down = None;
             st.completion_down = None;
             st.layout_hotkey = false;
-            st.last_key = None;
             drop(st);
             crate::layout::invalidate();
         }
@@ -86,10 +85,12 @@ impl<P: Platform> Engine<P> {
                 deferred_layout: Some(lang),
                 ..
             }) => Some((*lang, true)),
-            Some(Commit::Suggestion { layout }) => Some((*layout, true)),
             _ => None,
         };
         if let Some((lang, required)) = switch {
+            if !self.replacement_valid(generation) {
+                return false;
+            }
             let outcome = P::switch_layout_to(lang);
             if outcome.ready() {
                 let mut st = self.lock();

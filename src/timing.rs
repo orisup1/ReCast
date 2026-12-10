@@ -1,38 +1,24 @@
 //! Every delay the correction path takes, in one place.
 //!
-//! Injecting a correction is not one action but a short sequence — wait for the
-//! user to lift the key that triggered it, erase what they typed, type the
-//! replacement, replay anything they got in meanwhile, then stop ignoring our
-//! own output — and every step needs the one before it to have landed. The
-//! operating system offers no way to be told that it has, so each gap is a
-//! guess: long enough that the event is not dropped or coalesced, short enough
-//! that the user does not watch their word being rewritten.
+//! Windows prefers native Edit and RichEdit replacements, with one `SendInput`
+//! transaction for keyboard fallback. macOS selects a verified native range before
+//! writing through accessibility or inserting Unicode text.
+//! Linux prefers verified
+//! AT-SPI edits, then optional compositor input, then bounded `uinput` writes.
 //!
-//! Those guesses used to be five unrelated literals spread across three
-//! platform modules — 1 ms here, 2 ms there, a bare `from_micros(100)` in a
-//! loop — with no way to tell which were measured and which were the first
-//! number that worked. Whoever wanted to make corrections feel faster had to
-//! find them all and could not try a value without a rebuild.
+//! Linux native edits do not press physical keys. Compositor input assigns text
+//! to printable positions that are not physically held. Neither route needs to
+//! wait for Space release. The `uinput` fallback must still wait for conflicting
+//! physical keys and pace writes to protect the kernel reader's event buffer.
 //!
-//! So they are named, gathered, documented with what is known about their
-//! floor, and overridable from the environment. Tuning is now a restart rather
-//! than a build, which is what makes the honest answer to "how small can these
-//! be?" — measure on the machine that matters — actually available.
-//!
-//! # What is actually slow
-//!
-//! Not, mostly, the numbers here. Linux (`uinput`) and Windows (`SendInput`)
-//! both hand the whole correction to the OS as one batch, so their entire
-//! per-key cost is zero and only [`Injection::settle`] is paid once. macOS is
-//! the outlier: `CGEvent`s posted too close together get coalesced or dropped,
-//! so backspaces are paced individually and an eight-letter word spends
-//! `8 × (press_gap + inter_key_gap)` before the replacement even starts.
-//!
-//! The other real cost is [`Injection::held_release_timeout`], and it is not a
-//! delay so much as a ceiling: the wait ends the moment the user lifts the key,
-//! and only a user still leaning on space pays it in full.
+//! These values are overridable for measurement on the target machine. Lowering
+//! fallback safety limits is not a substitute for avoiding unnecessary waits.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Let an editor publish a captured Space when its preceding text still matches.
+#[cfg(target_os = "windows")]
+pub const TRIGGER_SPACE_WAIT: Duration = Duration::from_millis(12);
 
 /// The timing policy for injecting a correction.
 ///
@@ -43,11 +29,9 @@ use std::time::Duration;
 pub struct Injection {
     /// Gap between a synthetic key-down and its matching key-up.
     ///
-    /// macOS only — the other two platforms submit press and release together
-    /// and never sleep between them. 50 µs was measured to be too short: a
-    /// backspace would go missing (leaving the original first letter behind) or
-    /// a retyped key would be lost entirely. The floor is somewhere between
-    /// that and here, and is a property of the machine, not of the code.
+    /// macOS fallback keyboard events only; native range edits need no key pacing.
+    /// Keystroke injection previously lost events at 50 µs, so retain the
+    /// calibrated gaps when the selected text must be replaced through Quartz.
     pub press_gap: Duration,
 
     /// Gap between one injected key and the next, for the same reason as
@@ -80,9 +64,9 @@ pub struct Injection {
     /// Longest the injector will wait for the key that *ended* the word —
     /// space or enter — to come back up.
     ///
-    /// Its own setting because it is the one key guaranteed to still be held:
-    /// pressing it is what asked for the correction. Nothing can be injected
-    /// around that. A release sent from the injector is dropped by the kernel
+    /// Used by Linux's `uinput` fallback, not native text edits or compositor
+    /// input. Pressing Space asks for correction while that key is still held.
+    /// A release sent from the injector is dropped by the kernel
     /// before any compositor sees it (key state is per input device, and the
     /// injector never pressed the key), and a press sent while the real key is
     /// down stays swallowed no matter how many times it is repeated — measured
@@ -149,29 +133,31 @@ pub struct Injection {
 
 /// The shipped policy for this platform.
 ///
-/// The per-key gaps are macOS's, because macOS is the only platform that paces
-/// keys at all; the other two leave them unread rather than pretend to a
-/// different value.
+/// The per-key gaps pace macOS fallback text events. Native range edits instead
+/// wait for the application to confirm its text and caret.
 pub const DEFAULTS: Injection = Injection {
     press_gap: Duration::from_micros(700),
     inter_key_gap: Duration::from_micros(700),
     settle: Duration::from_millis(1),
-    // Linux can afford a much tighter ceiling than the other two: `uinput`
-    // events are submitted as one batch to the kernel rather than posted
-    // through a compositor's queue, so a slightly early injection is recovered
-    // from instead of scrambled.
+    // Linux's fallback declines replay if a conflicting physical key remains
+    // held after this ceiling. It does not inject early on timeout.
     #[cfg(target_os = "linux")]
     held_release_timeout: Duration::from_millis(40),
     #[cfg(not(target_os = "linux"))]
     held_release_timeout: Duration::from_millis(150),
     // Long enough to outlast a deliberate keypress rather than a brisk one.
-    // Only Linux ever waits on this: macOS and Windows insert the trailing
-    // space as *text* alongside the corrected word, so there is no key to be
-    // swallowed and nothing to wait for.
+    // Only Linux's uinput fallback waits on this. Text and compositor routes
+    // avoid sending Space through a physically held Space position.
     terminator_release_timeout: Duration::from_millis(600),
     held_poll: Duration::from_micros(100),
     device_settle: Duration::from_millis(300),
+    #[cfg(target_os = "macos")]
+    layout_confirm: Duration::from_millis(300),
+    #[cfg(not(target_os = "macos"))]
     layout_confirm: Duration::from_millis(180),
+    #[cfg(target_os = "macos")]
+    layout_poll: Duration::from_millis(2),
+    #[cfg(not(target_os = "macos"))]
     layout_poll: Duration::from_micros(500),
     // Measured against a reader deliberately held behind, 50 corrections of a
     // sixteen-letter word at each setting:
@@ -285,6 +271,17 @@ pub fn pause(gap: Duration) {
     }
 }
 
+/// Wait for the next check, clamping the sleep to the time left.
+/// Returns false if the timeout has already elapsed.
+pub fn pause_for_poll(started: Instant, timeout: Duration, interval: Duration) -> bool {
+    let remaining = timeout.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return false;
+    }
+    pause(interval.min(remaining));
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +320,15 @@ mod tests {
         // not "sleep for the smallest amount the OS will give you".
         assert!(Duration::ZERO.is_zero());
         pause(Duration::ZERO);
+    }
+
+    #[test]
+    fn a_long_poll_interval_does_not_extend_the_timeout() {
+        let start = Instant::now();
+        let timeout = Duration::from_millis(10);
+        let interval = Duration::from_secs(5);
+        pause_for_poll(start, timeout, interval);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(!pause_for_poll(start, timeout, interval));
     }
 }

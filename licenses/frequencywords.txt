@@ -1,0 +1,21 @@
+English and Hebrew frequency ranks from FrequencyWords (Hermit Dave)
+
+Source: FrequencyWords 2018 English and Hebrew 50,000-word lists.
+https://github.com/hermitdave/FrequencyWords/tree/525f9b560de45753a5ea01069454e72e9aa541c6/content/2018
+
+FrequencyWords publishes these lists under Creative Commons
+Attribution-ShareAlike 4.0 International (CC BY-SA 4.0).
+https://github.com/hermitdave/FrequencyWords/blob/525f9b560de45753a5ea01069454e72e9aa541c6/README.md#license
+https://creativecommons.org/licenses/by-sa/4.0/
+
+ReCast removed raw occurrence counts, preserving the word order as rank in
+en_freq.txt and he_freq.txt. ReCast also added the two-letter and longer words
+consisting solely of Hebrew letters from the Hebrew list to he_dict.txt. The
+rank lists and these dictionary additions are distributed under CC BY-SA 4.0.
+The full license text is included in licenses/hebrew-wiktionary.txt.
+
+FrequencyWords generated the lists from the tokenized OpenSubtitles2018 corpus
+distributed through OPUS. ReCast bundles derived ranks.
+Pierre Lison, Jörg Tiedemann, and Milen Kouylekov (2018).
+OpenSubtitles2018: Statistical Rescoring of Sentence Alignments in Large,
+Noisy Parallel Corpora. LREC 2018. https://aclanthology.org/L18-1275/

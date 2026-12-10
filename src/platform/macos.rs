@@ -1,16 +1,20 @@
-use super::engine::{self, Engine, Plan, Platform};
+use super::engine::{self, Engine, Injection, Plan, Platform};
 use super::textkeys;
 use crate::dictionary::Dict;
 use crate::types::{AppControl, Language};
 use rdev::Key;
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, SystemTime};
 type Typed = engine::Typed<Key>;
+
+const T3_BUNDLE_ID: &str = "com.t3tools.t3code";
 
 pub struct Mac;
 impl Platform for Mac {
+    const VERIFIED_REPLACEMENT: bool = true;
     type Key = Key;
     type Retype = String;
     type Injector = AtomicBool;
@@ -54,9 +58,6 @@ impl Platform for Mac {
     fn retype_original(keys: &[Typed], lang: Language) -> String {
         engine::reading::<Self>(keys, lang)
     }
-    fn retype_layout(_: &[Typed], text: &str, _: Language) -> Option<String> {
-        textkeys::retype_text(text)
-    }
     fn retype_text(text: &str) -> Option<String> {
         textkeys::retype_text(text)
     }
@@ -66,20 +67,39 @@ impl Platform for Mac {
     fn append_retype(text: &mut String, tail: String) {
         text.push_str(&tail);
     }
-    fn buffer_after(text: &String) -> Vec<Typed> {
-        textkeys::buffer_after(text)
+    fn buffer_after(text: &String, lang: Language) -> Vec<Typed> {
+        textkeys::buffer_after(text, lang)
     }
     fn injecting_flag(injector: &AtomicBool) -> Option<&AtomicBool> {
         Some(injector)
     }
-    fn injection_finished() -> bool {
-        // Reserved before deletion starts, so releasing input cannot fail to allocate.
+    fn injection_started(injector: &AtomicBool) -> bool {
+        injector.load(Ordering::Relaxed)
+    }
+    fn prepare_injection(
+        engine: &Engine<Self>,
+        plan: &Plan<Self>,
+        generation: u64,
+        target_layout: Option<Language>,
+    ) -> bool {
+        if begin_injection(engine, generation).is_none() {
+            return false;
+        }
+        plan.preserves_buffered_layout(&engine.buffered(), Self::current_layout(), target_layout)
+    }
+    fn injection_finished() {
+        // Reserved before editing starts, so releasing input cannot fail to allocate.
         let input = crate::types::lock_forgiving(deferred_input());
-        let invalidates = unsafe { !deferred_gestures_only(&input.input.events) };
         if let Some(marker) = &input.finish {
             unsafe { CGEventPost(KCG_HID_EVENT_TAP, marker.event) };
         }
-        invalidates
+    }
+    fn input_replay_pending(_: &AtomicBool) -> bool {
+        let input = crate::types::lock_forgiving(deferred_input());
+        input.input.active || input.replaying
+    }
+    fn capture_pending(injector: &AtomicBool) -> bool {
+        Self::input_replay_pending(injector)
     }
     fn input_allowed() -> bool {
         use objc::{class, msg_send, sel, sel_impl};
@@ -105,7 +125,11 @@ impl Platform for Mac {
         unsafe { AXUIElementGetPid(focus.0, &mut pid) == 0 && pid == std::process::id() as i32 }
     }
     fn focus() -> Option<Focus> {
-        focused_target()
+        editor_focus(
+            focused_target,
+            || system_focus_attribute("AXFocusedApplication"),
+            enable_t3_accessibility,
+        )
     }
     fn app_id(focus: &Focus) -> Option<String> {
         use cocoa::base::{id, nil};
@@ -174,7 +198,7 @@ impl Platform for Mac {
             empty
         }
     }
-    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Vec<Typed>> {
+    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<Key>> {
         inject(engine, plan, generation)
     }
 }
@@ -229,6 +253,7 @@ const KCG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 /// Caps Lock's flag. Unlike the others it is a latch: the bit *is* the state,
 /// rather than saying whether a key is being held.
 const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
+const SHORTCUT_FLAGS: u64 = 0x009c_0000; // Ctrl, Option, Command, Fn
 
 // Sent by the OS (not the user) when it forcibly disables our tap: either a
 // callback ran too long (`ByTimeout`) or a security / user-input event tripped
@@ -280,7 +305,7 @@ extern "C" {
     fn CGEventSetFlags(event: CGEventRef, flags: u64);
     fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
 
-    // Text injection (see `paste_text`). A keyboard event carrying a Unicode
+    // Text injection (see `text_events`). A keyboard event carrying a Unicode
     // string inserts the whole string at once, independent of the active
     // layout — the OS treats it as typed text rather than key positions.
     fn CGEventCreateKeyboardEvent(
@@ -292,6 +317,13 @@ extern "C" {
         event: CGEventRef,
         string_length: usize,
         unicode_string: *const u16,
+    );
+    #[cfg(test)]
+    fn CGEventKeyboardGetUnicodeString(
+        event: CGEventRef,
+        max_length: usize,
+        actual_length: *mut usize,
+        text: *mut u16,
     );
     fn CGEventPost(tap: u32, event: CGEventRef);
 }
@@ -394,7 +426,7 @@ fn key_from_code(code: u16) -> Key {
         33 => Key::LeftBracket,
         34 => Key::KeyI,
         35 => Key::KeyP,
-        36 => Key::Return,
+        36 | 76 => Key::Return,
         37 => Key::KeyL,
         38 => Key::KeyJ,
         39 => Key::Quote,
@@ -453,6 +485,16 @@ static CTX: OnceLock<Arc<Engine<Mac>>> = OnceLock::new();
 fn navigation_keycodes_reset_text() {
     for code in [114, 115, 116, 117, 119, 121, 123, 124, 125, 126] {
         assert!(textkeys::is_reset(key_from_code(code)), "keycode {code}");
+    }
+}
+
+#[test]
+fn return_and_keypad_enter_share_submission_semantics() {
+    for code in [36, 76] {
+        let key = key_from_code(code);
+        assert!(Mac::is_terminator(key), "keycode {code}");
+        assert!(Mac::is_line_break(key), "keycode {code}");
+        assert!(!preview_acceptance_key(key, 0), "keycode {code}");
     }
 }
 
@@ -528,6 +570,7 @@ impl<T> DeferredInput<T> {
 struct NativeDeferredInput {
     input: DeferredInput<DeferredEvent>,
     finish: Option<DeferredEvent>,
+    replaying: bool,
 }
 fn deferred_input() -> &'static Mutex<NativeDeferredInput> {
     static INPUT: OnceLock<Mutex<NativeDeferredInput>> = OnceLock::new();
@@ -549,50 +592,67 @@ fn arm_deferred_input(engine: &Engine<Mac>, generation: u64) -> Option<()> {
     let event = keyboard_event_with_tag(0, false, false, tag)?;
     input.input.begin();
     input.finish = Some(DeferredEvent { kind: 0, event });
-    engine.injector.store(true, Ordering::Relaxed);
     Some(())
 }
 
-fn gesture_input(kind: u32, key: Key, flags: u64) -> bool {
-    match kind {
-        KCG_EVENT_FLAGS_CHANGED => Mac::is_modifier(key),
-        KCG_EVENT_KEY_UP => true,
-        KCG_EVENT_KEY_DOWN => key == Key::Space && flags & 0x001d_0000 == 0,
-        _ => false,
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReplayContext {
+    Gestures,
+    Typing,
+    Unknown,
 }
 
-unsafe fn deferred_gestures_only(events: &[DeferredEvent]) -> bool {
-    queued_gestures(events.iter().map(|event| {
-        let key = key_from_code(
-            CGEventGetIntegerValueField(event.event, KCG_KEYBOARD_EVENT_KEYCODE) as u16,
-        );
-        (event.kind, key, CGEventGetFlags(event.event))
-    }))
-}
-
-fn queued_gestures(events: impl Iterator<Item = (u32, Key, u64)>) -> bool {
-    let mut held = HashMap::new();
+fn replay_context(events: impl Iterator<Item = (u32, Key, u64)>) -> ReplayContext {
+    let mut held = HashSet::new();
+    let mut typing = false;
+    let mut non_shift_modifier = false;
     for (kind, key, flags) in events {
-        if !gesture_input(kind, key, flags) {
-            return false;
-        }
-        if kind == KCG_EVENT_FLAGS_CHANGED {
-            if let Some(bit) = device_flag(key) {
-                if flags & bit != 0 {
-                    held.insert(key, ());
-                } else {
-                    held.remove(&key);
+        match kind {
+            KCG_EVENT_FLAGS_CHANGED if Mac::is_modifier(key) => {
+                non_shift_modifier |= key != Key::ShiftLeft && key != Key::ShiftRight;
+                if let Some(bit) = device_flag(key) {
+                    if flags & bit != 0 {
+                        held.insert(key);
+                    } else {
+                        held.remove(&key);
+                    }
                 }
             }
+            KCG_EVENT_KEY_UP => {}
+            KCG_EVENT_KEY_DOWN
+                if key == Key::Space && flags & (SHORTCUT_FLAGS | FLAG_ALPHA_SHIFT) == 0 => {}
+            KCG_EVENT_KEY_DOWN
+                if flags & SHORTCUT_FLAGS == 0
+                    && (Mac::english_char_plain(key).is_some()
+                        || Mac::hebrew_char(key).is_some()) =>
+            {
+                typing = true;
+            }
+            _ => return ReplayContext::Unknown,
         }
     }
-    // An unfinished hold must not acquire a fresh tap timestamp at replay time.
-    held.is_empty()
+    if typing && !non_shift_modifier {
+        ReplayContext::Typing
+    } else if !typing && held.is_empty() {
+        ReplayContext::Gestures
+    } else {
+        ReplayContext::Unknown
+    }
 }
 
-fn within_gesture_window(pressed: u64, released: u64, ceiling: std::time::Duration) -> bool {
-    released >= pressed && u128::from(released - pressed) <= ceiling.as_nanos()
+fn replay_capture_start(
+    events: impl ExactSizeIterator<Item = (u32, Key, u64)> + DoubleEndedIterator + Clone,
+) -> Option<usize> {
+    if replay_context(events.clone()) != ReplayContext::Unknown {
+        return Some(0);
+    }
+    // An edit or submission can leave a later, independent word in the same batch.
+    let boundary = events.clone().rposition(|(kind, key, flags)| match kind {
+        KCG_EVENT_LEFT_MOUSE_UP | KCG_EVENT_RIGHT_MOUSE_UP | KCG_EVENT_OTHER_MOUSE_UP => true,
+        KCG_EVENT_KEY_DOWN => Mac::is_line_break(key) && flags & SHORTCUT_FLAGS == 0,
+        _ => false,
+    })?;
+    (replay_context(events.skip(boundary + 1)) != ReplayContext::Unknown).then_some(boundary)
 }
 
 unsafe fn replay_deferred(
@@ -600,46 +660,24 @@ unsafe fn replay_deferred(
     proxy: CGEventTapProxy,
     events: Vec<DeferredEvent>,
 ) {
-    let gestures_only = deferred_gestures_only(&events);
-    let mut modifier_down = HashMap::new();
-    let mut action_released = None;
-    if !gestures_only {
+    let capture_start = replay_capture_start(events.iter().map(|event| {
+        let key = key_from_code(
+            CGEventGetIntegerValueField(event.event, KCG_KEYBOARD_EVENT_KEYCODE) as u16,
+        );
+        (event.kind, key, CGEventGetFlags(event.event))
+    }));
+    if capture_start != Some(0) {
         ctx.forget_everything();
     }
-    for event in events {
-        if gestures_only {
-            if event.kind == KCG_EVENT_FLAGS_CHANGED {
-                let key = key_from_code(CGEventGetIntegerValueField(
-                    event.event,
-                    KCG_KEYBOARD_EVENT_KEYCODE,
-                ) as u16);
-                let timestamp = CGEventGetTimestamp(event.event);
-                if let Some(bit) = device_flag(key) {
-                    if CGEventGetFlags(event.event) & bit != 0 {
-                        modifier_down.insert(key, timestamp);
-                    } else {
-                        let mut state = crate::types::lock_forgiving(&ctx.state);
-                        let action = state.action_down.is_some();
-                        if modifier_down.remove(&key).is_some_and(|pressed| {
-                            !within_gesture_window(pressed, timestamp, engine::TAP_MAX)
-                        }) {
-                            state.action_down = None;
-                            state.completion_down = None;
-                        }
-                        if action {
-                            if action_released.is_some_and(|previous| {
-                                !within_gesture_window(
-                                    previous,
-                                    timestamp,
-                                    engine::DOUBLE_TAP_WINDOW,
-                                )
-                            }) {
-                                state.last_action_tap = None;
-                            }
-                            action_released = Some(timestamp);
-                        }
-                    }
-                }
+    for (index, event) in events.into_iter().enumerate() {
+        if capture_start.is_some_and(|start| index >= start) {
+            if capture_start == Some(index)
+                && matches!(
+                    event.kind,
+                    KCG_EVENT_LEFT_MOUSE_UP | KCG_EVENT_RIGHT_MOUSE_UP | KCG_EVENT_OTHER_MOUSE_UP
+                )
+            {
+                ctx.mouse_click();
             }
             capture_event(ctx, event.kind, event.event);
         } else {
@@ -659,6 +697,7 @@ unsafe fn replay_deferred(
                     state.caps_lock = CGEventGetFlags(event.event) & FLAG_ALPHA_SHIFT != 0;
                     crate::layout::invalidate();
                 }
+                KCG_EVENT_FLAGS_CHANGED if key == Key::Function => crate::layout::invalidate(),
                 KCG_EVENT_FLAGS_CHANGED => {
                     if let Some(bit) = device_flag(key) {
                         if CGEventGetFlags(event.event) & bit != 0 {
@@ -697,6 +736,14 @@ unsafe extern "C" fn tap_callback(
         }
         if let Some(ctx) = CTX.get() {
             ctx.forget_everything();
+            {
+                // Releases can pass while the tap is disabled. The next
+                // ordinary key event will resynchronize physical modifiers.
+                let mut state = crate::types::lock_forgiving(&ctx.state);
+                state.held_keys.clear();
+                state.layout_hotkey = false;
+            }
+            crate::layout::invalidate();
             if !ctx.injector.load(Ordering::Relaxed) {
                 // A finish posted while the tap was disabled may have been missed.
                 Mac::injection_finished();
@@ -717,11 +764,14 @@ unsafe extern "C" fn tap_callback(
             let events = input.input.finish(marker as u32);
             if events.is_some() {
                 input.finish.take();
+                input.replaying = true;
             }
             events
         };
         if let Some(events) = events {
             replay_deferred(ctx, proxy, events);
+            crate::types::lock_forgiving(deferred_input()).replaying = false;
+            ctx.resume_after_replacement();
         }
         // Even stale markers must never reach the application as keyboard input.
         return std::ptr::null_mut();
@@ -791,6 +841,7 @@ fn preview_acceptance_key(key: Key, flags: u64) -> bool {
 }
 
 unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEventRef) {
+    let timestamp = SystemTime::UNIX_EPOCH + Duration::from_nanos(CGEventGetTimestamp(cg_event));
     match event_type {
         KCG_EVENT_KEY_DOWN => {
             let flags = CGEventGetFlags(cg_event);
@@ -808,15 +859,20 @@ unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEve
                     }
                 }
             }
-            ctx.key_press(key);
+            ctx.key_event(key, true, timestamp);
         }
         KCG_EVENT_KEY_UP => {
             let code = CGEventGetIntegerValueField(cg_event, KCG_KEYBOARD_EVENT_KEYCODE) as u16;
-            ctx.key_release(key_from_code(code));
+            ctx.key_event(key_from_code(code), false, timestamp);
         }
         KCG_EVENT_FLAGS_CHANGED => {
             let code = CGEventGetIntegerValueField(cg_event, KCG_KEYBOARD_EVENT_KEYCODE) as u16;
-            handle_flags_changed(ctx, key_from_code(code), CGEventGetFlags(cg_event));
+            handle_flags_changed(
+                ctx,
+                key_from_code(code),
+                CGEventGetFlags(cg_event),
+                timestamp,
+            );
         }
         KCG_EVENT_LEFT_MOUSE_DOWN
         | KCG_EVENT_RIGHT_MOUSE_DOWN
@@ -838,7 +894,13 @@ unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEve
 /// The documented `kCGEventFlagMask*` constants say "a shift is down" without
 /// saying which one, so the *device-dependent* bits are what distinguish left
 /// from right — and this whole feature is built on telling them apart.
-fn handle_flags_changed(ctx: &Arc<Engine<Mac>>, key: Key, flags: u64) {
+fn handle_flags_changed(ctx: &Arc<Engine<Mac>>, key: Key, flags: u64, timestamp: SystemTime) {
+    if key == Key::Function {
+        // Globe/Fn can switch input sources or open the Character Viewer.
+        ctx.forget_everything();
+        crate::layout::invalidate();
+        return;
+    }
     if key == Key::CapsLock {
         // A latch rather than a held key: the flag is the state itself.
         ctx.caps_lock_changed(flags & FLAG_ALPHA_SHIFT != 0);
@@ -848,11 +910,7 @@ fn handle_flags_changed(ctx: &Arc<Engine<Mac>>, key: Key, flags: u64) {
     let Some(bit) = device_flag(key) else {
         return;
     };
-    if flags & bit != 0 {
-        ctx.key_press(key);
-    } else {
-        ctx.key_release(key);
-    }
+    ctx.key_event(key, flags & bit != 0, timestamp);
 }
 
 /// The device-dependent flag bit for one side of a modifier pair, for the
@@ -1113,10 +1171,7 @@ pub fn setup_guidance() -> bool {
         match action {
             SetupAction::Start => {
                 if let Some(path) = &marker {
-                    if let Some(parent) = path.parent() {
-                        let _ = std::fs::create_dir_all(parent);
-                        let _ = std::fs::write(path, "Setup completed\n");
-                    }
+                    let _ = crate::settings::write_atomic(path, "Setup completed\n");
                 }
                 return true;
             }
@@ -1141,7 +1196,12 @@ pub fn setup_guidance() -> bool {
                     );
                 }
             }
-            SetupAction::Quit => return false,
+            SetupAction::Quit => match crate::daemon::stop_launch_agent(std::process::id()) {
+                Ok(_) => return false,
+                Err(error) => {
+                    crate::notify::dialog("Could not quit ReCast", &error.to_string(), &["OK"]);
+                }
+            },
         }
     }
 }
@@ -1167,7 +1227,7 @@ pub fn setup_event_tap(
 
     // Silent on the way up, like Linux and Windows: the banner has already
     // greeted a terminal launch, and under the LaunchAgent this would only
-    // ever land in /tmp/recast.out.log.
+    // ever land in the LaunchAgent log.
     let ctx = Engine::<Mac>::new(en_dict, he_dict, control, AtomicBool::new(false));
 
     if CTX.set(ctx).is_err() {
@@ -1233,29 +1293,48 @@ fn keyboard_event_with_tag(code: u16, down: bool, shift: bool, tag: i64) -> Opti
     }
 }
 
-fn post_key(key: Key, down: bool, shift: bool) -> Option<()> {
-    let code = (0..128).find(|&code| key_from_code(code) == key)?;
-    let event = keyboard_event(code, down, shift)?;
-    unsafe {
-        CGEventPost(KCG_HID_EVENT_TAP, event);
-        CFRelease(event as _);
-    }
-    Some(())
-}
-
-fn paste_text(text: &str) -> Option<()> {
-    super::unicode_text_events(text, |utf16, down| unsafe {
-        // A press/release pair: some applications only act on one of the two,
-        // and the string is attached to both so either order works.
+// Allocate the entire fallback before selecting any text.
+fn text_events(text: &str, one_character_per_key: bool) -> Option<Vec<DeferredEvent>> {
+    let mut events = Vec::new();
+    let mut emit = |utf16: &[u16], down| unsafe {
         let event = keyboard_event(0, down, false)?;
         CGEventKeyboardSetUnicodeString(event, utf16.len(), utf16.as_ptr());
-        CGEventPost(KCG_HID_EVENT_TAP, event);
-        CFRelease(event as *const c_void);
+        events.push(DeferredEvent {
+            kind: if down {
+                KCG_EVENT_KEY_DOWN
+            } else {
+                KCG_EVENT_KEY_UP
+            },
+            event,
+        });
         Some(())
-    })
+    };
+    if one_character_per_key {
+        for ch in text.chars() {
+            let mut units = [0; 2];
+            let scalar = ch.encode_utf16(&mut units);
+            emit(scalar, true)?;
+            emit(scalar, false)?;
+        }
+    } else {
+        super::unicode_text_events(text, emit)?;
+    }
+    Some(events)
 }
 
-fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Vec<Typed>> {
+fn post_events(events: &[DeferredEvent]) {
+    let timing = crate::timing::injection();
+    for event in events {
+        unsafe { CGEventPost(KCG_HID_EVENT_TAP, event.event) };
+        crate::timing::pause(if event.kind == KCG_EVENT_KEY_DOWN {
+            timing.press_gap
+        } else {
+            timing.inter_key_gap
+        });
+    }
+}
+
+fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Injection<Key>> {
     let Plan {
         expected,
         erase,
@@ -1263,92 +1342,25 @@ fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Vec<
         terminator,
         verify,
     } = plan;
-    let gaps = crate::timing::injection();
-    if terminator == Some(Key::Return) {
+    if terminator == Some(Key::Return) || expected.chars().count() != erase {
         return None;
     }
-    if !engine.replacement_valid(generation) {
-        return None;
-    }
-    begin_injection(engine, generation)?;
+    let focus = engine.replacement_focus(generation).flatten()?;
     let buf = engine.buffered();
-    if let Some(check) = &verify {
-        // A verified replacement must land atomically or not at all; input
-        // that arrived while the worker was queued moves the caret.
-        if !buf.is_empty() {
-            return None;
-        }
-        let focus = focused_target()?;
-        replace_expected_suffix(engine, &focus, check, &text, generation)?;
-        return Some(Vec::new());
-    }
-    let focus = focused_target()?;
+    let layout = verify.or_else(Mac::current_layout)?;
+    let suffix = engine::reading::<Mac>(&buf, layout);
+    let replacement = format!(
+        "{text}{}{suffix}",
+        if terminator.is_some() { " " } else { "" }
+    );
+    let expected = format!("{expected}{suffix}");
     if Mac::app_id(&focus).as_deref() == Some("com.apple.Spotlight") {
-        let replacement = format!("{text}{}", if terminator.is_some() { " " } else { "" });
-        replace_spotlight_query(engine, &focus, &expected, &replacement, &buf, generation)?;
-        return Some(buf);
-    }
-    // Prefer a single native text edit when the control exposes a writable range.
-    if buf.is_empty() {
-        let replacement = format!("{text}{}", if terminator.is_some() { " " } else { "" });
-        if replace_expected_suffix(engine, &focus, &expected, &replacement, generation).is_some() {
-            return Some(buf);
-        }
-        if !engine.replacement_valid(generation) {
-            return None;
-        }
-    }
-    // A host selection is not a counted run of characters: its first Backspace
-    // would delete the selection rather than one character of our tracked word.
-    if selected_range(&focus).is_some_and(|range| range.length != 0) {
-        return None;
-    }
-    // Press + release a single key with pacing that macOS won't drop. Only the
-    // backspaces and the odd replayed key go through this; the replacement
-    // text uses bounded Unicode event payloads.
-    let tap_key = |k: Key, shift: bool| {
-        post_key(k, true, shift)?;
-        crate::timing::pause(gaps.press_gap);
-        post_key(k, false, shift)?;
-        crate::timing::pause(gaps.inter_key_gap);
-        Some(())
-    };
-
-    let delete_count = erase + buf.len();
-    for _ in 0..delete_count {
-        if !engine.replacement_valid(generation) {
-            return None;
-        }
-        tap_key(Key::Backspace, false)?;
-    }
-    if !engine.replacement_valid(generation) {
-        return None;
-    }
-    match terminator {
-        // The trailing space is part of the same paste, so nothing has to be
-        // pressed at all.
-        Some(_) => {
-            paste_text(&format!("{text} "))?;
-        }
-        // Explicit offers already include any tracked trailing spaces.
-        None => {
-            paste_text(&text)?;
-        }
-    }
-    // Keys the user managed to type while we were replacing: replayed as keys
-    // (they are physical key positions, not text) once the word is back, with
-    // the shift the user held so a capital stays a capital.
-    for t in buf.iter() {
-        if !engine.replacement_valid(generation) {
-            return None;
-        }
-        tap_key(t.key, t.shift)?;
+        replace_spotlight_query(engine, &focus, &expected, &replacement, generation)?;
+    } else {
+        replace_expected_suffix(engine, &focus, &expected, &replacement, generation)?;
     }
 
-    // The last injected key already paid `inter_key_gap`, and settling is the
-    // same kind of wait for the same events — so only the difference is owed.
-    crate::timing::pause(gaps.settle.saturating_sub(gaps.inter_key_gap));
-    Some(buf)
+    Some(Injection::Verified(buf))
 }
 
 /// An owned accessibility element; identity is compared with CFEqual, never by
@@ -1380,8 +1392,13 @@ extern "C" {
     fn AXIsProcessTrustedWithOptions(
         options: core_foundation_sys::dictionary::CFDictionaryRef,
     ) -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
     fn AXUIElementCreateSystemWide() -> *const c_void;
     fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
+    fn AXUIElementCopyAttributeNames(
+        element: *const c_void,
+        names: *mut core_foundation_sys::array::CFArrayRef,
+    ) -> i32;
     fn AXUIElementCopyAttributeValue(
         element: *const c_void,
         attribute: core_foundation_sys::string::CFStringRef,
@@ -1404,8 +1421,13 @@ extern "C" {
 
 }
 
-/// Keep AX ownership local. Never fetch the full document or the clipboard.
 fn ax_attribute(focus: &Focus, name: &str) -> Option<core_foundation::base::CFType> {
+    read_ax_attribute(focus, name).ok()
+}
+
+const AX_ERROR_FAILURE: i32 = -25200;
+
+fn read_ax_attribute(focus: &Focus, name: &str) -> Result<core_foundation::base::CFType, i32> {
     use core_foundation::{
         base::{CFType, TCFType},
         string::CFString,
@@ -1414,9 +1436,12 @@ fn ax_attribute(focus: &Focus, name: &str) -> Option<core_foundation::base::CFTy
     let mut value = std::ptr::null();
     unsafe {
         AXUIElementSetMessagingTimeout(focus.0, 0.05);
-        (AXUIElementCopyAttributeValue(focus.0, name.as_concrete_TypeRef(), &mut value) == 0
-            && !value.is_null())
-        .then(|| CFType::wrap_under_create_rule(value))
+        let status = AXUIElementCopyAttributeValue(focus.0, name.as_concrete_TypeRef(), &mut value);
+        match status {
+            0 if !value.is_null() => Ok(CFType::wrap_under_create_rule(value)),
+            0 => Err(AX_ERROR_FAILURE),
+            status => Err(status),
+        }
     }
 }
 
@@ -1469,6 +1494,7 @@ fn replace_selected_text(
         string::CFString,
     };
     use core_foundation_sys::base::CFRange;
+    begin_injection(engine, generation)?;
     let text_attribute = CFString::new("AXSelectedText");
     let range_attribute = CFString::new("AXSelectedTextRange");
     unsafe {
@@ -1500,6 +1526,7 @@ fn replace_selected_text(
         }
         // Write just the selection. Unsupported controls are left unchanged;
         // never fall back to replacing the entire document.
+        engine.injector.store(true, Ordering::Relaxed);
         if AXUIElementSetAttributeValue(
             focus.0,
             text_attribute.as_concrete_TypeRef(),
@@ -1528,7 +1555,95 @@ fn replace_selected_text(
     }
 }
 
+// Electron may expose only a window, or no element, before its renderer tree
+// is enabled. Use the application only to negotiate access, never as the editor.
+fn editor_focus<T>(
+    mut field: impl FnMut() -> Option<T>,
+    application: impl FnOnce() -> Option<T>,
+    enable: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let initial = field();
+    let app = if initial.is_none() {
+        application()
+    } else {
+        None
+    };
+    if enable(initial.as_ref().or(app.as_ref())?) {
+        return field();
+    }
+    initial
+}
+
+#[test]
+fn electron_focus_is_requeried_and_never_falls_back_to_the_application() {
+    for initial in [None, Some("window")] {
+        for exposed in [None, Some("composer")] {
+            let mut reads = [initial, exposed].into_iter();
+            let field = editor_focus(
+                || reads.next().unwrap(),
+                || Some("app"),
+                |target| {
+                    assert_eq!(*target, initial.unwrap_or("app"));
+                    true
+                },
+            );
+            assert_eq!(field, exposed);
+        }
+    }
+    assert_eq!(editor_focus(|| None, || Some("app"), |_| false), None);
+    assert_eq!(
+        editor_focus(|| Some("editor"), || panic!("already focused"), |_| false),
+        Some("editor")
+    );
+}
+
+fn enable_t3_accessibility(element: &Focus) -> bool {
+    use core_foundation::{base::TCFType, boolean::CFBoolean, string::CFString};
+    use std::time::{Duration, Instant};
+    static CHECKED: Mutex<(i32, Option<Instant>)> = Mutex::new((0, None));
+
+    let mut pid = 0;
+    unsafe {
+        if AXUIElementGetPid(element.0, &mut pid) != 0 || pid <= 0 {
+            return false;
+        }
+        {
+            let mut checked = crate::types::lock_forgiving(&CHECKED);
+            if checked.0 == pid && checked.1.is_none_or(|retry| Instant::now() < retry) {
+                return false;
+            }
+            // A busy renderer must not add an AX timeout to every focus check.
+            *checked = (pid, Some(Instant::now() + Duration::from_secs(1)));
+        }
+        let Some(bundle) = Mac::app_id(element) else {
+            return false;
+        };
+        if bundle != T3_BUNDLE_ID {
+            *crate::types::lock_forgiving(&CHECKED) = (pid, None);
+            return false;
+        }
+        let app = Focus(AXUIElementCreateApplication(pid));
+        if app.0.is_null() {
+            return false;
+        }
+        AXUIElementSetMessagingTimeout(app.0, 0.05);
+        let status = AXUIElementSetAttributeValue(
+            app.0,
+            CFString::new("AXManualAccessibility").as_concrete_TypeRef(),
+            CFBoolean::true_value().as_CFTypeRef(),
+        );
+        if status == 0 {
+            *crate::types::lock_forgiving(&CHECKED) = (pid, None);
+        }
+        status == 0
+    }
+}
+
 fn focused_target() -> Option<Focus> {
+    system_focus_attribute("AXFocusedUIElement")
+}
+
+fn system_focus_attribute(attribute: &str) -> Option<Focus> {
     use core_foundation::{base::TCFType, string::CFString};
     if secure_input_active() {
         return None;
@@ -1541,7 +1656,7 @@ fn focused_target() -> Option<Focus> {
         // A stalled target must not stall the global keyboard callback.
         AXUIElementSetMessagingTimeout(system.0, 0.05);
         let mut element = std::ptr::null();
-        let attribute = CFString::new("AXFocusedUIElement");
+        let attribute = CFString::new(attribute);
         let result =
             AXUIElementCopyAttributeValue(system.0, attribute.as_concrete_TypeRef(), &mut element);
         if result == 0 && !element.is_null() {
@@ -1556,6 +1671,35 @@ fn focused_target() -> Option<Focus> {
 mod setup_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn tap_timeout_discards_keys_whose_releases_may_have_been_missed() {
+        let engine = Engine::<Mac>::new(
+            Dict::of(&["receive"]),
+            Dict::of(&["שלום"]),
+            Arc::new(AppControl::new_for_test()),
+            AtomicBool::new(false),
+        );
+        {
+            let mut state = crate::types::lock_forgiving(&engine.state);
+            state.held_keys.extend([Key::Tab, Key::ControlLeft]);
+            state.action_down = Some(std::time::SystemTime::now());
+            state.layout_hotkey = true;
+        }
+        assert!(CTX.set(Arc::clone(&engine)).is_ok());
+        unsafe {
+            tap_callback(
+                std::ptr::null_mut(),
+                KCG_EVENT_TAP_DISABLED_BY_TIMEOUT,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+        }
+        let state = crate::types::lock_forgiving(&engine.state);
+        assert!(state.held_keys.is_empty());
+        assert!(!state.layout_hotkey);
+        assert!(state.action_down.is_none());
+    }
 
     #[test]
     fn preview_acceptance_defers_space_and_letters_but_never_enter_or_shortcuts() {
@@ -1595,6 +1739,30 @@ mod setup_tests {
             .unwrap();
             assert!(snapshot.contains(&(left, true)));
             assert!(snapshot.contains(&(right, true)));
+        }
+    }
+
+    #[test]
+    fn globe_key_changes_discard_old_text_and_shortcut_taps() {
+        let engine = Engine::<Mac>::new(
+            Dict::of(&["receive"]),
+            Dict::of(&["שלום"]),
+            Arc::new(AppControl::new_for_test()),
+            AtomicBool::new(false),
+        );
+        for flags in [0x0080_0000, 0] {
+            {
+                let mut state = crate::types::lock_forgiving(&engine.state);
+                state.keys.push(Typed {
+                    key: Key::KeyA,
+                    shift: false,
+                });
+                state.last_action_tap = Some(std::time::SystemTime::now());
+            }
+            handle_flags_changed(&engine, key_from_code(63), flags, SystemTime::now());
+            let state = crate::types::lock_forgiving(&engine.state);
+            assert!(state.keys.is_empty());
+            assert!(state.last_action_tap.is_none());
         }
     }
 
@@ -1657,52 +1825,125 @@ mod setup_tests {
     }
 
     #[test]
-    fn only_modifier_taps_and_plain_spaces_keep_correction_gestures() {
-        for key in [Key::ControlLeft, Key::ShiftRight, Key::CapsLock] {
-            assert!(gesture_input(KCG_EVENT_FLAGS_CHANGED, key, 0));
+    fn replay_tracks_plain_typing_and_shift_without_trusting_shortcuts_or_navigation() {
+        let space = (KCG_EVENT_KEY_DOWN, Key::Space, 0);
+        let shift = (KCG_EVENT_FLAGS_CHANGED, Key::ShiftLeft, 0x0002_0002);
+        let letter = (KCG_EVENT_KEY_DOWN, Key::KeyA, 0x0002_0002);
+        let release = (KCG_EVENT_KEY_UP, Key::KeyA, 0x0002_0002);
+        assert_eq!(
+            replay_context([space, release].into_iter()),
+            ReplayContext::Gestures
+        );
+        assert_eq!(
+            replay_context([space, shift, letter, release, space].into_iter()),
+            ReplayContext::Typing
+        );
+        for disruptive in [
+            (KCG_EVENT_KEY_DOWN, Key::KeyV, 0x0010_0000),
+            (KCG_EVENT_KEY_DOWN, Key::KeyA, 0x0008_0000),
+            (KCG_EVENT_KEY_DOWN, Key::KeyA, 0x0080_0000),
+            (KCG_EVENT_KEY_DOWN, Key::Return, 0),
+            (KCG_EVENT_KEY_DOWN, Key::Backspace, 0),
+            (KCG_EVENT_KEY_DOWN, Key::LeftArrow, 0),
+            (KCG_EVENT_FLAGS_CHANGED, Key::CapsLock, FLAG_ALPHA_SHIFT),
+            (KCG_EVENT_LEFT_MOUSE_DOWN, Key::KeyA, 0),
+            (KCG_EVENT_LEFT_MOUSE_UP, Key::KeyA, 0),
+            (KCG_EVENT_LEFT_MOUSE_DRAGGED, Key::KeyA, 0),
+        ] {
+            assert_eq!(
+                replay_context([letter, disruptive].into_iter()),
+                ReplayContext::Unknown,
+                "{disruptive:?}"
+            );
         }
-        assert!(gesture_input(KCG_EVENT_KEY_DOWN, Key::Space, 0));
-        assert!(gesture_input(KCG_EVENT_KEY_UP, Key::Space, 0x0002_0000));
-        assert!(gesture_input(KCG_EVENT_KEY_UP, Key::KeyA, 0));
-        assert!(!gesture_input(KCG_EVENT_KEY_DOWN, Key::KeyA, 0));
-        for flags in [0x0001_0000, 0x0004_0000, 0x0008_0000, 0x0010_0000] {
-            assert!(!gesture_input(KCG_EVENT_KEY_DOWN, Key::Space, flags));
-        }
-        for key in [Key::KeyA, Key::Return, Key::Backspace, Key::LeftArrow] {
-            assert!(!gesture_input(KCG_EVENT_KEY_DOWN, key, 0));
-        }
-        assert!(!gesture_input(KCG_EVENT_LEFT_MOUSE_DOWN, Key::KeyA, 0));
-        assert!(!gesture_input(KCG_EVENT_LEFT_MOUSE_UP, Key::KeyA, 0));
-        assert!(!gesture_input(KCG_EVENT_LEFT_MOUSE_DRAGGED, Key::KeyA, 0));
     }
 
     #[test]
-    fn replay_preserves_physical_hold_and_double_tap_limits() {
-        assert!(within_gesture_window(10, 300_000_010, engine::TAP_MAX));
-        assert!(!within_gesture_window(10, 300_000_011, engine::TAP_MAX));
-        assert!(within_gesture_window(
-            10,
-            500_000_010,
-            engine::DOUBLE_TAP_WINDOW
-        ));
-        assert!(!within_gesture_window(
-            10,
-            500_000_011,
-            engine::DOUBLE_TAP_WINDOW
-        ));
-        assert!(!within_gesture_window(10, 9, engine::TAP_MAX));
+    fn deferred_releases_use_physical_hold_and_double_tap_limits() {
         let down = (KCG_EVENT_FLAGS_CHANGED, Key::ControlLeft, 0x0000_0001);
         let up = (KCG_EVENT_FLAGS_CHANGED, Key::ControlLeft, 0);
-        assert!(queued_gestures([down, up].into_iter()));
-        assert!(queued_gestures([up].into_iter()));
-        assert!(!queued_gestures([down].into_iter()));
+        assert_eq!(
+            replay_context([down, up].into_iter()),
+            ReplayContext::Gestures
+        );
+        assert_eq!(replay_context([up].into_iter()), ReplayContext::Gestures);
+        assert_eq!(replay_context([down].into_iter()), ReplayContext::Unknown);
+
+        let engine = Engine::<Mac>::new(
+            Dict::of(&["receive"]),
+            Dict::of(&["שלום"]),
+            Arc::new(AppControl::new_for_test()),
+            AtomicBool::new(false),
+        );
+        // Exercise the tracked-word gesture path without desktop focus queries.
+        crate::types::lock_forgiving(&engine.state)
+            .keys
+            .push(Typed {
+                key: Key::KeyA,
+                shift: false,
+            });
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        // A release may have been queued even though capture saw the press live.
+        let dispatch = |(_, key, flags), when| handle_flags_changed(&engine, key, flags, when);
+        dispatch(down, start);
+        dispatch(up, start + engine::TAP_MAX + Duration::from_nanos(1));
+        assert!(crate::types::lock_forgiving(&engine.state)
+            .last_action_tap
+            .is_none());
+
+        let first = start + Duration::from_secs(1);
+        dispatch(down, first - engine::TAP_MAX);
+        dispatch(up, first);
+        assert_eq!(
+            crate::types::lock_forgiving(&engine.state).last_action_tap,
+            Some(first)
+        );
+        let second = first + engine::DOUBLE_TAP_WINDOW + Duration::from_nanos(1);
+        dispatch(down, second - engine::TAP_MAX);
+        dispatch(up, second);
+        assert_eq!(
+            crate::types::lock_forgiving(&engine.state).last_action_tap,
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn deferred_typing_resumes_after_a_click_or_submission() {
+        let letter = (KCG_EVENT_KEY_DOWN, Key::KeyA, 0);
+        let space = (KCG_EVENT_KEY_DOWN, Key::Space, 0);
+        let paste = (KCG_EVENT_KEY_DOWN, Key::KeyV, 0x0010_0000);
+        assert_eq!(replay_capture_start([letter, space].into_iter()), Some(0));
+        for boundary in [
+            (KCG_EVENT_LEFT_MOUSE_UP, Key::KeyA, 0),
+            (KCG_EVENT_KEY_DOWN, Key::Return, 0),
+        ] {
+            assert_eq!(
+                replay_capture_start([paste, boundary, letter, space, letter].into_iter()),
+                Some(1)
+            );
+            assert_eq!(
+                replay_capture_start([letter, boundary, paste, letter].into_iter()),
+                None
+            );
+        }
+        assert_eq!(
+            replay_capture_start(
+                [
+                    paste,
+                    (KCG_EVENT_KEY_DOWN, Key::Return, 0x0010_0000),
+                    letter
+                ]
+                .into_iter()
+            ),
+            None
+        );
     }
 
     #[test]
     #[ignore = "requires an unsandboxed macOS WindowServer; constructs events without posting"]
     fn injected_events_have_only_the_requested_modifiers() {
         // Construct events without posting them or capturing any real typing.
-        for code in [0, 36, 51] {
+        for code in [0, 36, 51, 123, 124] {
             for down in [false, true] {
                 for shift in [false, true] {
                     let event = keyboard_event(code, down, shift).unwrap();
@@ -1715,6 +1956,32 @@ mod setup_tests {
                         CFRelease(event as _);
                     }
                 }
+            }
+        }
+        for text in ["receive ".to_owned(), "שלום 🙂 ".repeat(8)] {
+            let events = text_events(&text, true).unwrap();
+            assert_eq!(events.len(), 2 * text.chars().count());
+            for kind in [KCG_EVENT_KEY_DOWN, KCG_EVENT_KEY_UP] {
+                let mut received = Vec::new();
+                for event in events.iter().filter(|event| event.kind == kind) {
+                    let mut units = [0; 20];
+                    let mut count = 0;
+                    unsafe {
+                        assert_eq!(CGEventGetFlags(event.event), 0);
+                        assert_eq!(
+                            CGEventGetIntegerValueField(event.event, EVENT_USER_DATA),
+                            RECAST_EVENT
+                        );
+                        CGEventKeyboardGetUnicodeString(
+                            event.event,
+                            units.len(),
+                            &mut count,
+                            units.as_mut_ptr(),
+                        );
+                    }
+                    received.extend_from_slice(&units[..count]);
+                }
+                assert_eq!(String::from_utf16(&received).unwrap(), text);
             }
         }
         for ticket in [1, u32::MAX] {

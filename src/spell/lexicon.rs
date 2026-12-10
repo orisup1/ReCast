@@ -22,8 +22,10 @@ const MISSPELLINGS: &[(&str, &str)] = &[
     ("becuase", "because"),
     ("cemetary", "cemetery"),
     ("committment", "commitment"),
+    ("concious", "conscious"),
     ("definately", "definitely"),
     ("enviroment", "environment"),
+    ("excercise", "exercise"),
     ("existance", "existence"),
     ("freind", "friend"),
     ("goverment", "government"),
@@ -63,6 +65,94 @@ const MISSPELLINGS: &[(&str, &str)] = &[
     ("withdrawl", "withdrawal"),
 ];
 
+/// Folded contractions that have no competing ordinary English spelling.
+pub(super) const CONTRACTIONS: &[(&str, &str)] = &[
+    ("arent", "aren't"),
+    ("couldnt", "couldn't"),
+    ("couldve", "could've"),
+    ("didnt", "didn't"),
+    ("doesnt", "doesn't"),
+    ("dont", "don't"),
+    ("hadnt", "hadn't"),
+    ("hasnt", "hasn't"),
+    ("havent", "haven't"),
+    ("isnt", "isn't"),
+    ("itll", "it'll"),
+    ("mightve", "might've"),
+    ("mustve", "must've"),
+    ("shouldnt", "shouldn't"),
+    ("shouldve", "should've"),
+    ("thatll", "that'll"),
+    ("theyll", "they'll"),
+    ("theyre", "they're"),
+    ("theyve", "they've"),
+    ("wasnt", "wasn't"),
+    ("werent", "weren't"),
+    ("weve", "we've"),
+    ("wouldnt", "wouldn't"),
+    ("wouldve", "would've"),
+    ("youll", "you'll"),
+    ("youre", "you're"),
+    ("youve", "you've"),
+];
+
+pub(super) fn missing_apostrophe(
+    word: &str,
+    dict: Dict,
+    freq: Freq,
+) -> Option<(&'static str, u32)> {
+    let index = CONTRACTIONS
+        .binary_search_by_key(&word, |&(folded, _)| folded)
+        .ok()?;
+    let (_, target) = CONTRACTIONS[index];
+    Some((target, apostrophe_form_rank(target, dict, freq)?))
+}
+
+pub(crate) fn apostrophe_form_rank(word: &str, dict: Dict, freq: Freq) -> Option<u32> {
+    crate::dictionary::english_form_rank(word, dict, freq).or_else(|| {
+        // The corpus can split a reviewed contraction at the apostrophe.
+        if !CONTRACTIONS.iter().any(|&(_, target)| target == word) {
+            return None;
+        }
+        let (fragment, _) = word.split_once('\'')?;
+        let (stem, _) = crate::dictionary::english_form(word)?;
+        dict.contains(stem).then(|| freq.rank(fragment)).flatten()
+    })
+}
+
+/// An existing apostrophe one key early or late distinguishes a contraction
+/// from a literal word such as "cant". Keep the letters and their order exact.
+pub(super) fn misplaced_apostrophe(
+    word: &str,
+    dict: Dict,
+    freq: Freq,
+) -> Option<(&'static str, u32)> {
+    let (left, right) = word.split_once('\'')?;
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    let folded = format!("{left}{right}");
+    let (target, rank) = match folded.as_str() {
+        "cant" | "wont" => {
+            let target = if folded == "cant" { "can't" } else { "won't" };
+            (
+                target,
+                crate::dictionary::english_form_rank(target, dict, freq)?,
+            )
+        }
+        _ => missing_apostrophe(&folded, dict, freq)?,
+    };
+    (left.len().abs_diff(target.find('\'')?) == 1).then_some((target, rank))
+}
+
+/// The corpus left these fragments when splitting negative contractions.
+pub(super) fn contraction_fragment(word: &str) -> bool {
+    matches!(
+        word,
+        "couldn" | "didn" | "doesn" | "hadn" | "hasn" | "isn" | "shouldn" | "wasn" | "wouldn"
+    )
+}
+
 pub(super) fn reviewed_misspelling(word: &str) -> Option<&'static str> {
     MISSPELLINGS
         .binary_search_by_key(&word, |(typed, _)| *typed)
@@ -72,11 +162,11 @@ pub(super) fn reviewed_misspelling(word: &str) -> Option<&'static str> {
 
 /// Reuse reviewed errors in regular inflections, requiring a real target word.
 /// This does not make arbitrary dictionary entries into reviewed misspellings.
-pub(super) fn reviewed_repair(word: &str, dict: Dict) -> Option<String> {
+pub(crate) fn reviewed_repair(word: &str, dict: Dict) -> Option<String> {
     if let Some(target) = reviewed_misspelling(word) {
         return Some(target.into());
     }
-    for suffix in ["s", "es", "d", "ed", "ing", "ly"] {
+    for suffix in ["s", "es", "d", "ed", "ing", "ly", "ness"] {
         let Some(stem) = word.strip_suffix(suffix).filter(|stem| stem.len() >= 4) else {
             continue;
         };
@@ -98,22 +188,6 @@ pub(super) fn reviewed_repair(word: &str, dict: Dict) -> Option<String> {
         }
     }
     None
-}
-
-/// An unranked derivative needs an attested dictionary stem. Discount its
-/// frequency evidence instead of borrowing the stem's full rank.
-pub(super) fn derived_rank(word: &str, dict: Dict, freq: Freq) -> Option<u32> {
-    if word.len() < 8 || !dict.contains(word) || freq.rank(word).is_some() {
-        return None;
-    }
-    ["mis", "un", "re", "dis", "non", "over", "under"]
-        .iter()
-        .filter_map(|prefix| word.strip_prefix(prefix))
-        .filter(|stem| stem.len() >= 4 && dict.contains(stem))
-        .filter(|stem| reviewed_repair(stem, dict).is_none())
-        .filter_map(|stem| freq.rank(stem).filter(|rank| *rank <= 10_000))
-        .map(|rank| rank.saturating_mul(4).max(10_000))
-        .min()
 }
 
 fn technical() -> Dict {

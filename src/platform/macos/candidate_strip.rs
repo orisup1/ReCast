@@ -28,7 +28,7 @@ pub(super) fn hide() {
     });
 }
 
-fn caret() -> Option<NSRect> {
+fn caret(focus: &Focus) -> Option<NSRect> {
     use core_foundation::{base::TCFType, string::CFString};
     extern "C" {
         fn AXUIElementCopyParameterizedAttributeValue(
@@ -38,9 +38,8 @@ fn caret() -> Option<NSRect> {
             result: *mut *const c_void,
         ) -> i32;
     }
-    let focus = focused_target()?;
     let caret_bounds = || -> Option<NSRect> {
-        let selection = selected_range(&focus)?;
+        let selection = selected_range(focus)?;
         let insertion = core_foundation_sys::base::CFRange {
             location: selection.location,
             length: 0,
@@ -79,7 +78,7 @@ fn caret() -> Option<NSRect> {
     caret_bounds().or_else(|| {
         // Single-line search controls (including Spotlight) may omit caret bounds.
         // Anchor below their actual field, never below an arbitrary window/document.
-        let role = ax_attribute(&focus, "AXRole")?
+        let role = ax_attribute(focus, "AXRole")?
             .downcast::<CFString>()?
             .to_string();
         if !matches!(
@@ -88,8 +87,8 @@ fn caret() -> Option<NSRect> {
         ) {
             return None;
         }
-        let position = ax_attribute(&focus, "AXPosition")?;
-        let size = ax_attribute(&focus, "AXSize")?;
+        let position = ax_attribute(focus, "AXPosition")?;
+        let size = ax_attribute(focus, "AXSize")?;
         let mut point = NSPoint::new(0., 0.);
         let mut dimensions = NSSize::new(0., 0.);
         unsafe {
@@ -123,23 +122,29 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
     }
     let ticket = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
     std::thread::spawn(move || {
-        if !engine.replacement_valid(generation) {
+        if EPOCH.load(Ordering::SeqCst) != ticket {
             return;
         }
-        let Some(anchor) = caret() else {
+        let Some((focus, anchor)) = engine
+            .replacement_focus(generation)
+            .flatten()
+            .and_then(|focus| caret(&focus).map(|anchor| (focus, anchor)))
+        else {
             if EPOCH.load(Ordering::SeqCst) == ticket {
-                engine.forget_everything();
+                engine.cancel_preview(generation);
             }
             return;
         };
-        let spotlight = focused_target().as_ref().and_then(Mac::app_id).as_deref()
-            == Some("com.apple.Spotlight");
+        let spotlight = Mac::app_id(&focus).as_deref() == Some("com.apple.Spotlight");
         dispatch::Queue::main().exec_async(move || unsafe {
-            if STOPPED.load(Ordering::Acquire) || EPOCH.load(Ordering::SeqCst) != ticket || !engine.replacement_valid(generation) { return; }
-            if choices.is_empty() { engine.forget_everything(); return; }
+            if STOPPED.load(Ordering::Acquire) || EPOCH.load(Ordering::SeqCst) != ticket { return; }
+            let valid = engine.replacement_valid_for(generation, &focus);
+            if EPOCH.load(Ordering::SeqCst) != ticket { return; }
+            if !valid { engine.cancel_preview(generation); return; }
+            if choices.is_empty() { engine.cancel_preview(generation); return; }
             let screens: id = msg_send![class!(NSScreen), screens];
             let count: usize = msg_send![screens, count];
-            if count == 0 { engine.forget_everything(); return; }
+            if count == 0 { engine.cancel_preview(generation); return; }
             let first: id = msg_send![screens, objectAtIndex: 0usize];
             let primary: NSRect = msg_send![first, frame];
             let point = NSPoint::new(anchor.origin.x, primary.size.height - anchor.origin.y - anchor.size.height);
@@ -151,16 +156,16 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
                     bounds = Some(msg_send![screen, visibleFrame]); break;
                 }
             }
-            let Some(bounds) = bounds else { engine.forget_everything(); return; };
+            let Some(bounds) = bounds else { engine.cancel_preview(generation); return; };
             // Cycling keeps the same focus context; reuse its native observers.
             let watching = WATCH.with(|slot| {
                 let mut slot = slot.borrow_mut();
                 if slot.as_ref().is_none_or(|watch| watch.generation != generation) {
-                    *slot = watch(Arc::clone(&engine), generation);
+                    *slot = watch(Arc::clone(&engine), generation, &focus);
                 }
                 slot.is_some()
             });
-            if !watching { engine.forget_everything(); return; }
+            if !watching { engine.cancel_preview(generation); return; }
             if !engine.preview_ready(generation) { return; }
             PANEL.with(|slot| {
                 let mut panel = slot.get();
@@ -355,10 +360,9 @@ fn workspace_observer_class() -> &'static objc::runtime::Class {
         class.register()
     })
 }
-fn watch(engine: Arc<Engine<Mac>>, generation: u64) -> Option<Watch> {
+fn watch(engine: Arc<Engine<Mac>>, generation: u64, focus: &Focus) -> Option<Watch> {
     use core_foundation::{base::TCFType, string::CFString};
     use core_foundation_sys::runloop::*;
-    let focus = focused_target()?;
     unsafe {
         let mut pid = 0;
         if AXUIElementGetPid(focus.0, &mut pid) != 0 {

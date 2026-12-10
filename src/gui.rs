@@ -11,6 +11,7 @@ struct App {
     last_app: Option<(String, String)>,
     last_app_check: std::time::Instant,
     error: Option<String>,
+    toggle_error: Option<String>,
     history_error: Option<String>,
     show_shortcuts: bool,
     rule_editor: Option<crate::complete::RuleEditor>,
@@ -18,7 +19,6 @@ struct App {
     health: String,
     show_practice: bool,
     practice_text: String,
-    practice_offered: bool,
     settings_page: usize,
     example: usize,
     preview_hebrew: bool,
@@ -37,18 +37,6 @@ impl eframe::App for App {
             self.last_app_check = std::time::Instant::now();
             self.health = crate::platform::status(&self.control);
             self.control.live_log.observe_health(&self.health);
-        }
-        if !self.practice_offered
-            && self
-                .control
-                .listener_ready
-                .load(std::sync::atomic::Ordering::Relaxed)
-        {
-            self.practice_offered = true;
-            if crate::practice::first_run() {
-                self.show_practice = true;
-                crate::practice::opened(&self.control);
-            }
         }
         egui::Window::new("Practice ReCast")
             .open(&mut self.show_practice)
@@ -184,12 +172,15 @@ impl eframe::App for App {
                 );
                 let response = ui.add(checkbox);
                 if response.changed() {
-                    self.control.set_enabled(enabled);
+                    self.toggle_error = self.control.set_enabled(enabled).err();
                 }
                 response.on_hover_ui(|ui| {
                     ui.label("Layout switching, spelling and completion — the one switch for all three");
                 });
                 ui.small("Turning this off keeps correction disabled after restarting ReCast.");
+                if let Some(error) = &self.toggle_error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, error);
+                }
 
                 ui.group(|ui| {
                 ui.label("Pause correction");
@@ -245,13 +236,14 @@ impl eframe::App for App {
                 let history = self.control.history();
                 ui.collapsing(format!("Recent corrections ({})", history.len()), |ui| {
                     ui.label("Expand a correction to inspect why it changed.");
-                    ui.small(format!("Undo while typing: {}. Ignoring a word prevents future automatic changes; it does not undo existing text.", crate::config::Config::global().undo_gesture()));
+                    ui.small(format!("Undo while typing: {}. Ignore this word skips future spelling fixes. Keyboard layout corrections can still apply.", crate::config::Config::global().undo_gesture()));
                     if let Some(error) = &self.history_error { ui.colored_label(egui::Color32::LIGHT_RED, error); }
                     if history.is_empty() {
                         ui.label("No corrections yet.");
                     }
                     for correction in history {
-                        let ignored = crate::complete::ignored(&correction.from);
+                        let ignore_status = correction.ignore_status();
+                        let ignored = ignore_status.is_some_and(|(_, ignored)| ignored);
                         let label = format!("\u{2068}{}\u{2069} → \u{2068}{}\u{2069} · {} · {}{}", correction.from, correction.to, correction.at.format("%H:%M:%S"), if correction.undone { "Undone" } else { "Applied" }, if ignored { " · ignored" } else { "" });
                         ui.push_id(correction.at, |ui| { ui.collapsing(label, |ui| {
                             for (label, word) in [("Original", &correction.from), ("Replacement", &correction.to)] {
@@ -260,10 +252,12 @@ impl eframe::App for App {
                                 ui.with_layout(if rtl { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) }, |ui| { ui.label(word); });
                             }
                             ui.label(correction.inspection());
-                            if ui.button(if ignored { "Allow again" } else { "Ignore this word" }).on_hover_text(if ignored { "Remove this ignored word. Separate learned exceptions still apply." } else { "Leave this word alone in future automatic corrections. You can allow it again here." }).clicked() {
-                                self.history_error = crate::complete::set_word_ignored(&correction.from, !ignored).err();
+                            if let Some((word, ignored)) = ignore_status {
+                                if ui.button(if ignored { "Allow again" } else { "Ignore this word" }).on_hover_text(if ignored { "Remove this ignored word. Separate learned exceptions still apply." } else { "Skip future spelling fixes for this word. You can allow it again here." }).clicked() {
+                                    self.history_error = crate::complete::set_word_ignored(word, !ignored).err();
+                                }
+                                if ignored { ui.small("Ignored for spelling fixes. Allow again removes it from ignored words."); }
                             }
-                            if ignored { ui.small("Protected from future automatic corrections. Allow again removes it from ignored words."); }
                         }); });
                     }
                 });
@@ -440,11 +434,12 @@ pub fn run(control: Arc<AppControl>) -> Result<(), eframe::Error> {
         "ReCast",
         opts,
         Box::new(|_cc| {
-            Box::new(App {
+            Ok(Box::new(App {
                 control,
                 last_app: None,
                 last_app_check: std::time::Instant::now(),
                 error: None,
+                toggle_error: None,
                 history_error: None,
                 show_shortcuts: false,
                 rule_editor: None,
@@ -452,12 +447,11 @@ pub fn run(control: Arc<AppControl>) -> Result<(), eframe::Error> {
                 health: "Starting…".into(),
                 show_practice: false,
                 practice_text: String::new(),
-                practice_offered: false,
                 settings_page: 0,
                 example: 0,
                 preview_hebrew: false,
                 preview: String::new(),
-            })
+            }))
         }),
     )
 }

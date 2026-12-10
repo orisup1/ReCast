@@ -20,7 +20,7 @@
 //!   run of it (see `Freq::for_each_with_prefix`) and ranking them is a short
 //!   walk using a small embedded prefix index, with no allocation per rejected
 //!   candidate.
-//! * [`expand`] — abbreviations the user wrote down themselves in
+//! * [`longest_abbreviation`] — abbreviations the user wrote down themselves in
 //!   `<config>/recast/abbrev.txt`, expanded when the word is finished — or
 //!   offered as the first completion, since a rule the user wrote by hand
 //!   beats anything inferred from a corpus.
@@ -181,11 +181,11 @@ fn phrase_boost(previous: &str, word: &str) -> f64 {
 }
 
 #[derive(Default)]
-struct Ranking<'a> {
-    context: Option<&'a PhraseContext>,
-    offset: usize,
-    exclude: Option<&'a str>,
-    all: bool,
+pub(crate) struct Ranking<'a> {
+    pub context: Option<&'a PhraseContext>,
+    pub offset: usize,
+    pub exclude: Option<&'a str>,
+    pub all: bool,
 }
 
 /// Frequency and retained personal evidence estimate likelihood. Each prefix edit
@@ -216,6 +216,7 @@ pub fn completions(prefix: &str, dict: Dict, freq: Freq) -> Vec<String> {
     completions_in_context(prefix, dict, freq, None)
 }
 
+#[cfg(test)]
 pub(crate) fn completions_in_context(
     prefix: &str,
     dict: Dict,
@@ -227,6 +228,7 @@ pub(crate) fn completions_in_context(
 
 /// Every eligible offer, for a caller that pages through choices on repeated requests.
 /// The first page uses exactly the same ranking as the bounded completion API.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn all_completions_in_context(
     prefix: &str,
     dict: Dict,
@@ -236,6 +238,7 @@ pub(crate) fn all_completions_in_context(
     completions_for_request(prefix, dict, freq, context, true)
 }
 
+#[cfg(test)]
 fn completions_for_request(
     prefix: &str,
     dict: Dict,
@@ -243,33 +246,40 @@ fn completions_for_request(
     context: Option<&PhraseContext>,
     all: bool,
 ) -> Vec<String> {
+    let expansion = expand(prefix);
+    let words = completion_words_for_request(
+        prefix,
+        dict,
+        freq,
+        Ranking {
+            context,
+            offset: usize::from(expansion.is_some()),
+            exclude: expansion.as_deref(),
+            all,
+        },
+    );
+    expansion.into_iter().chain(words).collect()
+}
+
+pub(crate) fn completion_words_for_request(
+    prefix: &str,
+    dict: Dict,
+    freq: Freq,
+    ranking: Ranking<'_>,
+) -> Vec<String> {
     let cfg = Config::global();
     if !cfg.complete_enabled {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(MAX_CANDIDATES + 1);
-    // An abbreviation is a rule the user wrote by hand — it outranks every
-    // guess, exactly as it does when the word is finished (see `plan`).
-    if let Some(text) = abbreviation(prefix) {
-        out.push(text);
-    }
-    for word in completions_from(
+    completions_from(
         prefix,
         dict,
         freq,
         cfg.complete_min_len,
         cfg.complete_max_rank,
         &saved_words(),
-        Ranking {
-            context,
-            offset: out.len(),
-            exclude: out.first().map(String::as_str),
-            all,
-        },
-    ) {
-        out.push(word);
-    }
-    out
+        ranking,
+    )
 }
 
 /// Core of [`completions`] with the tuning knobs passed in, so tests don't
@@ -327,17 +337,67 @@ fn completions_from(
     ranking: Ranking<'_>,
 ) -> Vec<String> {
     let len = prefix.chars().count();
+    if prefix.is_empty() {
+        return Vec::new();
+    }
+    if prefix.chars().any(|c| ('א'..='ת').contains(&c)) && prefix.contains(['\'', '"', '׳', '״'])
+    {
+        return hebrew_quote_completions(prefix, dict, freq, min_len, max_rank, saved, ranking);
+    }
     if prefix.contains('\'') {
         return apostrophe_completions(prefix, dict, freq, min_len, max_rank, saved, ranking);
     }
     let english = prefix.chars().all(|c| c.is_ascii_lowercase());
-    if len < min_len
-        || len > MAX_PREFIX_LEN
-        || !(english || prefix.chars().all(|c| ('א'..='ת').contains(&c)))
-    {
+    if len < min_len || len > MAX_PREFIX_LEN {
         return Vec::new();
     }
+    if !(english || prefix.chars().all(|c| ('א'..='ת').contains(&c))) {
+        // Saved identifiers can contain digits or punctuation. Only exact
+        // saved matches are eligible; do not infer edits or dictionary words.
+        if !prefix.bytes().all(|c| c.is_ascii_graphic()) {
+            return Vec::new();
+        }
+        let candidates = saved
+            .iter()
+            .filter(|word| {
+                word.starts_with(prefix)
+                    && word.len() > len
+                    && word.len() <= crate::types::MAX_WORD_KEYS
+                    && word.bytes().all(|c| c.is_ascii_graphic())
+                    && ranking.exclude != Some(word.as_str())
+            })
+            .map(|word| {
+                let rank = freq.rank(word).unwrap_or(1_000);
+                Candidate {
+                    word: word.clone(),
+                    saved: word.len() - len,
+                    rank,
+                    fallback: false,
+                    weight: f64::from(crate::personal::personal_boost(word))
+                        * ranking
+                            .context
+                            .map_or(1.0, |context| context.offer_boost(word))
+                        / (f64::from(rank) + 1.0),
+                }
+            })
+            .collect();
+        return ranked_completions(candidates, ranking.offset, ranking.all);
+    }
     let mut candidates: HashMap<String, Candidate> = HashMap::new();
+    let candidate_len = |word: &str| {
+        let word_len = word.chars().count();
+        (word_len > len && word_len <= crate::types::MAX_WORD_KEYS && ranking.exclude != Some(word))
+            .then_some(word_len)
+    };
+    let valid_saved = |word: &str| {
+        word.chars().all(|c| {
+            if english {
+                c.is_ascii_graphic()
+            } else {
+                ('א'..='ת').contains(&c) || matches!(c, '\'' | '"' | '׳' | '״')
+            }
+        })
+    };
     // Exact and edited matches compete in the same pool. A typo needs much
     // stronger frequency evidence to beat an equally useful exact match.
     // Editing a three-letter prefix is too ambiguous to compete with an exact
@@ -345,14 +405,14 @@ fn completions_from(
     let exact = if len < 4 {
         let mut exact = false;
         freq.for_each_with_prefix(prefix, |word, rank| {
-            exact |= word.chars().count() > len && rank <= max_rank && dict.contains(word);
+            exact |= rank <= max_rank && candidate_len(word).is_some() && dict.contains(word);
         });
-        exact |= saved
-            .iter()
-            .any(|word| word.starts_with(prefix) && word.chars().count() > len);
+        exact |= saved.iter().any(|word| {
+            word.starts_with(prefix) && candidate_len(word).is_some() && valid_saved(word)
+        });
         if english {
             technical_words().for_each_with_prefix(prefix, |word| {
-                exact |= word.len() > len && dict.contains(word);
+                exact |= candidate_len(word).is_some() && dict.contains(word);
             });
         }
         exact
@@ -366,11 +426,10 @@ fn completions_from(
     };
     prefixes.insert(prefix.to_owned());
     let mut consider = |word: &str, rank: u32, explicit: bool, fallback: bool, penalty: f64| {
-        let word_len = word.chars().count();
-        if word_len <= len
-            || word_len > crate::types::MAX_WORD_KEYS
-            || ranking.exclude == Some(word)
-            || candidates.contains_key(word)
+        let Some(word_len) = candidate_len(word) else {
+            return;
+        };
+        if candidates.contains_key(word)
             || (!explicit && !fallback && (rank > max_rank || !dict.contains(word)))
         {
             return;
@@ -403,14 +462,7 @@ fn completions_from(
         });
     }
     for word in saved {
-        let valid = word.chars().all(|c| {
-            if english {
-                c.is_ascii_graphic()
-            } else {
-                ('א'..='ת').contains(&c)
-            }
-        });
-        if valid && prefixes.iter().any(|p| word.starts_with(p)) {
+        if valid_saved(word) && prefixes.iter().any(|p| word.starts_with(p)) {
             consider(word, freq.rank(word).unwrap_or(1_000), true, false, 0.1);
         }
     }
@@ -513,11 +565,45 @@ fn completions_from(
             }
         }
     }
-    ranked_completions(
+    let mut out = ranked_completions(
         candidates.into_values().collect(),
         ranking.offset,
         ranking.all,
-    )
+    );
+    if ranking.all {
+        // Keep the established ranking, then make the entire exact dictionary
+        // run reachable through paging, even without corpus frequency evidence.
+        let mut seen: HashSet<String> = out.iter().cloned().collect();
+        let mut append = |word: String| {
+            if word.chars().count() > len
+                && word.chars().count() <= crate::types::MAX_WORD_KEYS
+                && ranking.exclude != Some(word.as_str())
+                && word.chars().all(|c| {
+                    if english {
+                        c.is_ascii_lowercase()
+                    } else {
+                        ('א'..='ת').contains(&c) || matches!(c, '\'' | '"')
+                    }
+                })
+                && seen.insert(word.clone())
+            {
+                out.push(word);
+            }
+        };
+        dict.for_each_with_prefix(prefix, |word| append(word.to_owned()));
+        if !english {
+            for (attached, stem_prefix) in crate::dictionary::hebrew_prefix_splits(prefix) {
+                if stem_prefix.chars().count() >= 2 {
+                    dict.for_each_with_prefix(stem_prefix, |stem| {
+                        if stem.chars().count() >= 3 {
+                            append(format!("{attached}{stem}"));
+                        }
+                    });
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Banded Damerau alignment of the typed prefix against a candidate's opening.
@@ -567,6 +653,81 @@ fn technical_words() -> Dict {
     Dict::new(include_str!(concat!(env!("OUT_DIR"), "/en_tech.blob")))
 }
 
+/// Quoted Hebrew words are exact dictionary lookups, not English suffix forms.
+/// Preserve the quote characters emitted by the user's keyboard.
+fn hebrew_quote_completions(
+    prefix: &str,
+    dict: Dict,
+    freq: Freq,
+    min_len: usize,
+    max_rank: u32,
+    saved: &[String],
+    ranking: Ranking<'_>,
+) -> Vec<String> {
+    let len = prefix.chars().count();
+    if !(min_len..=MAX_PREFIX_LEN).contains(&len)
+        || !prefix
+            .chars()
+            .all(|c| ('א'..='ת').contains(&c) || matches!(c, '\'' | '"' | '׳' | '״'))
+        || !prefix.starts_with(|c: char| ('א'..='ת').contains(&c))
+    {
+        return Vec::new();
+    }
+    let canonical = crate::dictionary::quotes::canonical(prefix);
+    let single = if prefix.contains('׳') { "׳" } else { "'" };
+    let double = if prefix.contains('״') { "״" } else { "\"" };
+    let mut candidates = HashMap::new();
+    let mut consider = |word: &str, explicit: bool| {
+        let word = crate::dictionary::quotes::canonical(word);
+        if !word.starts_with(canonical.as_ref())
+            || word.chars().count() <= len
+            || word.chars().count() > crate::types::MAX_WORD_KEYS
+            || !word
+                .chars()
+                .all(|c| ('א'..='ת').contains(&c) || matches!(c, '\'' | '"'))
+        {
+            return;
+        }
+        let rank = freq.rank(&word);
+        if !explicit && !ranking.all && rank.is_none_or(|rank| rank > max_rank) {
+            return;
+        }
+        let suffix = word[canonical.len()..]
+            .replace('\'', single)
+            .replace('"', double);
+        let word = format!("{prefix}{suffix}");
+        if ranking.exclude == Some(word.as_str()) {
+            return;
+        }
+        let fallback = !explicit && rank.is_none_or(|rank| rank > max_rank);
+        let rank = rank.unwrap_or(if explicit { 1_000 } else { 100_000 });
+        let weight = f64::from(crate::personal::personal_boost(&word))
+            * ranking
+                .context
+                .map_or(1.0, |context| context.offer_boost(&word))
+            / (f64::from(rank) + 1.0);
+        candidates.insert(
+            word.clone(),
+            Candidate {
+                saved: word.chars().count() - len,
+                word,
+                weight,
+                rank,
+                fallback,
+            },
+        );
+    };
+    dict.for_each_with_prefix(&canonical, |word| consider(word, false));
+    for word in saved {
+        consider(word, true);
+    }
+    ranked_completions(
+        candidates.into_values().collect(),
+        ranking.offset,
+        ranking.all,
+    )
+}
+
 /// Complete supported English suffixes and explicitly saved apostrophe names.
 /// Dictionary and frequency evidence validate inferred forms.
 fn apostrophe_completions(
@@ -581,11 +742,13 @@ fn apostrophe_completions(
     let Some((stem, partial)) = prefix.split_once('\'') else {
         return Vec::new();
     };
-    if !(min_len..=MAX_PREFIX_LEN).contains(&prefix.len())
-        || stem.is_empty()
-        || !stem.bytes().all(|c| c.is_ascii_lowercase())
-        || !partial.bytes().all(|c| c.is_ascii_lowercase())
-    {
+    let valid_parts = |word: &str| {
+        word.strip_suffix('\'')
+            .unwrap_or(word)
+            .split('\'')
+            .all(|part| !part.is_empty() && part.bytes().all(|c| c.is_ascii_graphic()))
+    };
+    if !(min_len..=MAX_PREFIX_LEN).contains(&prefix.len()) || !valid_parts(prefix) {
         return Vec::new();
     }
     let mut candidates = Vec::new();
@@ -594,12 +757,18 @@ fn apostrophe_completions(
             continue;
         }
         let word = format!("{stem}'{suffix}");
-        if ranking.exclude == Some(word.as_str()) {
+        if word.len() > crate::types::MAX_WORD_KEYS || ranking.exclude == Some(word.as_str()) {
             continue;
         }
-        let Some(rank) = crate::dictionary::english_form_rank(&word, dict, freq)
-            .filter(|rank| *rank <= max_rank)
-        else {
+        let direct_rank = crate::spell::apostrophe_form_rank(&word, dict, freq);
+        let Some(rank) = direct_rank.filter(|rank| *rank <= max_rank).or_else(|| {
+            (ranking.all
+                && suffix == "s"
+                && crate::dictionary::english_form(&word).is_some()
+                && dict.contains(stem)
+                && !saved.contains(&word))
+            .then_some(100_000)
+        }) else {
             continue;
         };
         let weight = f64::from(crate::personal::personal_boost(&word))
@@ -612,28 +781,20 @@ fn apostrophe_completions(
             word,
             weight,
             rank,
-            fallback: false,
+            fallback: direct_rank.is_none_or(|rank| rank > max_rank),
         });
     }
     for word in saved {
-        let Some((first, last)) = word.split_once('\'') else {
-            continue;
-        };
         if word.len() <= prefix.len()
             || word.len() > crate::types::MAX_WORD_KEYS
             || !word.starts_with(prefix)
-            || first.is_empty()
-            || last.is_empty()
-            || !first
-                .bytes()
-                .chain(last.bytes())
-                .all(|c| c.is_ascii_lowercase())
+            || !valid_parts(word)
             || ranking.exclude == Some(word.as_str())
             || candidates.iter().any(|candidate| candidate.word == *word)
         {
             continue;
         }
-        let rank = crate::dictionary::english_form_rank(word, dict, freq)
+        let rank = crate::spell::apostrophe_form_rank(word, dict, freq)
             .or_else(|| freq.rank(word))
             .unwrap_or(1_000);
         candidates.push(Candidate {
@@ -735,6 +896,7 @@ fn edited_prefixes(prefix: &str, english: bool) -> HashSet<String> {
 ///
 /// Matching is case-insensitive on the key; the expansion is reproduced exactly
 /// as written, and the caller re-applies the capitalization the user typed.
+#[cfg(test)]
 pub fn expand(word: &str) -> Option<String> {
     if !Config::global().complete_enabled || word.is_empty() {
         return None;
@@ -742,9 +904,38 @@ pub fn expand(word: &str) -> Option<String> {
     abbreviation(word)
 }
 
+/// Match the longest configured key before the token's trailing punctuation.
+pub(crate) fn longest_abbreviation(text: &str, minimum_end: usize) -> Option<(usize, String)> {
+    if !Config::global().complete_enabled {
+        return None;
+    }
+    configured_abbreviation(text, minimum_end)
+}
+
+/// Inspect saved rules even when expansion is disabled.
+pub(crate) fn configured_abbreviation(text: &str, minimum_end: usize) -> Option<(usize, String)> {
+    let table = abbreviations().lock().ok()?;
+    if table.is_empty() {
+        return None;
+    }
+    std::iter::once(text.len())
+        .chain(text.char_indices().rev().map(|(index, _)| index))
+        .take_while(|&end| end >= minimum_end)
+        .find_map(|end| {
+            table
+                .get(&text[..end].to_lowercase())
+                .map(|expansion| (end, expansion.clone()))
+        })
+}
+
 /// The expansion the user defined for `key`, if any.
+#[cfg(test)]
 fn abbreviation(key: &str) -> Option<String> {
-    abbreviations().lock().ok()?.get(key).cloned()
+    abbreviations()
+        .lock()
+        .ok()?
+        .get(&key.to_lowercase())
+        .cloned()
 }
 
 /// Whether the user has declared `word` off limits in
@@ -796,7 +987,7 @@ fn remove_from_ignore_file(word: &str) {
 
 #[cfg(test)]
 fn remove_from_ignore_path(path: &std::path::Path, word: &str) {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    let Ok(text) = crate::settings::read_user_text(path) else {
         return;
     };
     // Preserve managed symlinks and never follow an existing temporary file.
@@ -827,27 +1018,11 @@ fn without_word(text: &str, word: &str) -> String {
 
 /// How many undos of the same word retire it for good.
 ///
-/// Two, not one. A single undo already stops the word being corrected for the
-/// rest of the session ([`suppress`]), which is the right answer for a word the
-/// user took back by reflex — and a reflex is not a decision. Doing it twice, on
-/// two separate occasions, is: it means the correction is not a one-off
-/// annoyance but something that will keep happening, and that is exactly what
-/// `ignore.txt` is for. This is the same conclusion reached without asking the
-/// user to go and find a file.
+/// Legacy count-file threshold, retained for saved word-rule compatibility.
+/// Undo gestures no longer create or increment persistent exceptions.
 const LEARNED_MIN: u32 = 2;
 
-/// The undo counts, read from `learned.txt` on first use.
-///
-/// The gap this fills: the session list is forgotten at restart and
-/// `ignore.txt` has to be written by hand, so a name the speller dislikes was
-/// undone once a session, for as long as the user kept using the daemon. Nothing
-/// in between remembered anything. This does — and it remembers the one signal
-/// there is real evidence behind, since an undo is the user saying, about a
-/// specific word, that we were wrong.
-///
-/// Deliberately *not* fed by "a word that was typed and not corrected": the
-/// speller only ever leaves those alone anyway, so counting them would gather
-/// evidence about every word except the ones this exists to protect.
+/// Existing saved exceptions remain editable through the word-rule editor.
 fn learned_words() -> &'static Mutex<HashMap<String, u32>> {
     static WORDS: OnceLock<Mutex<HashMap<String, u32>>> = OnceLock::new();
     WORDS.get_or_init(|| Mutex::new(parse_learned(&read_user_file(LEARNED_FILE))))
@@ -884,8 +1059,8 @@ fn learned_text(counts: &HashMap<String, u32>) -> String {
     let mut entries: Vec<_> = counts.iter().collect();
     entries.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
     let mut out = String::from(
-        "# Words you have taken back a correction of, and how many times.\n\
-         # Written by ReCast; safe to edit or delete.\n",
+        "# Saved word exceptions in the legacy count format.\n\
+         # Undo does not add entries; edit exceptions through Word rules.\n",
     );
     for (word, count) in entries {
         out.push_str(word);
@@ -896,13 +1071,9 @@ fn learned_text(counts: &HashMap<String, u32>) -> String {
     out
 }
 
-/// Note that the user undid a correction of `word`.
-///
-/// Written through to disk immediately, as `ignore.txt` is: an undo is a
-/// deliberate gesture that happens a handful of times an hour, and the file is a
-/// few hundred bytes. Nothing here is on the path a keystroke takes.
-#[allow(dead_code)]
-pub fn learn(word: &str) {
+/// Seed historical count-file fixtures. Production undo never calls this.
+#[cfg(test)]
+pub fn seed_legacy_undo(word: &str) {
     let word = word.trim().to_lowercase();
     if word.is_empty() {
         return;
@@ -947,6 +1118,7 @@ pub fn learned(word: &str) -> bool {
 /// Unlike `ignore.txt` this file is entirely ours, so it is rewritten wholesale
 /// rather than appended to a line at a time — there is no user formatting to
 /// preserve.
+#[cfg(test)]
 fn write_learned(counts: &HashMap<String, u32>) {
     let Some(path) = user_path(LEARNED_FILE) else {
         return;
@@ -1094,21 +1266,40 @@ fn abbreviations() -> &'static Mutex<HashMap<String, String>> {
 /// The text of one of the user's list files, or empty if it isn't there.
 fn read_user_file(name: &str) -> String {
     user_path(name)
-        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|p| crate::settings::read_user_text(&p).ok())
         .unwrap_or_default()
 }
 
-/// Re-read `abbrev.txt` and `ignore.txt` from disk.
+/// Re-read abbreviations, ignored words, and saved exceptions from disk.
 ///
 /// The session's undo list is deliberately left alone: those are words the user
 /// took back with a gesture minutes ago, and a reload is a statement about the
 /// files, not about that.
 pub fn reload_user_files() {
+    let read = |name| {
+        let path = user_path(name)?;
+        match read_rules(&path) {
+            Ok(text) => Some(text.unwrap_or_default()),
+            Err(error) => {
+                eprintln!("{error}; keeping loaded {name} rules.");
+                None
+            }
+        }
+    };
     if let Ok(mut table) = abbreviations().lock() {
-        *table = parse_abbreviations(&read_user_file("abbrev.txt"));
+        if let Some(text) = read("abbrev.txt") {
+            *table = parse_abbreviations(&text);
+        }
     }
     if let Ok(mut list) = ignore_list().lock() {
-        *list = parse_ignore_list(&read_user_file("ignore.txt"));
+        if let Some(text) = read("ignore.txt") {
+            *list = parse_ignore_list(&text);
+        }
+    }
+    if let Ok(mut words) = learned_words().lock() {
+        if let Some(text) = read(LEARNED_FILE) {
+            *words = parse_learned(&text);
+        }
     }
 }
 
@@ -1145,12 +1336,13 @@ pub fn set_word_ignored(word: &str, ignored: bool) -> Result<(), String> {
 /// clicking a menu item about a different word.
 ///
 fn appended_line(existing: &str, word: &str) -> String {
+    let newline = crate::settings::line_ending(existing);
     let lead = if existing.is_empty() || existing.ends_with('\n') {
         ""
     } else {
-        "\n"
+        newline
     };
-    format!("{lead}{word}\n")
+    format!("{lead}{word}{newline}")
 }
 
 /// How many abbreviations and ignored words are loaded — what `--status`
@@ -1170,14 +1362,14 @@ pub fn list_counts() -> (usize, usize, usize) {
 }
 
 /// How often the user's list files are checked for edits, where they have to be
-/// checked at all. Slow enough to be cheap (two `stat`s), fast enough that
+/// checked at all. Slow enough to be cheap, fast enough that
 /// adding an abbreviation and typing it feels like the same action.
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The files this watches, and the only ones the user is meant to edit.
-const WATCHED: [&str; 2] = ["abbrev.txt", "ignore.txt"];
+const WATCHED: [&str; 3] = ["abbrev.txt", "ignore.txt", LEARNED_FILE];
 
-/// Watch `abbrev.txt` and `ignore.txt` for edits and reload them in place.
+/// Watch user word rule files and reload them in place.
 ///
 /// Reading these once at startup made the files a restart away from taking
 /// effect, which for `abbrev.txt` is most of the cost of using it at all: an
@@ -1196,7 +1388,9 @@ pub fn spawn_watcher() {
     // lists still load once at startup and the tray's "Reload lists" still
     // works. Only the automatic pickup is lost.
     if spawned.is_err() {
-        eprintln!("Could not start the list watcher — edits to abbrev.txt and ignore.txt will need a reload.");
+        eprintln!(
+            "Could not start the list watcher. Reload lists to apply changes to word rule files."
+        );
     }
 }
 
@@ -1215,7 +1409,7 @@ fn watch_forever() {
     // It may not exist yet: the user has never written either file. Creating it
     // is reasonable here — it is our own directory, and the alternative is
     // watching nothing until a restart that happens to come after they save.
-    if std::fs::create_dir_all(&dir).is_err() {
+    if std::fs::create_dir_all(&dir).is_err() || watch_crosses_symlink(&dir) {
         return poll_watch();
     }
 
@@ -1227,20 +1421,31 @@ fn watch_forever() {
         return poll_watch();
     }
 
-    loop {
-        // Blocks. No timer, no wakeups, nothing scheduled — the whole point of
-        // this over the poll it replaces.
+    // Edits to a symlink target outside this directory generate no events here.
+    let linked_rules = || {
+        WATCHED.iter().any(|name| {
+            std::fs::symlink_metadata(dir.join(name)).is_ok_and(|m| m.file_type().is_symlink())
+        })
+    };
+    // Apply edits made after the tables were loaded but before registration.
+    reload_user_files();
+    while !linked_rules() {
         match watch_once(&inotify) {
             Ok(WatchEvent::Reload) => reload_user_files(),
             Ok(WatchEvent::Unrelated) => {}
-            // Directory lifecycle events have no filename and are returned as
-            // successful reads. A moved watch still follows the old inode.
-            Ok(WatchEvent::Lost) | Err(_) => {
-                drop(inotify);
-                return poll_watch();
-            }
+            // A moved watch still follows the old inode.
+            Ok(WatchEvent::Lost) | Err(_) => break,
         }
     }
+    drop(inotify);
+    poll_watch();
+}
+
+#[cfg(target_os = "linux")]
+fn watch_crosses_symlink(dir: &std::path::Path) -> bool {
+    // A watch on the resolved directory stays on the old target if a link changes.
+    dir.ancestors()
+        .any(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()))
 }
 
 #[cfg(target_os = "linux")]
@@ -1248,6 +1453,7 @@ fn watch_flags() -> nix::sys::inotify::AddWatchFlags {
     use nix::sys::inotify::AddWatchFlags as Flags;
     // Track both ordinary file saves and loss of the directory's pathname.
     Flags::IN_CLOSE_WRITE
+        | Flags::IN_MOVED_FROM
         | Flags::IN_MOVED_TO
         | Flags::IN_CREATE
         | Flags::IN_DELETE
@@ -1290,7 +1496,7 @@ fn watch_once(inotify: &nix::sys::inotify::Inotify) -> nix::Result<WatchEvent> {
 ///
 /// macOS and Windows both have an equivalent — FSEvents and
 /// `ReadDirectoryChangesW` — but each is a chunk of FFI, and the thing being
-/// saved is two `stat`s every couple of seconds on files that are almost always
+/// saved is three `stat`s every couple of seconds on files that are almost always
 /// absent. That is not the same trade as on Linux, where the daemon is expected
 /// to run for weeks and this was the only thing keeping it from being fully
 /// idle.
@@ -1307,13 +1513,33 @@ fn poll_watch() {
     }
 }
 
-type FileStamps = [Option<std::time::SystemTime>; WATCHED.len()];
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    modified: Option<std::time::SystemTime>,
+    size: u64,
+    #[cfg(unix)]
+    identity: (u64, u64),
+    #[cfg(unix)]
+    changed: (i64, i64),
+}
+
+type FileStamps = [Option<FileStamp>; WATCHED.len()];
 
 fn poll_once(last: Option<FileStamps>) -> FileStamps {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt;
     let now = WATCHED.map(|name| {
         user_path(name)
             .and_then(|path| std::fs::metadata(path).ok())
-            .and_then(|metadata| metadata.modified().ok())
+            .map(|metadata| FileStamp {
+                modified: metadata.modified().ok(),
+                size: metadata.len(),
+                // Atomic saves may preserve timestamps and file size.
+                #[cfg(unix)]
+                identity: (metadata.dev(), metadata.ino()),
+                #[cfg(unix)]
+                changed: (metadata.ctime(), metadata.ctime_nsec()),
+            })
     });
     // Capture the baseline before reloading, so an edit during that reload
     // remains visible on the next poll. Always reload when taking over a lost
@@ -1336,16 +1562,23 @@ fn parse_abbreviations(text: &str) -> HashMap<String, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = line.split_once('=').or_else(|| line.split_once('\t')) else {
+        let Some((key, value)) = abbreviation_parts(line) else {
             continue;
         };
         let (key, value) = (key.trim(), value.trim());
-        if key.is_empty() || value.is_empty() {
+        if key.is_empty() || value.is_empty() || line.contains('\0') {
             continue;
         }
         table.insert(key.to_lowercase(), value.to_string());
     }
     table
+}
+
+fn abbreviation_parts(line: &str) -> Option<(&str, &str)> {
+    // A tab after a single token can delimit keys containing a literal '='.
+    line.split_once('\t')
+        .filter(|(key, _)| !key.trim().contains(char::is_whitespace))
+        .or_else(|| line.split_once('='))
 }
 
 #[cfg(test)]
@@ -1435,7 +1668,7 @@ mod learned_list {
         std::fs::write(&path, format!("example\t{}\n", u32::MAX)).unwrap();
         assert!(learned("example"));
         suppress("example");
-        learn("example");
+        seed_legacy_undo("example");
         assert!(learned("example"));
         assert_eq!(
             parse_learned(&std::fs::read_to_string(&path).unwrap())["example"],
@@ -1473,13 +1706,15 @@ mod learned_list {
     }
 
     #[test]
-    fn one_undo_is_a_reflex_and_two_are_a_decision() {
-        // The threshold is the whole design: undoing once already retires the
-        // word for the session, so this only has to catch the word that keeps
-        // coming back.
+    fn legacy_counts_retain_their_original_threshold() {
+        // Existing count files retain their interpretation for compatibility.
+        // New undo gestures never update these counts.
         let mut counts = HashMap::new();
         counts.insert("sami".to_string(), 1);
-        assert!(counts["sami"] < LEARNED_MIN, "one undo does not stick");
+        assert!(
+            counts["sami"] < LEARNED_MIN,
+            "legacy count one is below the saved threshold"
+        );
         counts.insert("sami".to_string(), 2);
         assert!(counts["sami"] >= LEARNED_MIN);
     }
@@ -1530,6 +1765,33 @@ mod tests {
     }
 
     #[test]
+    fn saved_identifiers_remain_reachable_after_punctuation_and_digits() {
+        let saved =
+            ["sha256sum", "my_tool", "node.js", "tool-name", "אבוריג׳יני"].map(str::to_owned);
+        for (prefix, expected) in [
+            ("sha2", "sha256sum"),
+            ("my_", "my_tool"),
+            ("node.", "node.js"),
+            ("tool-", "tool-name"),
+            ("אבור", "אבוריג׳יני"),
+        ] {
+            let offers = completions_from(
+                prefix,
+                Dict::new(""),
+                Freq::EMPTY,
+                2,
+                0,
+                &saved,
+                Ranking {
+                    all: true,
+                    ..Ranking::default()
+                },
+            );
+            assert_eq!(offers, [expected], "{prefix}");
+        }
+    }
+
+    #[test]
     fn common_short_completions_keep_their_frequency_weight() {
         let d = dict(&["hello", "help", "helmet"]);
         let f = freq(&[("hello", 500), ("help", 140), ("helmet", 9_000)]);
@@ -1538,14 +1800,112 @@ mod tests {
     }
 
     #[test]
+    fn completion_rejects_empty_prefixes_and_overlong_apostrophe_forms() {
+        let stem = "a".repeat(crate::types::MAX_WORD_KEYS - 2);
+        let folded = format!("{stem}ll");
+        let d = dict(&[&stem, &folded, "i", "ill"]);
+        let f = freq(&[(&folded, 0), (&stem, 1), ("ill", 2)]);
+        let all = |prefix: &str| {
+            completions_from(
+                prefix,
+                d,
+                f,
+                0,
+                100_000,
+                &[],
+                Ranking {
+                    all: true,
+                    ..Ranking::default()
+                },
+            )
+        };
+        assert!(all("").is_empty());
+        let offers = all(&format!("{stem}'"));
+        assert!(offers
+            .iter()
+            .all(|word| word.len() <= crate::types::MAX_WORD_KEYS));
+        assert!(offers.contains(&format!("{stem}'s")));
+        assert!(!all("i'").contains(&"i's".to_owned()));
+    }
+
+    #[test]
+    fn full_pool_completes_rare_possessives_and_hebrew_quotes() {
+        let d = dict(&["quizzical", "ג'ירפה", "צה\"ל"]);
+        for (prefix, expected) in [
+            ("quizzical'", "quizzical's"),
+            ("ג'י", "ג'ירפה"),
+            ("ג׳י", "ג׳ירפה"),
+            ("צה\"", "צה\"ל"),
+            ("צה״", "צה״ל"),
+        ] {
+            let all = completions_from(
+                prefix,
+                d,
+                Freq::EMPTY,
+                2,
+                0,
+                &[],
+                Ranking {
+                    all: true,
+                    ..Ranking::default()
+                },
+            );
+            assert!(all.iter().any(|word| word == expected), "{prefix}: {all:?}");
+        }
+        let mixed_quotes = dict(&["ג'ו'נסון"]);
+        assert_eq!(
+            completions_from(
+                "ג'ו׳נ",
+                mixed_quotes,
+                Freq::EMPTY,
+                2,
+                0,
+                &[],
+                Ranking {
+                    all: true,
+                    ..Ranking::default()
+                },
+            ),
+            ["ג'ו׳נסון"]
+        );
+    }
+
+    #[test]
+    fn full_pool_keeps_saved_possessives_out_of_dictionary_fallback() {
+        let d = dict(&["doctor"]);
+        let f = freq(&[("doctors", 6_000), ("doctor's-office", 20_000)]);
+        let saved = ["doctor's", "doctor's-office"].map(str::to_owned);
+        for all in [false, true] {
+            assert_eq!(
+                completions_from(
+                    "doctor'",
+                    d,
+                    f,
+                    2,
+                    5_000,
+                    &saved,
+                    Ranking {
+                        all,
+                        ..Ranking::default()
+                    },
+                ),
+                ["doctor's", "doctor's-office"]
+            );
+        }
+    }
+
+    #[test]
     fn apostrophe_completion_uses_canonical_forms_and_frequency_evidence() {
-        let d = dict(&["do", "dont", "you", "youre", "keyboard", "i", "im", "ill"]);
+        let d = dict(&[
+            "do", "dont", "you", "youre", "keyboard", "i", "im", "ill", "could",
+        ]);
         let f = freq(&[
             ("dont", 10),
             ("youre", 20),
             ("keyboard", 30),
             ("im", 40),
             ("ill", 50),
+            ("could", 60),
         ]);
         for (prefix, expected) in [
             ("don'", "don't"),
@@ -1555,6 +1915,13 @@ mod tests {
             assert_eq!(finish(prefix, d, f).as_deref(), Some(expected), "{prefix}");
         }
         assert_eq!(completions_with("i'", d, f, 2, 30_000), ["i'm", "i'll"]);
+        assert!(offers("could'v", d, f).contains(&"could've".to_owned()));
+        assert!(offers(
+            "could'v",
+            crate::dictionary::en_dict(),
+            crate::dictionary::en_freq()
+        )
+        .contains(&"could've".to_owned()));
         for prefix in [
             "don't",
             "don''",
@@ -1572,6 +1939,47 @@ mod tests {
     }
 
     #[test]
+    fn saved_apostrophe_identifiers_remain_reachable_after_digits_and_punctuation() {
+        let saved = [
+            "o'co1",
+            "o'con_nor",
+            "o'co/nor",
+            "user2'name3",
+            "o'connor's",
+            "o'connors'",
+            "rock'n'roll",
+        ]
+        .map(str::to_owned);
+        for (prefix, expected) in [
+            ("o'co", "o'co1"),
+            ("o'con_", "o'con_nor"),
+            ("o'co/", "o'co/nor"),
+            ("user2'na", "user2'name3"),
+            ("o'conn", "o'connor's"),
+            ("o'connor'", "o'connor's"),
+            ("o'connors", "o'connors'"),
+            ("rock'n'r", "rock'n'roll"),
+        ] {
+            let offers = completions_from(
+                prefix,
+                Dict::new(""),
+                Freq::EMPTY,
+                2,
+                0,
+                &saved,
+                Ranking {
+                    all: true,
+                    ..Ranking::default()
+                },
+            );
+            assert!(
+                offers.contains(&expected.to_owned()),
+                "{prefix}: {offers:?}"
+            );
+        }
+    }
+
+    #[test]
     fn apostrophe_completion_preserves_saved_names_and_deduplicates_forms() {
         let saved = [
             "o'connor",
@@ -1581,9 +1989,7 @@ mod tests {
             "o'corin",
             "o'cove",
             "o''connor",
-            "o'con_nor",
-            "o'co1",
-            "o'co/nor",
+            "o'co nor",
             "o'coשלום",
         ]
         .map(str::to_owned);
@@ -1620,22 +2026,32 @@ mod tests {
     #[test]
     fn saved_apostrophe_name_completion_preserves_typed_capitalization() {
         let inserted = ignore_list().lock().unwrap().insert("o'connor".into());
-        let keys: Vec<_> = "O'co"
-            .chars()
-            .map(|c| (c.to_ascii_lowercase(), c.is_ascii_uppercase()))
-            .collect();
-        let offers = crate::dictionary::complete_candidates(
-            &keys,
-            |key| Some(key.0),
-            |key| key.1,
-            crate::dictionary::en_dict(),
-            Some(crate::types::Language::English),
-            None,
-        );
+        let offers = [
+            ("O'co", "O'connor"),
+            ("O'Co", "O'Connor"),
+            ("o'Co", "o'Connor"),
+        ]
+        .map(|(typed, expected)| {
+            let keys: Vec<_> = typed
+                .chars()
+                .map(|c| (c.to_ascii_lowercase(), c.is_ascii_uppercase()))
+                .collect();
+            let offers = crate::dictionary::complete_candidates(
+                &keys,
+                |key| Some(key.0),
+                |key| key.1,
+                crate::dictionary::en_dict(),
+                Some(crate::types::Language::English),
+                None,
+            );
+            (expected, offers)
+        });
         if inserted {
             ignore_list().lock().unwrap().remove("o'connor");
         }
-        assert!(offers.iter().any(|word| word == "O'connor"), "{offers:?}");
+        for (expected, offers) in offers {
+            assert!(offers.iter().any(|word| word == expected), "{offers:?}");
+        }
     }
 
     #[test]
@@ -2047,6 +2463,39 @@ mod tests {
     }
 
     #[test]
+    fn ineligible_exact_matches_do_not_block_short_prefix_recovery() {
+        let d = dict(&["tehran", "term"]);
+        let f = freq(&[("tehran", 500), ("term", 1_000)]);
+        let complete = |d, f, saved: &[String], exclude| {
+            completions_from(
+                "teh",
+                d,
+                f,
+                2,
+                10_000,
+                saved,
+                Ranking {
+                    exclude,
+                    ..Ranking::default()
+                },
+            )
+        };
+        assert_eq!(complete(d, f, &[], None), ["tehran"]);
+        assert_eq!(complete(d, f, &[], Some("tehran")), ["term"]);
+
+        let d = dict(&["term"]);
+        let f = freq(&[("term", 1_000)]);
+        let oversized = format!("teh{}", "a".repeat(crate::types::MAX_WORD_KEYS));
+        for word in [oversized.as_str(), "tehשלום", "tehran"] {
+            assert_eq!(
+                complete(d, f, &[word.into()], Some("tehran")),
+                ["term"],
+                "{word}"
+            );
+        }
+    }
+
+    #[test]
     fn long_prefixes_recover_two_errors_in_both_languages() {
         let d = dict(&["keyboard", "אוניברסיטה"]);
         let f = freq(&[("keyboard", 1_000), ("אוניברסיטה", 1_000)]);
@@ -2409,7 +2858,55 @@ mod tests {
     }
 
     #[test]
-    fn rare_dictionary_fallback_requires_a_long_exact_specific_prefix() {
+    fn full_pool_reaches_sampled_dictionary_words_without_frequency_evidence() {
+        let mut checked = 0;
+        for (dictionary, english) in [
+            (crate::dictionary::en_dict(), true),
+            (crate::dictionary::he_dict(), false),
+        ] {
+            let mut sampled = Vec::new();
+            let mut index = 0;
+            dictionary.for_each_with_prefix("", |word| {
+                if index % 4093 == 0 {
+                    sampled.push(word.to_owned());
+                }
+                index += 1;
+            });
+            for word in &sampled {
+                if word.chars().count() < 4
+                    || word.chars().count() > crate::types::MAX_WORD_KEYS
+                    || !word.chars().all(|c| {
+                        if english {
+                            c.is_ascii_lowercase()
+                        } else {
+                            ('א'..='ת').contains(&c)
+                        }
+                    })
+                {
+                    continue;
+                }
+                let prefix: String = word.chars().take(3).collect();
+                let all = completions_from(
+                    &prefix,
+                    dictionary,
+                    Freq::EMPTY,
+                    3,
+                    0,
+                    &[],
+                    Ranking {
+                        all: true,
+                        ..Ranking::default()
+                    },
+                );
+                assert!(all.iter().any(|offer| offer == word), "{prefix}: {word}");
+                checked += 1;
+            }
+        }
+        assert!(checked >= 180, "dictionary coverage shrank: {checked}");
+    }
+
+    #[test]
+    fn full_pool_reaches_rare_dictionary_words_from_short_exact_prefixes() {
         for (prefix, words, near, typo, too_short) in [
             (
                 "specific",
@@ -2451,10 +2948,9 @@ mod tests {
             }
             assert!(!all(near).is_empty(), "{near}");
             assert!(all(typo).is_empty(), "rare fallback edited {typo}");
-            assert!(
-                all(too_short).is_empty(),
-                "rare fallback accepted {too_short}"
-            );
+            assert!(words
+                .iter()
+                .all(|word| all(too_short).contains(&word.to_string())));
             for noisy in [
                 format!("{prefix}1"),
                 format!("{prefix}_"),
@@ -2576,11 +3072,26 @@ mod tests {
 
     #[test]
     fn listing_a_word_never_joins_it_to_the_line_before() {
+        assert_eq!(appended_line("one\r\ntwo", "hostname"), "\r\nhostname\r\n");
         assert_eq!(appended_line("", "hostname"), "hostname\n");
         assert_eq!(appended_line("kubectl\n", "hostname"), "hostname\n");
         // A last line with no newline of its own gets one first, or both
         // entries would be lost to `kubectlhostname`.
         assert_eq!(appended_line("kubectl", "hostname"), "\nhostname\n");
+    }
+
+    #[test]
+    fn tab_separated_expansions_preserve_equals_in_the_value() {
+        let table = parse_abbreviations("sig\tname = title\ncode = x\ty = z\n");
+        assert_eq!(table.get("sig").map(String::as_str), Some("name = title"));
+        assert_eq!(table.get("code").map(String::as_str), Some("x\ty = z"));
+    }
+
+    #[test]
+    fn abbreviations_reject_nul_without_discarding_other_rules() {
+        let table = parse_abbreviations("bad = before\0after\ngood = שלום🙂\nbad\0key = text\n");
+        assert_eq!(table.len(), 1);
+        assert_eq!(table.get("good").map(String::as_str), Some("שלום🙂"));
     }
 
     #[test]
@@ -2779,6 +3290,17 @@ mod watch_tests {
     use super::*;
     use nix::sys::inotify::{InitFlags, Inotify};
 
+    #[test]
+    fn linked_config_ancestor_uses_polling() {
+        let dir = config_dir().unwrap().join("linked-ancestor-test");
+        let real = dir.join("target/recast");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = dir.join("config");
+        std::os::unix::fs::symlink(real.parent().unwrap(), &link).unwrap();
+        assert!(watch_crosses_symlink(&link.join("recast")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// The flag set in `watch_forever` is the whole design decision there, and
     /// getting it wrong fails silently — the watcher runs, blocks, and simply
     /// never notices a save. The two cases below are the two ways editors
@@ -2820,6 +3342,10 @@ mod watch_tests {
             seen.iter().any(|n| n == "abbrev.txt"),
             "a rename-over save went unnoticed: {seen:?}"
         );
+
+        // Renaming a list to a backup removes its rules just like deleting it.
+        std::fs::rename(dir.join("abbrev.txt"), dir.join("abbrev.bak")).unwrap();
+        assert_eq!(watch_once(&inotify).unwrap(), WatchEvent::Reload);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2918,8 +3444,8 @@ impl RuleKind {
     }
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Ignored => "One word per line. Add words to protect them; remove words to allow correction.",
-            Self::Learned => "Saved exceptions from repeated undos, one word per line. Remove a word to allow correction, or add one to protect it.",
+            Self::Ignored => "One word per line. Add a word to skip spelling fixes for it. Remove it to allow spelling fixes again.",
+            Self::Learned => "Saved exceptions, one word per line. Undo no longer adds exceptions. Remove a word to allow correction, or add one to protect it.",
             Self::Abbreviations => "One shortcut = expansion per line. Example: btw = by the way",
         }
     }
@@ -2935,23 +3461,24 @@ impl RuleKind {
 pub struct RuleEditor {
     pub kind: RuleKind,
     pub text: String,
-    original: String,
+    original: Option<String>,
 }
 
-fn read_rules(path: &std::path::Path) -> Result<String, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        Err(e) => Err(format!("Could not read word rules: {e}")),
-    }
+fn read_rules(path: &std::path::Path) -> Result<Option<String>, String> {
+    crate::settings::read_optional_user_text(path)
+        .map_err(|e| format!("Could not read word rules: {e}"))
 }
 
 impl RuleEditor {
     pub fn open(kind: RuleKind) -> Result<Self, String> {
         let path = user_path(kind.file()).ok_or("No configuration directory")?;
         let original = read_rules(&path)?;
+        let contents = original.as_deref().unwrap_or_default();
+        if contents.contains('\0') {
+            return Err("Word rules contain a NUL character. Remove it in a text editor before editing these rules here.".into());
+        }
         let text = if kind == RuleKind::Learned {
-            let mut words: Vec<_> = parse_learned(&original)
+            let mut words: Vec<_> = parse_learned(contents)
                 .into_iter()
                 .filter(|(_, count)| *count >= LEARNED_MIN)
                 .map(|(word, _)| word)
@@ -2959,7 +3486,7 @@ impl RuleEditor {
             words.sort();
             words.join("\n")
         } else {
-            original.clone()
+            contents.to_owned()
         };
         Ok(Self {
             kind,
@@ -2972,14 +3499,15 @@ impl RuleEditor {
         // Validate before touching either disk or the live tables. Existing
         // file parsers remain forgiving of hand-written files.
         for (index, line) in self.text.lines().enumerate() {
+            if line.contains('\0') {
+                return Err(format!("Line {}: remove the NUL character", index + 1));
+            }
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
             let word = if self.kind == RuleKind::Abbreviations {
-                let (key, value) = line
-                    .split_once('=')
-                    .or_else(|| line.split_once('\t'))
+                let (key, value) = abbreviation_parts(line)
                     .ok_or_else(|| format!("Line {}: use shortcut = expansion", index + 1))?;
                 if value.trim().is_empty() || value.chars().any(char::is_control) {
                     return Err(format!("Line {}: enter a single-line expansion", index + 1));
@@ -2993,13 +3521,14 @@ impl RuleEditor {
             }
         }
         let path = user_path(self.kind.file()).ok_or("No configuration directory")?;
-        // Hold the same lock as undo learning until its replacement is applied.
+        // Keep the in-memory saved exceptions consistent with their file.
         let mut counts = learned_words().lock().map_err(|_| "Word rules are busy")?;
         if read_rules(&path)? != self.original {
             return Err("These rules changed since opening. Copy your edits, then reopen the editor to review the latest rules.".into());
         }
+        let previous = self.original.as_deref();
         let words = parse_ignore_list(&self.text);
-        let mut next_counts = parse_learned(&self.original);
+        let mut next_counts = parse_learned(previous.unwrap_or_default());
         let text = if self.kind == RuleKind::Learned {
             next_counts.retain(|word, count| *count < LEARNED_MIN || words.contains(word));
             for word in &words {
@@ -3010,11 +3539,11 @@ impl RuleEditor {
         } else {
             self.text.clone()
         };
-        crate::settings::write_atomic(&path, &text)
+        crate::settings::write_if_current(&path, &text, previous)
             .map_err(|e| format!("Could not save word rules: {e}"))?;
         match self.kind {
             RuleKind::Ignored => {
-                let old = parse_ignore_list(&self.original);
+                let old = parse_ignore_list(previous.unwrap_or_default());
                 if let Ok(mut suppressed) = suppressed_words().lock() {
                     for word in old.difference(&words) {
                         suppressed.remove(word);
@@ -3041,7 +3570,7 @@ impl RuleEditor {
                     .map_err(|_| "Could not apply abbreviations")? = parse_abbreviations(&text);
             }
         }
-        self.original = text;
+        self.original = Some(text);
         Ok(())
     }
 }
@@ -3049,6 +3578,108 @@ impl RuleEditor {
 #[cfg(test)]
 mod rule_editor_tests {
     use super::*;
+
+    #[test]
+    fn reload_preserves_rules_on_read_errors_but_applies_deletions() {
+        const CHILD: &str = "RECAST_RULE_RELOAD_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "complete::rule_editor_tests::reload_preserves_rules_on_read_errors_but_applies_deletions"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let dir = config_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let ignore = dir.join("ignore.txt");
+        let abbrev = dir.join("abbrev.txt");
+        let learned_path = dir.join(LEARNED_FILE);
+        std::fs::write(&ignore, "\u{feff}recieve\r\n").unwrap();
+        std::fs::write(&abbrev, "\u{feff}btw = by the way\r\n").unwrap();
+        std::fs::write(&learned_path, "\u{feff}recieve\t2\r\n").unwrap();
+        reload_user_files();
+        assert!(ignored("recieve"));
+        assert!(learned("recieve"));
+        assert_eq!(expand("btw").as_deref(), Some("by the way"));
+
+        let stamps = poll_once(None);
+        let modified = std::fs::metadata(&ignore).unwrap().modified().unwrap();
+        std::fs::write(&ignore, "recieve\nadditional\n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&ignore)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        poll_once(Some(stamps));
+        assert!(ignored("additional"));
+
+        #[cfg(unix)]
+        {
+            let stamps = poll_once(None);
+            let next_ignore = dir.join("ignore.new");
+            std::fs::write(&next_ignore, "recieve\nstandalone\n").unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&next_ignore)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            std::fs::rename(next_ignore, &ignore).unwrap();
+            poll_once(Some(stamps));
+            assert!(!ignored("additional") && ignored("standalone"));
+        }
+
+        let stamps = poll_once(None);
+        std::fs::write(&learned_path, "recieve\t2\nhostname\t3\n").unwrap();
+        poll_once(Some(stamps));
+        assert!(learned("hostname"));
+        suppress("recieve");
+
+        for path in [&ignore, &abbrev, &learned_path] {
+            std::fs::write(path, [0xff]).unwrap();
+        }
+        reload_user_files();
+        assert!(
+            ignored("recieve"),
+            "an unreadable file must retain word protections"
+        );
+        assert_eq!(expand("btw").as_deref(), Some("by the way"));
+        assert!(learned("recieve"));
+
+        std::fs::write(&ignore, "keybord\n").unwrap();
+        std::fs::write(&abbrev, "btw = back to work\n").unwrap();
+        std::fs::write(&learned_path, "keybord\t3\noldword\t1\n").unwrap();
+        reload_user_files();
+        assert!(!ignored("recieve") && ignored("keybord"));
+        assert!(!learned("recieve") && learned("keybord") && !learned("oldword"));
+        assert!(suppressed("recieve"));
+        assert_eq!(expand("btw").as_deref(), Some("back to work"));
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&ignore).unwrap();
+            std::os::unix::fs::symlink(dir.join("missing-ignore.txt"), &ignore).unwrap();
+            reload_user_files();
+            assert!(
+                ignored("keybord"),
+                "a missing symlink target is a read error"
+            );
+            assert!(RuleEditor::open(RuleKind::Ignored).is_err());
+        }
+        std::fs::remove_file(ignore).unwrap();
+        std::fs::remove_file(abbrev).unwrap();
+        std::fs::remove_file(learned_path).unwrap();
+        reload_user_files();
+        assert!(!ignored("keybord"));
+        assert!(!learned("keybord"));
+        assert_eq!(expand("btw"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn history_ignore_is_reversible_and_failed_saves_leave_live_rules_unchanged() {
@@ -3089,7 +3720,7 @@ mod rule_editor_tests {
         let temp = user_path("ignore.txt")
             .unwrap()
             .with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temp, "occupied").unwrap();
+        std::fs::create_dir(&temp).unwrap();
         assert!(set_word_ignored("hostname", true).is_err());
         assert!(!ignored("hostname"));
         assert!(set_word_ignored("שלום", false).is_err());
@@ -3127,11 +3758,99 @@ mod rule_editor_tests {
         assert!(editor.save().unwrap_err().contains("Line 1"));
         assert!(ignored("שלום"));
 
+        let path = user_path("abbrev.txt").unwrap();
+        std::fs::write(&path, "# broken\0comment\nkeep = this rule\n").unwrap();
+        assert!(RuleEditor::open(RuleKind::Abbreviations).is_err());
+        std::fs::remove_file(&path).unwrap();
         let mut editor = RuleEditor::open(RuleKind::Abbreviations).unwrap();
-        editor.text = "btw = by the way\nshalom = שלום עולם\n".into();
+        editor.text = "# broken\0comment".into();
+        assert!(editor.save().is_err());
+        assert!(!path.exists());
+        std::fs::write(&path, "").unwrap();
+        editor.text = "new = value".into();
+        assert!(editor.save().unwrap_err().contains("changed since opening"));
+        assert!(std::fs::read(&path).unwrap().is_empty());
+        let mut editor = RuleEditor::open(RuleKind::Abbreviations).unwrap();
+        editor.text = "btw = by the way\nshalom = שלום עולם\nsig\tname = title\n".into();
         editor.save().unwrap();
         assert_eq!(abbreviation("btw").as_deref(), Some("by the way"));
         assert_eq!(abbreviation("shalom").as_deref(), Some("שלום עולם"));
+        assert_eq!(abbreviation("sig").as_deref(), Some("name = title"));
+        editor.text.push_str(
+            "zzpunct = fallback\nzzpunct. = exact\n++ = plus\n(++) = pair\nnode = node.js\na=b\tequals key\n",
+        );
+        editor.save().unwrap();
+        use crate::dictionary::{all_completion_candidates, Dict};
+        use crate::types::Language;
+        for (typed, expected) in [
+            ("a=b", "equals key"),
+            ("zzpunct", "fallback"),
+            ("hellozzpunct", "hellozzpunct"),
+        ] {
+            assert_eq!(
+                crate::explain::preview(typed, Language::English, None)
+                    .unwrap()
+                    .0,
+                expected
+            );
+        }
+        for (typed, expected) in [
+            ("a=b", "equals key"),
+            ("zzpunct.!", "exact!"),
+            ("(++)", "pair"),
+            ("[zzpunct.!]", "[exact!]"),
+            ("'zzpunct.'!", "'exact'!"),
+            ("('zzpunct.')?!", "('exact')?!"),
+        ] {
+            let keys: Vec<_> = typed.chars().collect();
+            assert_eq!(
+                all_completion_candidates(
+                    &keys,
+                    Some,
+                    |_| false,
+                    Dict::new(""),
+                    Some(Language::English),
+                    None
+                ),
+                [expected],
+                "{typed}"
+            );
+        }
+        set_word_ignored("node.js", true).unwrap();
+        assert_eq!(
+            all_completion_candidates(
+                &['n', 'o', 'd', 'e', '.'],
+                Some,
+                |_| false,
+                Dict::new(""),
+                Some(Language::English),
+                None,
+            ),
+            ["node.js.", "node.js"],
+        );
+        for word in ["zzbrand", "zzbrand!"] {
+            set_word_ignored(word, true).unwrap();
+        }
+        for (typed, expected) in [
+            ("zzbra!", Some("zzbrand!")),
+            ("zzbra!!", Some("zzbrand!!")),
+            ("(zzbra!)", Some("(zzbrand!)")),
+            ("zzbrand!", None),
+        ] {
+            let keys: Vec<_> = typed.chars().collect();
+            assert_eq!(
+                all_completion_candidates(
+                    &keys,
+                    Some,
+                    |_| false,
+                    Dict::new(""),
+                    Some(Language::English),
+                    None,
+                ),
+                expected.into_iter().collect::<Vec<_>>(),
+                "{typed}",
+            );
+        }
         editor.text = "broken line".into();
         assert!(editor.save().is_err());
         assert_eq!(abbreviation("btw").as_deref(), Some("by the way"));
@@ -3144,10 +3863,10 @@ mod rule_editor_tests {
         assert_eq!(read_user_file("abbrev.txt"), "omw = on my way\n");
 
         suppress("recieve");
-        learn("recieve");
-        learn("recieve");
+        seed_legacy_undo("recieve");
+        seed_legacy_undo("recieve");
         suppress("keyboad");
-        learn("keyboad");
+        seed_legacy_undo("keyboad");
         let mut editor = RuleEditor::open(RuleKind::Learned).unwrap();
         assert_eq!(editor.text, "recieve");
         editor.text = "Supino".into();
@@ -3159,24 +3878,47 @@ mod rule_editor_tests {
             Some(&1)
         );
         // A delayed undo must not reintroduce a removed exception.
-        learn("recieve");
+        seed_legacy_undo("recieve");
         assert!(!learned("recieve"));
         let mut editor = RuleEditor::open(RuleKind::Learned).unwrap();
-        learn("keyboad");
+        seed_legacy_undo("keyboad");
         editor.text.clear();
         assert!(editor.save().unwrap_err().contains("changed since opening"));
         assert!(learned("keyboad"));
+
+        // Protect the text seen by the user from spelling in either layout.
+        let preview = |word| {
+            crate::explain::preview(word, Language::Hebrew, None)
+                .unwrap()
+                .0
+        };
+        let typo = "רקבןקהק";
+        let exact = "רקבקןהק";
+        assert_eq!(preview(typo), "receive");
+        set_word_ignored(typo, true).unwrap();
+        assert_eq!(preview(typo), typo);
+        set_word_ignored(typo, false).unwrap();
+        set_word_ignored(exact, true).unwrap();
+        assert_eq!(
+            preview(exact),
+            "receive",
+            "plain layout correction remains eligible"
+        );
+        let mut editor = RuleEditor::open(RuleKind::Learned).unwrap();
+        editor.text.push_str(&format!("\n{typo}"));
+        editor.save().unwrap();
+        assert_eq!(preview(typo), typo);
 
         // A failed write must leave the live table unchanged.
         let mut editor = RuleEditor::open(RuleKind::Ignored).unwrap();
         let temp = user_path("ignore.txt")
             .unwrap()
             .with_extension(format!("{}.tmp", std::process::id()));
-        std::fs::write(&temp, "occupied").unwrap();
+        std::fs::create_dir(&temp).unwrap();
         editor.text.clear();
         assert!(editor.save().is_err());
         assert!(ignored("שלום"));
-        std::fs::remove_file(temp).unwrap();
+        std::fs::remove_dir(temp).unwrap();
         #[cfg(unix)]
         {
             let path = user_path("ignore.txt").unwrap();

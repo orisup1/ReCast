@@ -2,6 +2,197 @@ use std::process::Command;
 
 #[cfg(unix)]
 #[test]
+fn write_config_can_retry_after_an_incomplete_write() {
+    use nix::libc;
+    use std::os::unix::process::CommandExt;
+
+    let binary = isolated_binary("write-config-retry");
+    let dir = binary.parent().unwrap();
+    let config = if cfg!(target_os = "macos") {
+        dir.join("Library/Application Support/recast/config.toml")
+    } else {
+        dir.join("recast/config.toml")
+    };
+    let command = || {
+        let mut command = Command::new(&binary);
+        command
+            .arg("--write-config")
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir);
+        command
+    };
+    let mut limited = command();
+    unsafe {
+        limited.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 64,
+                rlim_max: 64,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    assert_eq!(limited.output().unwrap().status.code(), Some(1));
+    assert!(!config.exists(), "failed write left a partial config");
+    assert!(command().output().unwrap().status.success());
+    assert!(std::fs::metadata(config).unwrap().len() > 64);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn status_keeps_correction_disabled_with_a_utf8_bom() {
+    let binary = isolated_binary("enabled-state");
+    let dir = binary.parent().unwrap();
+    let config = if cfg!(target_os = "macos") {
+        dir.join("Library/Application Support/recast")
+    } else {
+        dir.join("recast")
+    };
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("state.txt"), "\u{feff}enabled=0\r\n").unwrap();
+    let result = Command::new(&binary)
+        .arg("--status")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .env("RECAST_LAYOUT_BACKEND", "none")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("correction:     disabled"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_rejects_non_unicode_arguments_without_panicking() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let result = Command::new(env!("CARGO_BIN_EXE_recast"))
+        .arg("--explain")
+        .arg(OsStr::from_bytes(&[0xff]))
+        .args(["--layout", "en"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("must be valid Unicode"));
+}
+
+#[cfg(unix)]
+#[test]
+fn file_commands_reject_extra_options_before_changing_files() {
+    let binary = isolated_binary("file-options");
+    let dir = binary.parent().unwrap();
+    let config_dir = if cfg!(target_os = "macos") {
+        dir.join("Library/Application Support/recast")
+    } else {
+        dir.join("recast")
+    };
+    let personal = config_dir.join("personal/profile.txt");
+    std::fs::create_dir_all(personal.parent().unwrap()).unwrap();
+    std::fs::write(&personal, "keep this fixture\n").unwrap();
+
+    for command in ["--write-config", "--clear-personal-data"] {
+        let result = Command::new(&binary)
+            .args([command, "--unknown-check"])
+            .env("HOME", dir)
+            .env("XDG_CONFIG_HOME", dir)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("without other options"));
+    }
+    assert!(!config_dir.join("config.toml").exists());
+    assert_eq!(
+        std::fs::read_to_string(&personal).unwrap(),
+        "keep this fixture\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[test]
+fn dashboard_rejects_redirected_output_before_starting() {
+    let binary = isolated_binary("dashboard-terminal");
+    let dir = binary.parent().unwrap();
+    let result = Command::new(&binary).arg("--gui").output().unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("requires an interactive terminal"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn stop_reports_pidfile_read_errors() {
+    let binary = isolated_binary("stop-errors");
+    let dir = std::env::temp_dir().join(format!("recast-stop-errors-{}", std::process::id()));
+    let cache = if cfg!(target_os = "macos") {
+        dir.join("Library/Caches/recast")
+    } else {
+        dir.join("recast")
+    };
+    std::fs::create_dir_all(&cache).unwrap();
+    let pidfile = cache.join("pid");
+    let stop = || {
+        Command::new(&binary)
+            .arg("--stop")
+            .env("HOME", &dir)
+            .env("XDG_CACHE_HOME", &dir)
+            .output()
+            .unwrap()
+    };
+    assert!(stop().status.success(), "a missing pidfile is harmless");
+    std::fs::create_dir(&pidfile).unwrap();
+    let output = stop();
+    assert!(
+        !output.status.success(),
+        "an unreadable pidfile is not evidence that ReCast stopped"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Failed to stop ReCast"));
+    std::fs::remove_dir(&pidfile).unwrap();
+    // A stale PID can be reused by the stop command itself.
+    let result = Command::new("sh")
+        .args([
+            "-c",
+            r#"echo "$$" > "$1" && exec "$2" --stop"#,
+            "recast-test",
+        ])
+        .arg(&pidfile)
+        .arg(&binary)
+        .env("HOME", &dir)
+        .env("XDG_CACHE_HOME", &dir)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(String::from_utf8_lossy(&result.stdout).contains("stale pidfile"));
+    assert!(!pidfile.exists());
+    std::fs::write(&pidfile, [0xff]).unwrap();
+    assert!(
+        !stop().status.success(),
+        "invalid UTF-8 must report a read error"
+    );
+    let oversized = format!("{}0\n", " ".repeat(128));
+    std::fs::write(&pidfile, &oversized).unwrap();
+    let output = stop();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid pidfile: too large"));
+    assert_eq!(std::fs::read_to_string(&pidfile).unwrap(), oversized);
+    std::fs::remove_file(&pidfile).unwrap();
+    nix::unistd::mkfifo(&pidfile, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    let output = stop();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid pidfile"));
+    std::fs::remove_dir_all(dir).unwrap();
+    std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn language_preference_supports_file_environment_status_and_preview() {
     let binary = isolated_binary("prefer");
     let dir = std::env::temp_dir().join(format!("recast-prefer-{}", std::process::id()));
@@ -105,19 +296,63 @@ fn isolated_binary(name: &str) -> std::path::PathBuf {
 }
 
 #[cfg(unix)]
+struct HeldChild(std::process::Child);
+
+#[cfg(unix)]
+#[test]
+fn hold_cli_peer() {
+    use std::io::Write;
+
+    if std::env::var_os("RECAST_TEST_HOLD_CLI_PEER").is_some() {
+        println!("ReCast peer fixture ready");
+        std::io::stdout().flush().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+
+#[cfg(unix)]
+impl HeldChild {
+    fn named_like(binary: &std::path::Path) -> Self {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+
+        // Peer detection uses the executable file name. Hold a disposable
+        // process with that name without starting ReCast's keyboard listener.
+        let dir = binary.parent().unwrap().join("peer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let executable = dir.join(binary.file_name().unwrap());
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let mut command = Command::new(executable);
+        command
+            .args(["--exact", "hold_cli_peer", "--nocapture"])
+            .env("RECAST_TEST_HOLD_CLI_PEER", "1")
+            .stdout(std::process::Stdio::piped());
+        unsafe {
+            command.pre_exec(|| {
+                if nix::libc::signal(nix::libc::SIGTERM, nix::libc::SIG_IGN) == nix::libc::SIG_ERR {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = Self(command.spawn().unwrap());
+        let mut lines = BufReader::new(child.0.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap() == "ReCast peer fixture ready"));
+        child
+    }
+}
+
+#[cfg(unix)]
+impl Drop for HeldChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{Duration, Instant};
-
-    struct HeldChild(std::process::Child);
-    impl Drop for HeldChild {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let binary = isolated_binary("clear");
     let dir = std::env::temp_dir().join(format!("recast-clear-{}", std::process::id()));
     let config = if cfg!(target_os = "macos") {
@@ -129,41 +364,7 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
     std::fs::create_dir_all(&personal).unwrap();
     let frequency = personal.join("freq.txt");
     std::fs::write(&frequency, "retainedprivateword\t7\n").unwrap();
-    // Keep a same-name peer alive without starting keyboard capture or
-    // touching a developer's running daemon. Its config read blocks on a FIFO.
-    let config_file = config.join("config.toml");
-    nix::unistd::mkfifo(
-        &config_file,
-        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-    )
-    .unwrap();
-    let mut held = HeldChild(
-        Command::new(&binary)
-            .arg("--status")
-            .env("HOME", &dir)
-            .env("XDG_CONFIG_HOME", &dir)
-            .env("RECAST_LAYOUT_BACKEND", "none")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let writer = loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(&config_file)
-        {
-            Ok(writer) => break writer,
-            Err(error) if error.raw_os_error() == Some(nix::libc::ENXIO) => {
-                assert!(held.0.try_wait().unwrap().is_none());
-                assert!(Instant::now() < deadline, "fixture did not read config");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("opening config FIFO: {error}"),
-        }
-    };
+    let mut held = HeldChild::named_like(&binary);
     let clear = || {
         Command::new(&binary)
             .arg("--clear-personal-data")
@@ -184,8 +385,30 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
         "retainedprivateword\t7\n"
     );
     assert!(held.0.try_wait().unwrap().is_none());
+    let cache = if cfg!(target_os = "macos") {
+        dir.join("Library/Caches/recast")
+    } else {
+        dir.join("recast")
+    };
+    std::fs::create_dir_all(&cache).unwrap();
+    let pidfile = cache.join("pid");
+    let pid_record = format!("{}\n", held.0.id());
+    std::fs::write(&pidfile, &pid_record).unwrap();
+    let stop = Command::new(&binary)
+        .arg("--stop")
+        .env("HOME", &dir)
+        .env("XDG_CACHE_HOME", &dir)
+        .output()
+        .unwrap();
+    assert!(
+        !stop.status.success(),
+        "a stop request must not report success while its peer is still running"
+    );
+    let error = String::from_utf8_lossy(&stop.stderr);
+    assert!(error.contains("is still running"), "{error}");
+    assert_eq!(std::fs::read_to_string(&pidfile).unwrap(), pid_record);
+    assert!(held.0.try_wait().unwrap().is_none());
     drop(held);
-    drop(writer);
     let cleared = clear();
     assert!(
         cleared.status.success(),
@@ -200,68 +423,11 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
 #[cfg(unix)]
 #[test]
 fn status_does_not_discover_another_isolated_cli_binary() {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::time::{Duration, Instant};
-
-    struct HeldChild(std::process::Child);
-    impl Drop for HeldChild {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let held_binary = isolated_binary("held");
     let viewer_binary = isolated_binary("view");
-    let dir = std::env::temp_dir().join(format!("recast-cli-peers-{}", std::process::id()));
-    let held_home = dir.join("held");
-    let viewer_home = dir.join("viewer");
-    let config = if cfg!(target_os = "macos") {
-        held_home.join("Library/Application Support/recast/config.toml")
-    } else {
-        held_home.join("recast/config.toml")
-    };
-    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    let viewer_home = viewer_binary.parent().unwrap().join("home");
     std::fs::create_dir_all(&viewer_home).unwrap();
-    nix::unistd::mkfifo(
-        &config,
-        nix::sys::stat::Mode::S_IRUSR | nix::sys::stat::Mode::S_IWUSR,
-    )
-    .unwrap();
-    let mut held = HeldChild(
-        Command::new(&held_binary)
-            .arg("--status")
-            .env("HOME", &held_home)
-            .env("XDG_CONFIG_HOME", &held_home)
-            .env("RECAST_LAYOUT_BACKEND", "none")
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-
-    // Opening the FIFO writer proves the child is reading its configuration.
-    // Hold it open without sending data so the child stays alive throughout
-    // the second status query, without starting either keyboard listener.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let writer = loop {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .custom_flags(nix::libc::O_NONBLOCK)
-            .open(&config)
-        {
-            Ok(writer) => break writer,
-            Err(error) if error.raw_os_error() == Some(nix::libc::ENXIO) => {
-                assert!(
-                    held.0.try_wait().unwrap().is_none(),
-                    "fixture exited before reading config"
-                );
-                assert!(Instant::now() < deadline, "fixture did not read config");
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!("opening config FIFO: {error}"),
-        }
-    };
+    let mut held = HeldChild::named_like(&held_binary);
     let output = Command::new(&viewer_binary)
         .arg("--status")
         .env("HOME", &viewer_home)
@@ -278,8 +444,6 @@ fn status_does_not_discover_another_isolated_cli_binary() {
     assert!(stdout.contains("not the running daemon"), "{stdout}");
     assert!(held.0.try_wait().unwrap().is_none());
     drop(held);
-    drop(writer);
-    std::fs::remove_dir_all(dir).unwrap();
     std::fs::remove_dir_all(held_binary.parent().unwrap()).unwrap();
     std::fs::remove_dir_all(viewer_binary.parent().unwrap()).unwrap();
 }
@@ -313,6 +477,45 @@ fn explain_previews_both_layouts_and_rejects_invalid_arguments() {
     };
     for (word, layout, expected, reason) in [
         ("recieve", "en", "receive", "English spelling"),
+        ("(Alot!)", "en", "(A lot!)", "Restored a missing space"),
+        ("couldnot", "en", "could not", "Restored a missing space"),
+        ("ofcourse", "en", "of course", "Restored a missing space"),
+        ("justalot", "en", "justalot", "Protected word"),
+        ("CouldNot", "en", "CouldNot", "Protected word"),
+        ("DOESNOT", "en", "DOESNOT", "Protected word"),
+        ("doesnot/", "en", "doesnot/", "Protected word"),
+        ("cannot", "en", "cannot", "Protected word"),
+        ("maybe", "en", "maybe", "Protected word"),
+        ("(THanks!)", "en", "(Thanks!)", "English spelling"),
+        ("THe", "en", "The", "English spelling"),
+        ("TEh", "en", "The", "English spelling"),
+        ("numRows", "en", "numRows", "Internal capitals"),
+        ("refId", "en", "refId", "Internal capitals"),
+        ("iTerm", "en", "iTerm", "Internal capitals"),
+        ("fileIO", "en", "fileIO", "Internal capitals"),
+        ("iPhone", "en", "iPhone", "Protected word"),
+        ("HELLO", "en", "HELLO", "Protected word"),
+        ("Shouldve,", "en", "Should've,", "English spelling"),
+        ("(Dindt!)", "en", "(Didn't!)", "restored its apostrophe"),
+        ("didtn", "en", "didn't", "restored its apostrophe"),
+        ("havnt", "en", "haven't", "restored its apostrophe"),
+        ("wuoldnt", "en", "wouldn't", "restored its apostrophe"),
+        ("couldtn", "en", "couldn't", "restored its apostrophe"),
+        ("haven", "en", "haven", "Protected word"),
+        ("doesent", "en", "doesent", "Protected word"),
+        ("shoudlnt", "en", "shouldn't", "restored its apostrophe"),
+        ("dontt", "en", "don't", "restored its apostrophe"),
+        ("(Should'nt!)", "en", "(Shouldn't!)", "misplaced apostrophe"),
+        ("theyr'e", "en", "they're", "misplaced apostrophe"),
+        ("ca'nt", "en", "can't", "misplaced apostrophe"),
+        ("wo'nt", "en", "won't", "misplaced apostrophe"),
+        ("itll", "en", "it'll", "English spelling"),
+        ("shell", "en", "shell", "Protected word"),
+        ("well", "en", "well", "Protected word"),
+        ("Doesnt,", "en", "Doesn't,", "English spelling"),
+        ("werent", "en", "weren't", "English spelling"),
+        ("cant", "en", "cant", "Protected word"),
+        ("wont", "en", "wont", "Protected word"),
         ("hellorecieve", "en", "receive", "Merged-token"),
         ("helloRecieve!", "en", "Receive!", "Merged-token"),
         ("helloakuo", "en", "שלום", "Merged-token"),
@@ -643,6 +846,26 @@ fn cli_reports_version_help_and_bad_options() {
 }
 
 #[test]
+fn standalone_commands_reject_other_flags_in_either_order() {
+    for (command, extra) in [
+        ("--status", "--unknown-check"),
+        ("--version", "--unknown-check"),
+        ("-h", "--unknown-check"),
+        ("--stop", "--status"),
+        ("-s", "--foreground"),
+    ] {
+        for args in [[command, extra], [extra, command]] {
+            let output = Command::new(env!("CARGO_BIN_EXE_recast"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(output.status.code(), Some(2), "{args:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("without other options"));
+        }
+    }
+}
+
+#[test]
 fn status_reports_numeric_fallbacks_and_application_exclusions() {
     let binary = isolated_binary("status");
     for value in ["4", "256", "-1", "l"] {
@@ -719,6 +942,33 @@ fn status_reports_numeric_fallbacks_and_application_exclusions() {
         if !complaint.is_empty() {
             assert!(stderr.contains(complaint), "{stderr}");
         }
+    }
+    for (correction, expected, complaint) in [
+        (
+            "invalid",
+            "tap Right Shift",
+            "correction_shortcut is invalid — using right_shift.",
+        ),
+        (
+            "left_shift",
+            "correction shortcut disabled",
+            "Correction shortcut conflicts",
+        ),
+    ] {
+        let output = Command::new(&binary)
+            .arg("--status")
+            .env("RECAST_LAYOUT_BACKEND", "none")
+            .env("RECAST_ACTION_SHORTCUT", "left_shift")
+            .env("RECAST_COMPLETION_SHORTCUT", "none")
+            .env("RECAST_CORRECTION_SHORTCUT", correction)
+            .env("RECAST_UNDO_SHORTCUT", "none")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains(expected), "{stdout}");
+        assert!(stderr.contains(complaint), "{stderr}");
     }
     std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
 }

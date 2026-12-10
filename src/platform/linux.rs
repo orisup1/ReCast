@@ -1,19 +1,63 @@
-use super::engine::{self, Engine, Plan, Platform};
+use super::engine::{self, Engine, Injection, Plan, Platform};
 use crate::dictionary::Dict;
 use crate::keymap::{
     english_char_to_evkey_shifted, evkey_to_english_char, evkey_to_english_char_shifted,
     evkey_to_hebrew_char,
 };
 use crate::types::{AppControl, Language};
-use evdev::{uinput::VirtualDevice, AttributeSet, Device, EventSummary, KeyCode, LedCode};
+use evdev::{
+    raw_stream::{self, RawDevice},
+    uinput::VirtualDevice,
+    AttributeSet, EventSummary, InputEvent, KeyCode, LedCode, SynchronizationCode,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use std::thread;
 use std::time::Duration;
 type Typed = engine::Typed<KeyCode>;
 
 pub struct Linux;
+
+pub struct Injector {
+    device: Mutex<VirtualDevice>,
+    started: AtomicBool,
+    capturing: AtomicUsize,
+    locked_mods: AtomicU32,
+    locks_known: AtomicBool,
+    route: Mutex<InjectionRoute>,
+}
+
+#[derive(Clone)]
+enum InjectionRoute {
+    Keycodes { source: Option<Language> },
+    Native(String),
+    Wayland { source: Language, target: Language },
+}
+
+struct InputActivityGuard<'a>(&'a AtomicUsize);
+impl<'a> InputActivityGuard<'a> {
+    fn new(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(active)
+    }
+}
+impl Drop for InputActivityGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Keep literal text alongside physical keys: verified undo may restore one
+/// layout while preserving a suffix typed under the other.
+#[derive(Clone)]
+pub struct Retype {
+    keys: Vec<(KeyCode, bool)>,
+    text: String,
+}
 
 /// Release a reader's ownership even when it unwinds before normal disconnect.
 pub(super) struct InputDeviceGuard<P: Platform> {
@@ -40,14 +84,18 @@ impl<P: Platform> Drop for InputDeviceGuard<P> {
 #[cfg(test)]
 #[test]
 fn completion_keys_match_the_active_language() {
-    let keys = Linux::retype_completion("שלום", Language::Hebrew).unwrap();
+    let keys = Linux::retype_completion("שלום", Language::Hebrew)
+        .unwrap()
+        .keys;
     let text: String = keys
         .iter()
         .filter_map(|(key, _)| evkey_to_hebrew_char(*key))
         .collect();
     assert_eq!(text, "שלום");
     assert!(keys.iter().all(|(_, shift)| !shift));
-    let keys = Linux::retype_completion("Keyboard", Language::English).unwrap();
+    let keys = Linux::retype_completion("Keyboard", Language::English)
+        .unwrap()
+        .keys;
     let text: String = keys
         .iter()
         .filter_map(|(key, shift)| {
@@ -62,6 +110,30 @@ fn completion_keys_match_the_active_language() {
         .collect();
     assert_eq!(text, "Keyboard");
     assert!(Linux::retype_completion("🙂", Language::Hebrew).is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn native_undo_payload_keeps_suffix_literal_across_layouts() {
+    let original: Vec<_> = "akuo"
+        .chars()
+        .map(|c| Typed {
+            key: english_char_to_evkey_shifted(c).unwrap().0,
+            shift: false,
+        })
+        .collect();
+    let mut payload = Linux::retype_original(&original, Language::English);
+    Linux::append_retype(
+        &mut payload,
+        Linux::retype_completion(" שלום", Language::Hebrew).unwrap(),
+    );
+    assert_eq!(payload.text, "akuo שלום");
+    assert_eq!(Linux::retype_len(&payload), 9);
+    assert_eq!(payload.keys.len(), 9);
+
+    Linux::append_verified_text(&mut payload, " עוד text").unwrap();
+    assert_eq!(payload.text, "akuo שלום עוד text");
+    assert_eq!(payload.keys.len(), 9);
 }
 
 fn injection_shift(key: KeyCode, shift: bool, caps_lock: bool, lang: Option<Language>) -> bool {
@@ -83,7 +155,9 @@ fn english_replay_preserves_requested_case_with_caps_lock_on_or_off() {
         "Mixed(cAsE)12![];",
     ] {
         for caps_lock in [false, true] {
-            let keys = Linux::retype_completion(text, Language::English).unwrap();
+            let keys = Linux::retype_completion(text, Language::English)
+                .unwrap()
+                .keys;
             let visible: String = keys
                 .into_iter()
                 .map(|(key, shift)| {
@@ -102,10 +176,18 @@ fn english_replay_preserves_requested_case_with_caps_lock_on_or_off() {
     }
 }
 
+#[cfg(test)]
+impl Retype {
+    pub fn iter(&self) -> std::slice::Iter<'_, (KeyCode, bool)> {
+        self.keys.iter()
+    }
+}
+
 impl Platform for Linux {
     type Key = KeyCode;
-    type Retype = Vec<(KeyCode, bool)>;
-    type Injector = Arc<Mutex<VirtualDevice>>;
+    type Retype = Retype;
+    const VERIFIED_REPLACEMENT: bool = true;
+    type Injector = Injector;
     type Focus = crate::layout::Focus;
     const SHIFT_LEFT: KeyCode = KeyCode::KEY_LEFTSHIFT;
     const SHIFT_RIGHT: KeyCode = KeyCode::KEY_RIGHTSHIFT;
@@ -140,15 +222,19 @@ impl Platform for Linux {
                 | K::KEY_PAGEDOWN
                 | K::KEY_INSERT
                 | K::KEY_DELETE
-                | K::BTN_LEFT
-                | K::BTN_RIGHT
-                | K::BTN_MIDDLE
-        )
+        ) || Self::is_mouse_button(key)
     }
     fn is_mouse_button(key: KeyCode) -> bool {
         matches!(
             key,
-            KeyCode::BTN_LEFT | KeyCode::BTN_RIGHT | KeyCode::BTN_MIDDLE
+            KeyCode::BTN_LEFT
+                | KeyCode::BTN_RIGHT
+                | KeyCode::BTN_MIDDLE
+                | KeyCode::BTN_SIDE
+                | KeyCode::BTN_EXTRA
+                | KeyCode::BTN_FORWARD
+                | KeyCode::BTN_BACK
+                | KeyCode::BTN_TASK
         )
     }
     fn is_modifier(key: KeyCode) -> bool {
@@ -175,41 +261,45 @@ impl Platform for Linux {
     fn hebrew_char(key: KeyCode) -> Option<char> {
         evkey_to_hebrew_char(key)
     }
-    fn retype_original(keys: &[Typed], _: Language) -> Self::Retype {
-        keys.iter().map(|t| (t.key, t.shift)).collect()
-    }
-    fn retype_layout(keys: &[Typed], text: &str, lang: Language) -> Option<Self::Retype> {
-        if engine::reading::<Self>(keys, lang).to_lowercase() != text.to_lowercase() {
-            return Self::retype_completion(text, lang);
+    fn retype_original(keys: &[Typed], lang: Language) -> Self::Retype {
+        Retype {
+            keys: keys.iter().map(|t| (t.key, t.shift)).collect(),
+            text: engine::reading::<Self>(keys, lang),
         }
-        Some(
-            keys.iter()
-                .map(|t| {
-                    let symbol =
-                        Self::english_char_plain(t.key).is_some_and(|c| !c.is_ascii_alphabetic());
-                    (t.key, t.shift && (lang == Language::English || symbol))
-                })
-                .collect(),
-        )
     }
     fn retype_text(text: &str) -> Option<Self::Retype> {
-        text.chars().map(english_char_to_evkey_shifted).collect()
+        Some(Retype {
+            keys: text
+                .chars()
+                .map(english_char_to_evkey_shifted)
+                .collect::<Option<_>>()?,
+            text: text.to_owned(),
+        })
     }
     fn retype_completion(text: &str, lang: Language) -> Option<Self::Retype> {
         if lang == Language::Hebrew {
-            Self::retype_text(&crate::keymap::hebrew_text_to_physical_english(text)?)
+            let mut retype =
+                Self::retype_text(&crate::keymap::hebrew_text_to_physical_english(text)?)?;
+            retype.text = text.to_owned();
+            Some(retype)
         } else {
             Self::retype_text(text)
         }
     }
     fn retype_len(retype: &Self::Retype) -> usize {
-        retype.len()
+        retype.text.chars().count()
     }
     fn append_retype(retype: &mut Self::Retype, tail: Self::Retype) {
-        retype.extend(tail);
+        retype.keys.extend(tail.keys);
+        retype.text.push_str(&tail.text);
     }
-    fn buffer_after(retype: &Self::Retype) -> Vec<Typed> {
+    fn append_verified_text(retype: &mut Self::Retype, text: &str) -> Option<()> {
+        retype.text.push_str(text);
+        Some(())
+    }
+    fn buffer_after(retype: &Self::Retype, _: Language) -> Vec<Typed> {
         retype
+            .keys
             .rsplit(|(key, _)| {
                 matches!(
                     *key,
@@ -221,6 +311,12 @@ impl Platform for Linux {
             .iter()
             .map(|&(key, shift)| Typed { key, shift })
             .collect()
+    }
+    fn capture_pending(injector: &Self::Injector) -> bool {
+        injector.capturing.load(Ordering::Acquire) != 0
+    }
+    fn injection_started(injector: &Self::Injector) -> bool {
+        injector.started.load(Ordering::Acquire)
     }
     fn injecting_flag(_: &Self::Injector) -> Option<&std::sync::atomic::AtomicBool> {
         None
@@ -276,7 +372,81 @@ impl Platform for Linux {
             .as_deref()
             .is_some_and(|app| app.eq_ignore_ascii_case("recast"))
     }
-    fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Vec<Typed>> {
+    fn prepare_injection(
+        engine: &Engine<Self>,
+        plan: &Plan<Self>,
+        generation: u64,
+        target_layout: Option<Language>,
+    ) -> bool {
+        engine.injector.started.store(false, Ordering::Release);
+        if plan.terminator.is_some_and(Self::is_line_break) {
+            return false;
+        }
+        if !engine.wait_for_capture(generation, crate::timing::injection().held_release_timeout) {
+            return false;
+        }
+        if let Some(target) = crate::layout::desktop::replacement_target() {
+            let crate::layout::desktop::ReplacementTarget::Native(target) = target else {
+                return false;
+            };
+            // Native text edits do not press Space or replacement letters.
+            // Pin this choice before switching layouts: if the control later
+            // refuses the edit, it must never fall back to unprepared keycodes.
+            *crate::types::lock_forgiving(&engine.injector.route) = InjectionRoute::Native(target);
+            let buffered = engine.buffered();
+            return plan.preserves_buffered_layout(
+                &buffered,
+                Self::current_layout(),
+                target_layout,
+            ) && engine.replacement_valid(generation);
+        }
+        if plan.verify.is_some() {
+            return false;
+        }
+        let caps = crate::types::lock_forgiving(&engine.state).caps_lock;
+        let observed_caps = engine.injector.locked_mods.load(Ordering::Acquire) & 2 != 0;
+        let caps_match = if engine.injector.locks_known.load(Ordering::Acquire) {
+            caps == observed_caps
+        } else {
+            !caps
+        };
+        if caps_match && super::wayland_input::available() {
+            let Some(source) = Self::current_layout() else {
+                return false;
+            };
+            let target = target_layout.unwrap_or(source);
+            if !plan.preserves_buffered_layout(&engine.buffered(), Some(source), Some(target)) {
+                return false;
+            }
+            *crate::types::lock_forgiving(&engine.injector.route) =
+                InjectionRoute::Wayland { source, target };
+            return engine.replacement_valid(generation);
+        }
+        let gaps = crate::timing::injection();
+        let mut keys: Vec<_> = plan.retype.keys.iter().map(|(key, _)| *key).collect();
+        keys.extend([Self::SHIFT_LEFT, Self::SHIFT_RIGHT, Self::BACKSPACE]);
+        engine.wait_for_release(&keys, gaps.held_release_timeout);
+        let terminators: Vec<_> = plan.terminator.into_iter().collect();
+        engine.wait_for_release(&terminators, gaps.terminator_release_timeout);
+        keys.extend(terminators);
+        let Some(buffered) = engine.replay_snapshot(&keys, generation, gaps.held_release_timeout)
+        else {
+            return false;
+        };
+        // These keys already reached the app under the old layout. Switching
+        // now and replaying their positions would silently change the suffix.
+        let source = Self::current_layout();
+        if !plan.preserves_buffered_layout(&buffered, source, target_layout) {
+            return false;
+        }
+        *crate::types::lock_forgiving(&engine.injector.route) = InjectionRoute::Keycodes { source };
+        engine.replacement_valid(generation)
+    }
+    fn inject(
+        engine: &Engine<Self>,
+        plan: Plan<Self>,
+        generation: u64,
+    ) -> Option<Injection<KeyCode>> {
         inject(engine, plan, generation)
     }
 }
@@ -284,34 +454,45 @@ impl Platform for Linux {
 /// reset the in-progress word buffer (parity with the macOS / Windows
 /// `ButtonPress` handler). Its own injector is skipped.
 ///
-/// A device the user has no permission to read is not returned at all —
-/// `evdev::enumerate` cannot open it, so it never reaches the filter. That is
-/// what makes an empty result the signal for "not in the `input` group"
-/// rather than "no keyboard attached".
-fn input_device_paths() -> Vec<std::path::PathBuf> {
-    evdev::enumerate()
-        .filter_map(|(path, dev)| {
-            if dev.name() == Some("recast-injector") {
-                return None;
-            }
-            let keys = dev.supported_keys();
-            let is_keyboard = keys.is_some_and(|k| k.contains(KeyCode::KEY_A));
-            let is_mouse = keys.is_some_and(|k| k.contains(KeyCode::BTN_LEFT));
-            (is_keyboard || is_mouse).then_some(path)
-        })
-        .collect()
+/// Enumeration only returns devices that evdev can open.
+fn input_devices() -> impl Iterator<Item = (PathBuf, RawDevice)> {
+    raw_stream::enumerate().filter(|(_, dev)| {
+        dev.name() != Some("recast-injector")
+            && (is_keyboard(dev)
+                || dev
+                    .supported_keys()
+                    .is_some_and(|keys| keys.iter().any(Linux::is_mouse_button)))
+    })
 }
 
-/// Everything that has to be true before the process detaches from the
-/// terminal, checked while there is still a terminal to complain to.
-///
-/// `start` daemonizes by default, and daemonizing redirects stdout and stderr
-/// to `/dev/null` (see `daemon::daemonize`). Both failures below are raised
-/// *after* that point by `run`, which meant the overwhelmingly common first-run
-/// problem — a user who is not in the `input` group — produced no output at
-/// all: the shell prompt came straight back, the exit status was 0, and
-/// nothing was ever corrected. The messages existed; nobody could read them.
-fn preflight() -> Result<(), String> {
+fn is_keyboard(dev: &RawDevice) -> bool {
+    dev.supported_keys()
+        .is_some_and(|k| k.contains(KeyCode::KEY_A))
+}
+
+#[cfg(test)]
+#[test]
+fn mouse_buttons_including_navigation_reset_the_typing_context() {
+    for button in [
+        KeyCode::BTN_LEFT,
+        KeyCode::BTN_RIGHT,
+        KeyCode::BTN_MIDDLE,
+        KeyCode::BTN_SIDE,
+        KeyCode::BTN_EXTRA,
+        KeyCode::BTN_FORWARD,
+        KeyCode::BTN_BACK,
+        KeyCode::BTN_TASK,
+    ] {
+        assert!(Linux::is_mouse_button(button), "{button:?}");
+        assert!(Linux::is_reset(button), "{button:?}");
+    }
+    for key in [KeyCode::BTN_SOUTH, KeyCode::KEY_LEFT, KeyCode::KEY_A] {
+        assert!(!Linux::is_mouse_button(key), "{key:?}");
+    }
+}
+
+/// Check device access before replacing another copy or detaching from the terminal.
+pub fn preflight() -> Result<(), String> {
     // Injection. `builder()` is what opens `/dev/uinput`, so calling it is the
     // permission check; it is dropped again without `build()`, which means no
     // virtual device is registered — and no device-added event is sent to the
@@ -328,10 +509,11 @@ fn preflight() -> Result<(), String> {
     }
 
     // Capture.
-    if input_device_paths().is_empty() {
+    if !input_devices().any(|(_, dev)| is_keyboard(&dev)) {
         return Err(
-            "No readable input devices — ReCast cannot see what you type.\n\
-             Hint: sudo usermod -aG input $USER, then log out and back in."
+            "No readable keyboard — ReCast cannot see what you type.\n\
+             Connect a keyboard and check that your user can read it.\n\
+             To join the input group, run sudo usermod -aG input $USER, then log out and back in."
                 .to_string(),
         );
     }
@@ -351,19 +533,19 @@ pub fn start(
     with_window: bool,
     with_foreground: bool,
 ) {
-    // Before any of the three paths below, because two of them take the
-    // terminal away: the daemon closes it, the TUI draws over it.
-    if let Err(problem) = preflight() {
-        eprintln!("{problem}");
-        std::process::exit(1);
-    }
-
     // Under systemd (Type=simple), keep the PID the service manager tracks.
     // Fork before starting workers; otherwise their threads disappear and
     // their locks may remain held forever in the child.
     let under_systemd = std::env::var_os("INVOCATION_ID").is_some();
     if !with_window && !with_gui && !with_foreground && !under_systemd {
         crate::daemon::daemonize();
+    }
+    // The stop command targets the listener regardless of its interface.
+    if let Err(e) = crate::daemon::write_pidfile() {
+        eprintln!("Failed to write pidfile: {e}");
+        if !with_window && !with_gui {
+            std::process::exit(1);
+        }
     }
     super::start_background_tasks(&control);
 
@@ -376,6 +558,7 @@ pub fn start(
         });
         if let Err(e) = crate::gui::run(control) {
             eprintln!("GUI error: {e}");
+            std::process::exit(1);
         }
         return;
     }
@@ -386,12 +569,9 @@ pub fn start(
         });
         if let Err(e) = crate::tui::run_tui(control) {
             eprintln!("TUI error: {e}");
+            std::process::exit(1);
         }
         return;
-    }
-    if let Err(e) = crate::daemon::write_pidfile() {
-        eprintln!("Failed to write pidfile: {e}");
-        std::process::exit(1);
     }
     run(en, he, control);
 
@@ -432,21 +612,36 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
         }
     };
 
+    // Discover optional compositor input while uinput settles, off capture.
+    let _ = super::wayland_input::available();
     // Allow time for the OS/compositor to detect the new injection device.
     crate::timing::pause(crate::timing::injection().device_settle);
-    let injector = Arc::new(Mutex::new(injector));
+    let injector = Injector {
+        device: Mutex::new(injector),
+        started: AtomicBool::new(false),
+        capturing: AtomicUsize::new(0),
+        locked_mods: AtomicU32::new(0),
+        locks_known: AtomicBool::new(false),
+        route: Mutex::new(InjectionRoute::Keycodes { source: None }),
+    };
 
+    // Start accessibility discovery before the first correction without putting
+    // a helper round trip on each captured key in compositor-aware sessions.
+    let _ = crate::layout::desktop::focus();
     let engine = Engine::<Linux>::new(en_dict, he_dict, control, injector);
     let mut readers = HashMap::new();
+    let active_keyboards = Arc::new(AtomicUsize::new(0));
     // Reopened devices get new identities, distinct from any retiring reader.
     let mut next_device = 0usize;
     loop {
-        refresh_readers(&mut readers, input_device_paths(), |path_clone| {
+        let paths = input_devices().map(|(path, _)| path).collect();
+        refresh_readers(&mut readers, paths, |path_clone| {
             let device = next_device;
             next_device = next_device.wrapping_add(1);
             let engine = Arc::clone(&engine);
+            let active_keyboards = Arc::clone(&active_keyboards);
             thread::spawn(move || {
-                let mut dev = match Device::open(&path_clone) {
+                let mut dev = match RawDevice::open(&path_clone) {
                     Ok(d) => d,
                     Err(e) => {
                         eprintln!("Could not open {path_clone:?}: {e}");
@@ -472,18 +667,47 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
                     .is_some_and(|leds| leds.contains(LedCode::LED_CAPSL))
                 {
                     if let Ok(leds) = dev.get_led_state() {
+                        let locks = if leds.contains(LedCode::LED_CAPSL) {
+                            2
+                        } else {
+                            0
+                        } | if leds.contains(LedCode::LED_NUML) {
+                            16
+                        } else {
+                            0
+                        };
+                        let mask = 2 | if dev
+                            .supported_leds()
+                            .is_some_and(|set| set.contains(LedCode::LED_NUML))
+                        {
+                            16
+                        } else {
+                            0
+                        };
+                        // `try_update` is unavailable on older Rust toolchains.
+                        #[allow(deprecated)]
+                        let _ = engine.injector.locked_mods.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                            |current| Some((current & !mask) | (locks & mask)),
+                        );
+                        engine.injector.locks_known.store(true, Ordering::Release);
                         engine.caps_lock_changed(leds.contains(LedCode::LED_CAPSL));
                     }
                 }
                 // Retry transient failures, but retire disconnected readers at once.
                 const GIVE_UP_AFTER: u32 = 10;
                 let mut failures = 0u32;
+                let _keyboard =
+                    is_keyboard(&dev).then(|| InputActivityGuard::new(&active_keyboards));
+                let mut events = Vec::new();
+                let mut capture_guard = None;
 
                 loop {
-                    let events = match dev.fetch_events() {
+                    match dev.fetch_events() {
                         Ok(ev) => {
                             failures = 0;
-                            ev.collect::<Vec<_>>()
+                            events.extend(ev);
                         }
                         Err(e) => {
                             if e.kind() == std::io::ErrorKind::Interrupted {
@@ -499,9 +723,17 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
                             thread::sleep(Duration::from_millis(500));
                             continue;
                         }
-                    };
+                    }
 
-                    for event in events {
+                    update_capture_guard(&engine.injector.capturing, &mut capture_guard, &events);
+                    let Some(complete) = completed_capture_events(&events) else {
+                        // Reopening drops the damaged stream and seeds physical state
+                        // without interpreting synchronization events as typed text.
+                        engine.forget_everything();
+                        eprintln!("Dropped input events on {path_clone:?}; reopening reader");
+                        break;
+                    };
+                    for event in events.drain(..complete) {
                         let timestamp = event.timestamp();
                         match event.destructure() {
                             EventSummary::Key(_, keycode, value) => {
@@ -511,27 +743,125 @@ pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
                                     } else if pressed {
                                         engine.key_press_at(device, key, timestamp);
                                     } else {
-                                        engine.key_release_from(device, key);
+                                        engine.key_release_at(device, key, timestamp);
                                     }
                                 });
                             }
-                            EventSummary::Led(_, LedCode::LED_CAPSL, value) => {
-                                engine.caps_lock_changed(value != 0);
+                            EventSummary::Led(
+                                _,
+                                led @ (LedCode::LED_CAPSL | LedCode::LED_NUML),
+                                value,
+                            ) => {
+                                let mask = if led == LedCode::LED_CAPSL { 2 } else { 16 };
+                                if value != 0 {
+                                    engine.injector.locked_mods.fetch_or(mask, Ordering::AcqRel);
+                                } else {
+                                    engine
+                                        .injector
+                                        .locked_mods
+                                        .fetch_and(!mask, Ordering::AcqRel);
+                                }
+                                if led == LedCode::LED_CAPSL {
+                                    engine.injector.locks_known.store(true, Ordering::Release);
+                                    engine.caps_lock_changed(value != 0);
+                                }
                             }
                             _ => {}
                         }
                     }
+                    // A split report can leave a press pending across reads.
+                    update_capture_guard(&engine.injector.capturing, &mut capture_guard, &events);
                 }
             })
         });
-        engine
-            .control
-            .listener_ready
-            .store(!readers.is_empty(), std::sync::atomic::Ordering::Relaxed);
+        engine.control.listener_ready.store(
+            active_keyboards.load(Ordering::Acquire) != 0,
+            Ordering::Relaxed,
+        );
         // One-second discovery polling also retries permission races;
         // use a udev monitor if idle wakeups or reconnect latency matter.
         thread::sleep(Duration::from_secs(1));
     }
+}
+
+fn update_capture_guard<'a>(
+    capturing: &'a AtomicUsize,
+    guard: &mut Option<InputActivityGuard<'a>>,
+    events: &[InputEvent],
+) {
+    if events.iter().any(|event| match event.destructure() {
+        // Releases cannot add to the visible suffix or interrupt a replay.
+        EventSummary::Key(_, _, value) => value != 0,
+        EventSummary::Led(..)
+        | EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => true,
+        _ => false,
+    }) {
+        guard.get_or_insert_with(|| InputActivityGuard::new(capturing));
+    } else {
+        *guard = None;
+    }
+}
+
+/// Keep partial reports for the next read and discard any batch with an overrun.
+fn completed_capture_events(events: &[InputEvent]) -> Option<usize> {
+    let mut complete = 0;
+    for (index, event) in events.iter().enumerate() {
+        match event.destructure() {
+            EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
+                complete = index + 1;
+            }
+            EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => return None,
+            _ => {}
+        }
+    }
+    Some(complete)
+}
+
+#[cfg(test)]
+#[test]
+fn captured_input_discards_overruns_and_keeps_partial_reports() {
+    use evdev::EventType;
+    let press = InputEvent::new(EventType::KEY.0, KeyCode::KEY_A.0, 1);
+    let report = InputEvent::new(
+        EventType::SYNCHRONIZATION.0,
+        SynchronizationCode::SYN_REPORT.0,
+        0,
+    );
+    let dropped = InputEvent::new(
+        EventType::SYNCHRONIZATION.0,
+        SynchronizationCode::SYN_DROPPED.0,
+        0,
+    );
+    assert_eq!(completed_capture_events(&[press]), Some(0));
+    assert_eq!(completed_capture_events(&[press, report, press]), Some(2));
+    assert_eq!(
+        completed_capture_events(&[press, report, press, report]),
+        Some(4)
+    );
+    assert_eq!(completed_capture_events(&[press, report, dropped]), None);
+    assert_eq!(completed_capture_events(&[dropped, press, report]), None);
+
+    let capturing = AtomicUsize::new(0);
+    let mut guard = None;
+    let mut events = vec![press, report, press];
+    update_capture_guard(&capturing, &mut guard, &events);
+    events.drain(..completed_capture_events(&events).unwrap());
+    update_capture_guard(&capturing, &mut guard, &events);
+    assert_eq!(capturing.load(Ordering::Acquire), 1);
+    events.push(report);
+    update_capture_guard(&capturing, &mut guard, &events);
+    assert_eq!(capturing.load(Ordering::Acquire), 1);
+    events.drain(..completed_capture_events(&events).unwrap());
+    update_capture_guard(&capturing, &mut guard, &events);
+    assert_eq!(capturing.load(Ordering::Acquire), 0);
+
+    let release = InputEvent::new(EventType::KEY.0, KeyCode::KEY_A.0, 0);
+    update_capture_guard(&capturing, &mut guard, &[release]);
+    assert_eq!(capturing.load(Ordering::Acquire), 0);
+    update_capture_guard(&capturing, &mut guard, &[dropped]);
+    assert_eq!(capturing.load(Ordering::Acquire), 1);
+    drop(guard);
+    assert_eq!(capturing.load(Ordering::Acquire), 0);
 }
 
 fn capture_key_event(
@@ -621,9 +951,19 @@ fn refresh_readers(
 fn readers_survive_hotplug_without_duplicates() {
     let path = PathBuf::from("event-test");
     let mut readers = HashMap::new();
+    let active_keyboards = Arc::new(AtomicUsize::new(0));
+    let (ready, started) = std::sync::mpsc::channel();
     refresh_readers(&mut readers, vec![path.clone()], |_| {
-        thread::spawn(|| thread::park_timeout(Duration::from_secs(2)))
+        let active_keyboards = Arc::clone(&active_keyboards);
+        let ready = ready.clone();
+        thread::spawn(move || {
+            let _keyboard = InputActivityGuard::new(&active_keyboards);
+            ready.send(()).unwrap();
+            thread::park_timeout(Duration::from_secs(2));
+        })
     });
+    started.recv_timeout(Duration::from_secs(1)).unwrap();
+    assert_eq!(active_keyboards.load(Ordering::Acquire), 1);
     refresh_readers(&mut readers, vec![path.clone()], |_| {
         panic!("duplicate reader")
     });
@@ -636,6 +976,7 @@ fn readers_survive_hotplug_without_duplicates() {
     }
     refresh_readers(&mut readers, vec![], |_| panic!("no device attached"));
     assert!(readers.is_empty());
+    assert_eq!(active_keyboards.load(Ordering::Acquire), 0);
     refresh_readers(&mut readers, vec![path.clone()], |_| thread::spawn(|| {}));
     readers.remove(&path).unwrap().join().unwrap();
 }
@@ -705,23 +1046,145 @@ fn emit_paced(
     Some(())
 }
 
-fn inject(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<Vec<Typed>> {
+fn inject(
+    engine: &Engine<Linux>,
+    plan: Plan<Linux>,
+    generation: u64,
+) -> Option<Injection<KeyCode>> {
+    let verified = matches!(
+        &*crate::types::lock_forgiving(&engine.injector.route),
+        InjectionRoute::Native(_)
+    );
+    let mut buffered_len = 0;
+    for _ in 0..3 {
+        let attempt = Plan {
+            erase: plan.erase,
+            retype: plan.retype.clone(),
+            terminator: plan.terminator,
+            expected: plan.expected.clone(),
+            verify: plan.verify,
+        };
+        if let Some(buffered) = inject_once(engine, attempt, generation) {
+            return Some(buffered);
+        }
+        if Linux::injection_started(&engine.injector) || !engine.replacement_valid(generation) {
+            return None;
+        }
+        if !engine.wait_for_capture(generation, crate::timing::injection().held_release_timeout) {
+            return None;
+        }
+        let buffered = engine.buffered();
+        if buffered.len() <= buffered_len
+            || (!verified
+                && buffered.iter().any(|typed| {
+                    !Linux::is_terminator(typed.key) || Linux::is_line_break(typed.key)
+                }))
+        {
+            return None;
+        }
+        // Capture can advance before the first write. Native edits can retry
+        // with an exact longer suffix, while keycode routes can only retry spaces.
+        buffered_len = buffered.len();
+        if !verified {
+            let keys: Vec<_> = buffered.iter().map(|typed| typed.key).collect();
+            engine.wait_for_release(&keys, crate::timing::injection().held_release_timeout);
+        }
+    }
+    None
+}
+
+fn inject_once(
+    engine: &Engine<Linux>,
+    plan: Plan<Linux>,
+    generation: u64,
+) -> Option<Injection<KeyCode>> {
     use evdev::{EventType, InputEvent, KeyCode as KC, SynchronizationCode};
     let Plan {
         erase,
         retype,
         terminator,
-        expected: _expected,
+        expected,
         verify,
     } = plan;
-    if verify.is_some() {
-        // The AT-SPI helper cannot re-read a suffix to verify it; an
-        // unverified edit must not erase. Plain undo is unaffected.
-        return None;
-    }
     if terminator.is_some_and(Linux::is_line_break) {
         return None;
     }
+    // Native edits preserve literal text across layouts. Never fall back after a helper request could have edited.
+    let route = crate::types::lock_forgiving(&engine.injector.route).clone();
+    if let InjectionRoute::Wayland { source, target } = route {
+        if verify.is_some()
+            || !engine.replacement_valid(generation)
+            || Linux::current_layout() != Some(target)
+        {
+            return None;
+        }
+        let buffered = engine.buffered();
+        if source != target
+            && buffered
+                .iter()
+                .any(|typed| !Linux::is_terminator(typed.key))
+        {
+            return None;
+        }
+        let suffix = engine::reading::<Linux>(&buffered, target);
+        let text = format!(
+            "{}{}{suffix}",
+            retype.text,
+            if terminator.is_some() { " " } else { "" }
+        );
+        let held = crate::types::lock_forgiving(&engine.state)
+            .held_keys
+            .iter()
+            .map(|key| key.0)
+            .collect();
+        super::wayland_input::inject(
+            erase + buffered.len(),
+            &text,
+            &held,
+            engine.injector.locked_mods.load(Ordering::Acquire),
+            || {
+                engine.replacement_valid(generation)
+                    && engine.buffered().len() == buffered.len()
+                    && Linux::current_layout() == Some(target)
+                    && !Linux::capture_pending(&engine.injector)
+            },
+            || engine.injector.started.store(true, Ordering::Release),
+        )?;
+        return Some(Injection::Queued(buffered));
+    }
+    if let InjectionRoute::Native(target) = route {
+        let buffered = engine.buffered();
+        let source = verify.or_else(Linux::current_layout)?;
+        let suffix = engine::reading::<Linux>(&buffered, source);
+        if !engine.replacement_valid(generation)
+            || Linux::capture_pending(&engine.injector)
+            || engine.buffered().len() != buffered.len()
+        {
+            return None;
+        }
+        engine.injector.started.store(true, Ordering::Release);
+        let response = crate::layout::desktop::request(serde_json::json!({
+            "action": "replace_suffix", "focus": target,
+            "expected": format!("{expected}{suffix}"),
+            "text": format!("{}{}{suffix}", retype.text, if terminator.is_some() { " " } else { "" }),
+        }))?;
+        match response["status"].as_str()? {
+            "applied" => return Some(Injection::Verified(buffered)),
+            "unsupported" => {
+                engine.injector.started.store(false, Ordering::Release);
+                // Preparation deliberately skipped physical release waits.
+                return None;
+            }
+            "unchanged" => {
+                engine.injector.started.store(false, Ordering::Release);
+                return None;
+            }
+            _ => return None,
+        }
+    } else if verify.is_some() {
+        return None;
+    }
+    let retype = retype.keys;
     let syn = || {
         InputEvent::new(
             EventType::SYNCHRONIZATION.0,
@@ -731,53 +1194,30 @@ fn inject(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<
     };
 
     let gaps = crate::timing::injection();
-    // 1a. Only the keys we are about to *press* matter here: a press injected
-    //     while the physical key is still down never reaches the focused
-    //     window — the compositor already has that key down and discards the
-    //     second press as a duplicate. The erased keys are not in that set;
-    //     they only cost backspaces.
-    //
-    //     There is no injecting our way out of it. Sending a *release* first —
-    //     which is what this did when the wait ran out — does nothing at all:
-    //     the kernel tracks key state per input device, and this device never
-    //     pressed the key, so the release is discarded before any compositor
-    //     sees it. Measured against Hyprland, a press from the injector stays
-    //     swallowed for as long as the real key is down, however many
-    //     press/release pairs are sent after it. Only the user's own finger
-    //     clears it, which leaves waiting as the only thing that works.
-    let mut retyped_keys: HashSet<KeyCode> = retype.iter().map(|(k, _)| *k).collect();
-    //     Both shifts are always in the set. We inject each key with exactly the
-    //     shift state we decided on — none at all for a Hebrew target, where
-    //     shift types punctuation rather than a capital — so a shift the *user*
-    //     happens to still be holding has to come up first, and one we press
-    //     ourselves would be a duplicate of it.
-    retyped_keys.insert(KC::KEY_LEFTSHIFT);
-    retyped_keys.insert(KC::KEY_RIGHTSHIFT);
-    let mut retyped_keys: Vec<_> = retyped_keys.into_iter().collect();
-    engine.wait_for_release(&retyped_keys, gaps.held_release_timeout);
-
-    // 1b. The terminator gets its own, much longer ceiling, because it is the
-    //     one key that is *always* still down here: pressing it is what asked
-    //     for the correction, and the general ceiling is a fraction of an
-    //     ordinary keypress. Giving up on it early is what left the corrected
-    //     word with no space after it — every time, for anyone who does not
-    //     type in taps.
-    //
-    //     This is the one wait the user can feel, and it ends when they lift a
-    //     key they were lifting anyway to type the next word.
-    let terminator_keys: Vec<_> = terminator.into_iter().collect();
-    engine.wait_for_release(&terminator_keys, gaps.terminator_release_timeout);
-    retyped_keys.extend(terminator_keys);
-
-    // Input may arrive during either wait, including a held suffix key absent
-    // from the correction. Wait for the complete replay before taking its
-    // snapshot; if any key stays held, leave the original text untouched.
-    let buffered = engine.replay_snapshot(&retyped_keys, generation, gaps.held_release_timeout)?;
+    // Preparation ran before the layout switch. Recheck without waiting after
+    // it: late typing must not stretch a layout-only transition into a long wait.
+    let mut retyped_keys: Vec<_> = retype.iter().map(|(key, _)| *key).collect();
+    retyped_keys.extend([KC::KEY_LEFTSHIFT, KC::KEY_RIGHTSHIFT, KC::KEY_BACKSPACE]);
+    retyped_keys.extend(terminator);
+    let buffered = engine.replay_snapshot(&retyped_keys, generation, Duration::ZERO)?;
     if !engine.replacement_valid(generation) {
         return None;
     }
     let caps_lock = crate::types::lock_forgiving(&engine.state).caps_lock;
-    let active_layout = crate::layout::current_layout();
+    let active_layout = crate::layout::current_layout()?;
+    let InjectionRoute::Keycodes { source } = route else {
+        return None;
+    };
+    if source != Some(active_layout)
+        && buffered
+            .iter()
+            .any(|typed| !Linux::is_terminator(typed.key))
+    {
+        return None;
+    }
+    if !crate::layout::prepare_injector(active_layout) {
+        return None;
+    }
 
     // Build the whole erase+retype sequence before emitting bounded writes.
     // Each key is press / SYN / release / SYN so the compositor sees distinct
@@ -789,7 +1229,7 @@ fn inject(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<
     // A capital is Left Shift held around the letter — the only way to type one
     // through a device that speaks key positions.
     let mut push_char = |kc: KC, shift: bool| {
-        let shift = injection_shift(kc, shift, caps_lock, active_layout);
+        let shift = injection_shift(kc, shift, caps_lock, Some(active_layout));
         if shift {
             evs.push(InputEvent::new(EventType::KEY.0, KC::KEY_LEFTSHIFT.0, 1));
             evs.push(syn());
@@ -824,11 +1264,17 @@ fn inject(engine: &Engine<Linux>, plan: Plan<Linux>, generation: u64) -> Option<
     emit_paced(
         &evs,
         gaps.batch_gap,
-        || engine.replay_valid(&retyped_keys, generation, buffered.len()),
-        |chunk| engine.injector.lock().ok()?.emit(chunk).ok(),
+        || {
+            engine.replay_valid(&retyped_keys, generation, buffered.len())
+                && crate::layout::current_layout() == Some(active_layout)
+        },
+        |chunk| {
+            engine.injector.started.store(true, Ordering::Release);
+            engine.injector.device.lock().ok()?.emit(chunk).ok()
+        },
     )?;
 
-    Some(buffered)
+    Some(Injection::Queued(buffered))
 }
 
 fn desktop_selection(value: serde_json::Value) -> Option<engine::Selection> {

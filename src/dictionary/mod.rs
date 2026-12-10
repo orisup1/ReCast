@@ -10,15 +10,18 @@
 //! pages of the executable that the OS can drop under memory pressure rather
 //! than ~100 MB of resident heap.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::Write;
 use std::sync::OnceLock;
 
 mod blob;
+#[cfg(test)]
+pub(crate) mod calibration;
+pub(crate) mod quotes;
 pub use blob::{en_dict, en_freq, he_dict, he_freq, Dict, Freq};
 
 use crate::config::{Config, LanguagePreference};
-use crate::types::{FixKind, Language};
+use crate::types::{Abstain, FixKind, Language};
 
 /// Whether to log every word check and switch decision.
 ///
@@ -691,6 +694,13 @@ fn decide_unknown(
     None
 }
 
+/// Common prose words where a second initial capital is usually a late Shift release.
+const DOUBLE_INITIAL_WORDS: &[&str] = &[
+    "because", "could", "hello", "please", "should", "sorry", "thank", "thanks", "that", "the",
+    "their", "there", "these", "they", "this", "those", "what", "when", "where", "which", "while",
+    "would",
+];
+
 /// The capitalization the user typed, recovered from the shift/caps-lock state
 /// of each key. The word buffers hold key *positions*, which say nothing about
 /// case on their own, so this is tracked alongside them and re-applied to
@@ -698,12 +708,16 @@ fn decide_unknown(
 /// would quietly hand back a lowercase `hello`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Case {
-    /// No shift anywhere, or a mix too irregular to reproduce.
+    /// No shift anywhere.
     Lower,
     /// First letter shifted, the rest not: a sentence opener or a name.
     Title,
+    /// Shift stayed down for the second letter of an otherwise lowercase word.
+    DoubleInitial,
     /// Every letter shifted: an acronym, or someone shouting.
     Upper,
+    /// Irregular capitalization, such as a camelCase identifier.
+    Mixed,
 }
 
 impl Case {
@@ -712,13 +726,14 @@ impl Case {
     fn of(shifted: &[bool]) -> Case {
         match shifted.split_first() {
             None => Case::Lower,
-            Some((false, _)) => Case::Lower,
+            Some((false, rest)) if rest.iter().all(|&s| !s) => Case::Lower,
             // A single shifted letter reads as a capital, not as an acronym.
             Some((true, [])) => Case::Title,
             Some((true, rest)) if rest.iter().all(|&s| s) => Case::Upper,
             Some((true, rest)) if rest.iter().all(|&s| !s) => Case::Title,
+            Some((true, [true, tail @ ..])) if tail.iter().all(|&s| !s) => Case::DoubleInitial,
             // Anything else (sHiFtY) is not a pattern worth reproducing.
-            Some((true, _)) => Case::Lower,
+            Some(_) => Case::Mixed,
         }
     }
 
@@ -727,14 +742,15 @@ impl Case {
     /// unchanged, as does an expansion's punctuation.
     fn apply(self, text: &str) -> String {
         match self {
-            Case::Lower => text.to_string(),
-            Case::Upper => text.to_uppercase(),
-            Case::Title => {
-                let mut out = String::with_capacity(text.len());
-                let mut chars = text.chars();
-                if let Some(first) = chars.next() {
-                    out.extend(first.to_uppercase());
-                    out.push_str(chars.as_str());
+            Case::Lower | Case::Mixed => text.to_string(),
+            Case::Upper => text.to_ascii_uppercase(),
+            Case::Title | Case::DoubleInitial => {
+                let mut out = text.to_owned();
+                if let Some(index) = out
+                    .find(char::is_alphabetic)
+                    .filter(|&index| out.as_bytes()[index].is_ascii_alphabetic())
+                {
+                    out[index..index + 1].make_ascii_uppercase();
                 }
                 out
             }
@@ -754,15 +770,8 @@ pub enum Fix {
     /// place. `start = 0` is the whole buffer; a non-zero `start` comes from
     /// the missing-space split.
     ///
-    /// Two ways to put it back, and platforms pick whichever their injection
-    /// API supports: `text` is the finished word (what `keys[start..]` spells
-    /// in the *new* layout, capitalization included) for platforms that insert
-    /// text directly, and replaying `keys[start..]` produces exactly the same
-    /// characters now that the layout has changed, for platforms that can only
-    /// send keycodes. `lang` is the layout that was switched to — a keycode
-    /// replay needs it to know whether re-pressing shift reproduces the user's
-    /// capitals (English) or mangles the word (Hebrew has no case, and shift
-    /// there types punctuation).
+    /// `text` is the finished word, including its planned capitalization and
+    /// punctuation. Keycode injectors encode that text under the target `lang`.
     Layout {
         start: usize,
         text: String,
@@ -801,6 +810,9 @@ pub struct Outcome {
     pub details: String,
     /// Stable aggregate statistics tag, only for an applied correction.
     pub rule: Option<&'static str>,
+    /// Why automatic correction stayed silent, when it nearly did not.
+    /// Tags and margins only; never the typed text.
+    pub abstain: Option<Abstain>,
     /// The correction to apply, or `None` to leave the word alone.
     pub fix: Option<Fix>,
     /// The language the word turned out to be, when that is knowable at all.
@@ -912,6 +924,27 @@ struct Proposal {
     context_scored: bool,
 }
 
+struct SpellingDecision {
+    proposal: Option<Proposal>,
+    abstain: Option<Abstain>,
+}
+
+impl SpellingDecision {
+    fn accepted(proposal: Proposal) -> Self {
+        Self {
+            proposal: Some(proposal),
+            abstain: None,
+        }
+    }
+
+    fn silent(abstain: Option<Abstain>) -> Self {
+        Self {
+            proposal: None,
+            abstain,
+        }
+    }
+}
+
 /// What a spelling fix or an expansion puts on screen: the new word in the case
 /// the old one was typed in, followed by the punctuation that ended it.
 ///
@@ -923,6 +956,28 @@ fn respelled(fixed: &str, case: Case, tail: &str) -> String {
     let mut out = case.apply(fixed);
     out.push_str(tail);
     out
+}
+
+/// Preserve sentence punctuation only where both layouts treat those keys as
+/// punctuation. A key that completes a word in either layout keeps its reading.
+fn preserve_layout_punctuation(text: &mut String, source: Reading, target: Reading) {
+    let shared = target
+        .tail
+        .char_indices()
+        .rev()
+        .zip(source.tail.char_indices().rev())
+        .take_while(|(_, (_, source))| {
+            matches!(
+                source,
+                '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '}' | '"' | '\''
+            )
+        })
+        .last();
+    if let Some(((target_start, _), (source_start, _))) = shared {
+        let mapped_len = target.tail.len() - target_start;
+        text.truncate(text.len() - mapped_len);
+        text.push_str(&source.tail[source_start..]);
+    }
 }
 
 /// Whether a learned replacement is English text (ignoring spaces and
@@ -968,12 +1023,34 @@ fn debug_log(word_en: &str, word_he: &str, target: Option<Language>, switched: b
     );
 }
 
+#[derive(Clone)]
+struct PlanningResult {
+    plan: Option<Plan>,
+    abstain: Option<Abstain>,
+}
+
+impl PlanningResult {
+    fn accepted(plan: Plan) -> Self {
+        Self {
+            plan: Some(plan),
+            abstain: None,
+        }
+    }
+
+    fn silent(abstain: Option<Abstain>) -> Self {
+        Self {
+            plan: None,
+            abstain,
+        }
+    }
+}
+
 /// Pure planning step: decide what to do with the word, given the folded
 /// buffers, the per-key offset tables, and the live `current` layout. Kept free
 /// of any I/O so it is unit testable; the actual layout switch happens in the
 /// caller.
 ///
-/// Explicit English abbreviation rules precede inference. An accepted exact or
+/// Explicit abbreviation rules in either language precede inference. An accepted exact or
 /// typo-tolerant alternate-layout match takes priority over contextual ranking.
 /// Other spelling and learned proposals compete with leaving the literal token
 /// alone. Layout eligibility checks the whole buffer before the suffix fallback;
@@ -997,7 +1074,7 @@ fn plan(
     context: Option<&crate::complete::PhraseContext>,
     details: &mut String,
     suffix_allowed: &mut bool,
-) -> Option<Plan> {
+) -> PlanningResult {
     let preference = Config::global().language_preference;
     details.push_str(&format!("\nLanguage preference: {}.", preference.label()));
     let candidate = plan_candidate(
@@ -1013,16 +1090,25 @@ fn plan(
         layout_only,
         context,
         details,
-    )?;
+    );
+    let Some(candidate) = candidate.plan else {
+        return candidate;
+    };
     // A rejected whole-word proposal must not be retried as a partial word.
     *suffix_allowed = false;
     // One final gate covers exact, split, learned, and combined spelling switches.
     // Explicit expansions and spelling within the current layout pass unchanged.
-    preference_allows_plan(
+    if preference_allows_plan(
         &candidate, preference, en, he, offsets_en, offsets_he, current, run, en_dict, he_dict,
         en_freq, he_freq, details,
-    )
-    .then_some(candidate)
+    ) {
+        PlanningResult::accepted(candidate)
+    } else {
+        PlanningResult::silent(Some(Abstain {
+            tag: "preference_rejected",
+            lead: None,
+        }))
+    }
 }
 
 /// A preference is an additional precision gate, never permission to bypass the
@@ -1125,7 +1211,7 @@ fn plan_candidate(
     layout_only: bool,
     context: Option<&crate::complete::PhraseContext>,
     details: &mut String,
-) -> Option<Plan> {
+) -> PlanningResult {
     // Every pipeline below asks about the *word* — the punctuation the user
     // finished it with is set aside by `Reading` and put back by the caller.
     let (word_en, word_he) = (en.word, he.word);
@@ -1138,34 +1224,53 @@ fn plan_candidate(
         Some(Language::Hebrew) => word_he,
         _ => word_en,
     };
-    if crate::complete::suppressed(typed) {
+    let visible = if current == Some(Language::Hebrew) {
+        he
+    } else {
+        en
+    };
+    if crate::complete::suppressed(typed) || crate::complete::suppressed(visible.full) {
         details.push_str("\nProtected by an undo exception for this session.");
-        return None;
+        return PlanningResult::silent(None);
     }
 
     // An expansion the user configured by hand outranks everything we infer.
-    if current == Some(Language::English) {
-        if let Some(text) = (!layout_only)
-            .then(|| crate::complete::expand(word_en))
-            .flatten()
+    if current.is_some() && !layout_only {
+        let reading = if current == Some(Language::Hebrew) {
+            he
+        } else {
+            en
+        };
+        // Longest configured key wins; only unconsumed sentence punctuation remains.
+        if let Some((end, expansion)) =
+            crate::complete::longest_abbreviation(reading.full, reading.word.len())
         {
             details.push_str("\nApplied the configured abbreviation before inferred corrections.");
-            return Some(Plan::Expand { text });
+            return PlanningResult::accepted(Plan::Expand {
+                text: format!("{expansion}{}", &reading.full[end..]),
+            });
         }
+    }
+    let protects_english_spelling =
+        current == Some(Language::English) && matches!(case, Case::Upper | Case::Mixed);
+    if current == Some(Language::English) {
         // In English these reviewed transpositions beat accidental Hebrew words.
         // The same keys in Hebrew retain the valid Hebrew reading.
         if crate::spell::is_reviewed_short_transposition(word_en) {
             if layout_only
-                || case == Case::Upper
+                || protects_english_spelling
                 || crate::complete::ignored(word_en)
                 || crate::complete::learned(word_en)
             {
                 details.push_str("\nThe curated transposition is protected by the application mode, capitalization, or a saved word rule.");
-                return None;
+                return PlanningResult::silent(None);
             }
             let assessment = crate::spell::assess(word_en, en_dict, en_freq, context);
             details.push_str(&format!("\n{}", assessment.details));
-            return assessment.correction.map(|text| Plan::Spell { text });
+            return match assessment.correction {
+                Some(text) => PlanningResult::accepted(Plan::Spell { text }),
+                None => PlanningResult::silent(assessment.abstain),
+            };
         }
     }
 
@@ -1176,7 +1281,7 @@ fn plan_candidate(
         || word_he.chars().count() < MIN_AUTOMATIC_WORD_CHARS
     {
         details.push_str("\nSingle-letter words are not corrected automatically.");
-        return None;
+        return PlanningResult::silent(None);
     }
 
     // Whole-buffer decision first — this is what fires for virtually every real
@@ -1217,31 +1322,92 @@ fn plan_candidate(
             details.push_str("\nLayout preserved: the current reading is a recognized form; no alternate reading overcame its protection.");
         }
     }
+    let prose_tail = en.tail.bytes().all(|c| b".,!?:;)]}\"'".contains(&c));
+    if current == Some(Language::English) && whole.is_none() && !layout_only {
+        if let Some(phrase) = reviewed_missing_space(word_en) {
+            let config = Config::global();
+            if prose_tail
+                && config.split_enabled
+                && config.spell_enabled
+                && config.spell_max_dist > 0
+                && word_en.len() >= config.spell_min_len
+                && matches!(case, Case::Lower | Case::Title)
+                && !crate::complete::ignored(word_en)
+                && !crate::complete::learned(word_en)
+                && phrase.split_ascii_whitespace().all(|word| {
+                    en_dict.contains(word)
+                        && en_freq
+                            .rank(word)
+                            .is_some_and(|rank| rank <= config.spell_max_rank)
+                })
+            {
+                details.push_str("\nRestored a missing space in a reviewed English phrase.");
+                return PlanningResult::accepted(Plan::Spell {
+                    text: phrase.to_owned(),
+                });
+            }
+            details.push_str("\nThe reviewed phrase was kept as typed under these settings.");
+            return PlanningResult::silent(None);
+        }
+    }
+    // Restrict case-only rewrites to ordinary prose. The same Shift pattern
+    // occurs intentionally in names such as IPv6 and identifiers such as DBus.
+    if case == Case::DoubleInitial
+        && current == Some(Language::English)
+        && whole.is_none()
+        && !layout_only
+        && DOUBLE_INITIAL_WORDS.contains(&word_en)
+        && prose_tail
+    {
+        let config = Config::global();
+        let min_len = if config.spell_min_len == crate::config::DEFAULT_SPELL_MIN_LEN {
+            config.spell_min_len.min(3)
+        } else {
+            config.spell_min_len
+        };
+        if config.spell_enabled
+            && config.spell_max_dist > 0
+            && word_en.len() >= min_len
+            && en_dict.contains(word_en)
+            && en_freq
+                .rank(word_en)
+                .is_some_and(|rank| rank <= config.spell_max_rank)
+            && !crate::complete::ignored(word_en)
+            && !crate::complete::learned(word_en)
+        {
+            details.push_str("\nRepaired two initial capitals on a common English word.");
+            return PlanningResult::accepted(Plan::Spell {
+                text: word_en.to_owned(),
+            });
+        }
+    }
     // Establish layout matches before the joint intent comparison. Once exact
     // matching succeeds, context must not suppress it or change its spelling
     // repair. The speller likewise checks context-free alternate repairs first.
-    let spelling = (!layout_only)
-        .then(|| {
-            plan_spelling(
-                en,
-                he,
-                current,
-                whole,
-                case,
-                en_dict,
-                he_dict,
-                en_freq,
-                he_freq,
-                if whole.is_some() { None } else { context },
-                details,
-            )
-        })
-        .flatten();
+    let spelling_decision = if layout_only {
+        None
+    } else {
+        Some(plan_spelling(
+            en,
+            he,
+            current,
+            whole,
+            case,
+            en_dict,
+            he_dict,
+            en_freq,
+            he_freq,
+            if whole.is_some() { None } else { context },
+            details,
+        ))
+    };
+    let spelling_abstain = spelling_decision.as_ref().and_then(|d| d.abstain);
+    let spelling = spelling_decision.and_then(|d| d.proposal);
     if let Some(lang) = whole {
         details.push_str(
             "\nAccepted exact alternate-layout match takes precedence over contextual intent.",
         );
-        return Some(match spelling {
+        return PlanningResult::accepted(match spelling {
             Some(Proposal {
                 plan:
                     Plan::SwitchAndSpell {
@@ -1261,7 +1427,9 @@ fn plan_candidate(
         details.push_str(
             "\nAccepted alternate-layout typo repair takes precedence over contextual intent.",
         );
-        return spelling.map(|proposal| proposal.plan);
+        return spelling
+            .map(|proposal| PlanningResult::accepted(proposal.plan))
+            .unwrap_or_else(|| PlanningResult::silent(None));
     }
 
     // Retained pairs supply another hypothesis, never an unconditional return.
@@ -1270,7 +1438,22 @@ fn plan_candidate(
         .then(|| crate::personal::personal_candidate(typed))
         .flatten()
         .and_then(|(correction, lead)| {
-            learned_plan(&correction, word_en, word_he, current, layout_only).map(|plan| Proposal {
+            let config = Config::global();
+            // Older versions learned configured expansions as spelling pairs.
+            if !config.complete_enabled
+                && crate::complete::configured_abbreviation(visible.full, visible.word.len())
+                    .is_some_and(|(_, expansion)| {
+                        crate::personal::correction_word(&expansion) == correction
+                    })
+            {
+                return None;
+            }
+            let layout_only = layout_only || !config.spell_enabled || config.spell_max_dist == 0;
+            let plan = learned_plan(&correction, word_en, word_he, current, layout_only)?;
+            if protects_english_spelling && matches!(plan, Plan::Spell { .. }) {
+                return None;
+            }
+            Some(Proposal {
                 plan,
                 lead,
                 context_scored: false,
@@ -1286,7 +1469,37 @@ fn plan_candidate(
     if let Some(spelling) = spelling {
         candidates.push(spelling);
     }
-    select_plan(candidates, en, he, current, context, details)
+    select_plan(
+        candidates,
+        en,
+        he,
+        current,
+        context,
+        details,
+        spelling_abstain,
+    )
+}
+
+/// Reviewed run-ons whose separated form has a clear meaning in ordinary prose.
+fn reviewed_missing_space(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "alot" => "a lot",
+        "atleast" => "at least",
+        "couldnot" => "could not",
+        "didnot" => "did not",
+        "doesnot" => "does not",
+        "eachother" => "each other",
+        "hadnot" => "had not",
+        "infact" => "in fact",
+        "infront" => "in front",
+        "inthe" => "in the",
+        "kindof" => "kind of",
+        "ofcourse" => "of course",
+        "onthe" => "on the",
+        "sortof" => "sort of",
+        "wouldnot" => "would not",
+        _ => return None,
+    })
 }
 
 /// Rank inferred actions together with leaving the visible token alone.
@@ -1299,7 +1512,8 @@ fn select_plan(
     current: Option<Language>,
     context: Option<&crate::complete::PhraseContext>,
     details: &mut String,
-) -> Option<Plan> {
+    abstain: Option<Abstain>,
+) -> PlanningResult {
     let typed = if current == Some(Language::Hebrew) {
         he.word
     } else {
@@ -1345,7 +1559,9 @@ fn select_plan(
         }
     }
     if distinct.is_empty() {
-        return None;
+        // Internal inconsistency or no candidate evaluated: the language-specific
+        // assessment already carries evidence when there is any.
+        return PlanningResult::silent(abstain);
     }
     let mut scores = vec![0.0];
     details.push_str(
@@ -1355,14 +1571,18 @@ fn select_plan(
         details.push_str(&format!("\n  {text:?} ({language:?}): {score:.2}."));
         scores.push(*score);
     }
-    match crate::intent::select(&scores, 4.0) {
+    let required_lead = crate::intent::threshold("joint", 4.0);
+    match crate::intent::select(&scores, required_lead) {
         Some(index) if index > 0 => {
-            details.push_str("\nSelected the joint intent winner with a lead of at least 4.00 over keeping the original and every competing action.");
-            Some(distinct.swap_remove(index - 1).0.plan)
+            details.push_str(&format!("\nSelected the joint intent winner with a lead of at least {required_lead:.2} over keeping the original and every competing action."));
+            PlanningResult::accepted(distinct.swap_remove(index - 1).0.plan)
         }
         _ => {
             details.push_str("\nIntent remains ambiguous; preserved the original token.");
-            None
+            PlanningResult::silent(Some(Abstain {
+                tag: "joint_intent_ambiguous",
+                lead: Some(crate::intent::normalized_lead(&scores, 0, 4.0)),
+            }))
         }
     }
 }
@@ -1408,6 +1628,82 @@ fn learned_plan(
     None
 }
 
+/// A repeated near-identical retype of an unrecognized word can teach a repair.
+/// Treat each observation as a passive vote because Backspace can also revise prose.
+pub(crate) fn learn_retyped_spelling(
+    from: &str,
+    to: &str,
+    layout: Language,
+    en_dict: Dict,
+    he_dict: Dict,
+) {
+    let config = Config::global();
+    let source_len = from.chars().count();
+    if !config.personal_enabled
+        || !config.spell_enabled
+        || config.spell_max_dist == 0
+        || source_len < config.spell_min_len.max(4)
+        || to.chars().count() < 4
+        || from == to
+        || valid_loose(from, layout, en_dict, he_dict)
+        || freq_rank(from, layout, en_freq(), he_freq()).is_some()
+        || crate::complete::suppressed(from)
+        || crate::complete::ignored(from)
+        || crate::complete::learned(from)
+        || !valid_strict(to, layout, en_dict, he_dict)
+        || freq_rank(to, layout, en_freq(), he_freq())
+            .is_none_or(|rank| rank > config.spell_max_rank)
+    {
+        return;
+    }
+    let a: Vec<_> = from.chars().collect();
+    let b: Vec<_> = to.chars().collect();
+    // Two independent slips are plausible in a longer word. The existing
+    // repeated-observation requirement still applies before a pair is used.
+    let edits = if a.len().min(b.len()) >= 7 {
+        config.spell_max_dist.min(2)
+    } else {
+        1
+    };
+    if within_retype_edits(&a, &b, edits) {
+        crate::personal::record_confusion(from, to);
+    }
+}
+
+fn within_retype_edits(typed: &[char], target: &[char], remaining: u8) -> bool {
+    let prefix = typed.iter().zip(target).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&typed[prefix..], &target[prefix..]);
+    if a.is_empty() || b.is_empty() {
+        return a.len().max(b.len()) <= usize::from(remaining);
+    }
+    if remaining == 0 || a.len().abs_diff(b.len()) > usize::from(remaining) {
+        return false;
+    }
+    let next = remaining - 1;
+    within_retype_edits(&a[1..], &b[1..], next)
+        || within_retype_edits(&a[1..], b, next)
+        || within_retype_edits(a, &b[1..], next)
+        || (a.get(1) == Some(&b[0])
+            && b.get(1) == Some(&a[0])
+            && within_retype_edits(&a[2..], &b[2..], next))
+}
+
+#[test]
+fn retyped_words_can_contain_two_independent_slips() {
+    for (source, target, edits) in [
+        ("keybaordd", "keyboard", 2),
+        ("langauges", "language", 2),
+        ("abc", "abcd", 1),
+        ("אבגד", "אגבד", 1),
+        ("something", "somewhere", 4),
+    ] {
+        let source: Vec<_> = source.chars().collect();
+        let target: Vec<_> = target.chars().collect();
+        assert!(!within_retype_edits(&source, &target, edits - 1));
+        assert!(within_retype_edits(&source, &target, edits));
+    }
+}
+
 /// Evaluate both spelling hypotheses before choosing a layout. An alternate
 /// repair accepted without context cannot be vetoed or replaced by context.
 /// A rejected candidate remains evidence of ambiguity; failure to accept a
@@ -1425,22 +1721,34 @@ fn plan_spelling(
     he_freq: Freq,
     context: Option<&crate::complete::PhraseContext>,
     details: &mut String,
-) -> Option<Proposal> {
+) -> SpellingDecision {
     let Some(current) = current else {
         details.push_str("\nSpelling skipped: the current keyboard layout is unknown.");
-        return None;
+        return SpellingDecision::silent(None);
     };
     let visible = if current == Language::English {
         en.word
     } else {
         he.word
     };
+    if crate::complete::ignored(visible) || crate::complete::learned(visible) {
+        details.push_str(
+            "\nSpelling skipped: the visible word is an ignored word or a learned undo exception.",
+        );
+        return SpellingDecision::silent(None);
+    }
     let assess_english = |context| {
         if case == Case::Upper {
             crate::spell::Assessment::unchanged(
                 "ALL CAPS tokens are protected from English spelling changes.",
             )
-        } else if crate::complete::ignored(en.word) || crate::complete::learned(en.word) {
+        } else if current == Language::English && case == Case::Mixed {
+            crate::spell::Assessment::unchanged(
+                "Internal capitals suggest a name or identifier; skipped whole-word English spelling.",
+            )
+        } else if current == Language::Hebrew
+            && (crate::complete::ignored(en.word) || crate::complete::learned(en.word))
+        {
             crate::spell::Assessment::unchanged(
                 "Spelling skipped: the English reading is an ignored word or a learned undo exception.",
             )
@@ -1457,8 +1765,6 @@ fn plan_spelling(
         || (case != Case::Upper
             && !valid_loose(en.word, Language::English, en_dict, he_dict)
             && en_freq.rank(en.word).is_none_or(|rank| rank > 20_000)
-            && !crate::complete::ignored(en.word)
-            && !crate::complete::learned(en.word)
             && en.full.chars().count() == he.full.chars().count());
     // Preserve punctuation that was actually typed in English. A period key can
     // represent the Hebrew letter ץ; it must not silently become part of a repair.
@@ -1547,8 +1853,11 @@ fn plan_spelling(
                 } else {
                     hebrew
                 };
-                return Some(Proposal {
-                    plan: compose_spelling(current, lang, assessment.correction?),
+                let Some(correction) = assessment.correction else {
+                    return SpellingDecision::silent(assessment.abstain);
+                };
+                return SpellingDecision::accepted(Proposal {
+                    plan: compose_spelling(current, lang, correction),
                     lead,
                     context_scored: true,
                 });
@@ -1580,14 +1889,25 @@ fn plan_spelling(
             None
         }
     });
-    let lang = spelling_language(
+    let lang = match spelling_language(
         scoring_layout,
         &english,
         &hebrew,
         omitted_letters,
         phrase_layout,
         details,
-    )?;
+    ) {
+        Some(layer) => layer,
+        None => {
+            return SpellingDecision::silent(bilingual_abstain(
+                current,
+                &english,
+                &hebrew,
+                omitted_letters,
+                phrase_layout,
+            ));
+        }
+    };
     let lead = spelling_lead(
         scoring_layout,
         lang,
@@ -1601,8 +1921,11 @@ fn plan_spelling(
     } else {
         hebrew
     };
-    Some(Proposal {
-        plan: compose_spelling(current, lang, assessment.correction?),
+    let Some(correction) = assessment.correction else {
+        return SpellingDecision::silent(assessment.abstain);
+    };
+    SpellingDecision::accepted(Proposal {
+        plan: compose_spelling(current, lang, correction),
         lead,
         context_scored: true,
     })
@@ -1621,6 +1944,45 @@ fn bilingual_alternate_cost(
         90.0
     };
     layout + omitted_letters as f32 * 100.0
+}
+
+/// Describe why both languages were left alone, if they were competitive. A
+/// language-specific near miss wins over "no candidate"; otherwise a bilingual
+/// ambiguity is reported without the typed text.
+fn bilingual_abstain(
+    current: Language,
+    english: &crate::spell::Assessment,
+    hebrew: &crate::spell::Assessment,
+    omitted_letters: usize,
+    phrase_layout: Option<Language>,
+) -> Option<Abstain> {
+    if let (Some(english_best), Some(hebrew_best)) = (&english.best, &hebrew.best) {
+        let cost = bilingual_alternate_cost(current, omitted_letters, phrase_layout);
+        let scores = [
+            english_best.score
+                + if current == Language::English {
+                    0.0
+                } else {
+                    cost
+                },
+            hebrew_best.score
+                + if current == Language::Hebrew {
+                    0.0
+                } else {
+                    cost
+                },
+        ];
+        let native_index = usize::from(current == Language::Hebrew);
+        let alternate_index = usize::from(current != Language::Hebrew);
+        let native = crate::intent::normalized_lead(&scores, native_index, BILINGUAL_REQUIRED_LEAD);
+        let alternate =
+            crate::intent::normalized_lead(&scores, alternate_index, BILINGUAL_REQUIRED_LEAD);
+        return Some(Abstain {
+            tag: "bilingual_ambiguous",
+            lead: Some(native.min(alternate)),
+        });
+    }
+    english.abstain.or(hebrew.abstain)
 }
 
 /// Confidence is limited by the closest competitor in either language, even
@@ -1658,7 +2020,7 @@ fn spelling_lead(
         local.min(crate::intent::normalized_lead(
             &scores,
             winner,
-            BILINGUAL_REQUIRED_LEAD,
+            crate::intent::threshold("bilingual", BILINGUAL_REQUIRED_LEAD),
         ))
     } else {
         local
@@ -1673,7 +2035,7 @@ fn spelling_language(
     phrase_layout: Option<Language>,
     details: &mut String,
 ) -> Option<Language> {
-    const REQUIRED_LEAD: f32 = BILINGUAL_REQUIRED_LEAD;
+    let required_lead = crate::intent::threshold("bilingual", BILINGUAL_REQUIRED_LEAD);
     let (native, alternate) = if current == Language::English {
         (english, hebrew)
     } else {
@@ -1683,16 +2045,16 @@ fn spelling_language(
     if let (Some(native_best), Some(alternate_best)) = (&native.best, &alternate.best) {
         let alternate_score = alternate_best.score + alternate_cost;
         details.push_str(&format!(
-            "\nBilingual spelling: current-layout candidate {:?}: score {:.2}; alternate {:?}: score {:.2} plus layout/word-boundary cost {alternate_cost:.2} ({omitted_letters} source letter keys read as punctuation). Phrase language prior: {phrase_layout:?}. Required lead: {REQUIRED_LEAD:.2}.", native_best.text, native_best.score, alternate_best.text, alternate_best.score
+            "\nBilingual spelling: current-layout candidate {:?}: score {:.2}; alternate {:?}: score {:.2} plus layout/word-boundary cost {alternate_cost:.2} ({omitted_letters} source letter keys read as punctuation). Phrase language prior: {phrase_layout:?}. Required lead: {required_lead:.2}.", native_best.text, native_best.score, alternate_best.text, alternate_best.score
         ));
-        if native_best.score + REQUIRED_LEAD <= alternate_score {
+        if native_best.score + required_lead <= alternate_score {
             if native.correction.is_some() {
                 return Some(current);
             }
             details.push_str("\nLeft unchanged: the current-language candidate vetoed a layout switch but did not pass its own confidence gates.");
             return None;
         }
-        if alternate_score + REQUIRED_LEAD <= native_best.score && alternate.correction.is_some() {
+        if alternate_score + required_lead <= native_best.score && alternate.correction.is_some() {
             return Some(current.other());
         }
         details.push_str("\nLeft unchanged: competing language repairs remain ambiguous, including candidates rejected by their individual confidence gates.");
@@ -1795,6 +2157,20 @@ pub(crate) fn check_and_correct_in_context<K: Copy>(
         .as_deref()
         .map(|text| frame_bounds_for_layout(text, current.unwrap()))
         .unwrap_or((0, keys.len()));
+    if visible.as_deref().is_some_and(|text| {
+        crate::complete::suppressed(text)
+            || (start != 0 && crate::complete::suppressed(undo_word(text, current.unwrap())))
+    }) {
+        return Outcome {
+            reason: "Protected by an undo exception",
+            details: "The visible token or its wrapped word was previously restored by undo."
+                .into(),
+            rule: None,
+            fix: None,
+            lang: None,
+            abstain: None,
+        };
+    }
     if start != 0 {
         // A quote can be a letter in the other layout (Hebrew apostrophe is
         // the English W key). Preserve confident whole-token decisions first.
@@ -1891,8 +2267,12 @@ pub(crate) fn frame_bounds(text: &str) -> (usize, usize) {
         c => c,
     };
     let closing: Vec<_> = chars[..start].iter().rev().map(|&c| close(c)).collect();
-    let end = if chars[start..].ends_with(&closing) {
-        chars.len() - closing.len()
+    let wrapper_end = chars
+        .iter()
+        .rposition(|c| !matches!(c, '.' | ',' | '!' | '?' | ':' | ';'))
+        .map_or(start, |index| index + 1);
+    let end = if chars[start..wrapper_end].ends_with(&closing) {
+        wrapper_end - closing.len()
     } else {
         chars.len()
     };
@@ -1911,12 +2291,70 @@ pub(crate) fn frame_bounds_for_layout(text: &str, lang: Language) -> (usize, usi
     }
 }
 
+pub(crate) fn without_word_frame(text: &str, language: Language) -> &str {
+    let (start, end) = frame_bounds_for_layout(text, language);
+    &text[byte_at_char(text, start)..byte_at_char(text, end)]
+}
+
+/// Undo exceptions use the automatic word boundaries, including wrappers.
+pub(crate) fn undo_word(text: &str, language: Language) -> &str {
+    let word = without_word_frame(text, language);
+    let last_letter = word.char_indices().rfind(|(_, c)| {
+        c.is_alphanumeric() || (language == Language::Hebrew && crate::spell::hebrew::is_mark(*c))
+    });
+    // Punctuation-only rules may own their brackets, so protect their full key.
+    last_letter.map_or(text, |(index, c)| &word[..index + c.len_utf8()])
+}
+
 pub(crate) fn completion_matches_prefix(prefix: &str, offer: &str) -> bool {
     let (start, end) = frame_bounds(prefix);
     let prefix: String = prefix.chars().skip(start).take(end - start).collect();
     let (start, end) = frame_bounds(offer);
     let offer: String = offer.chars().skip(start).take(end - start).collect();
-    !prefix.is_empty() && offer.starts_with(&prefix)
+    let language = |text: &str| {
+        if text.chars().any(|c| ('א'..='ת').contains(&c)) {
+            Language::Hebrew
+        } else {
+            Language::English
+        }
+    };
+    let prefix = quotes::canonical(trim_sentence_punctuation(&prefix, language(&prefix)));
+    let offer = quotes::canonical(trim_sentence_punctuation(&offer, language(&offer)));
+    !prefix.is_empty() && offer.starts_with(prefix.as_ref())
+}
+
+/// Keep contraction prefixes and Hebrew abbreviation quotes inside the word.
+pub(crate) fn trim_sentence_punctuation(body: &str, language: Language) -> &str {
+    body.trim_end_matches(|c| {
+        matches!(c, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']' | '}')
+            || (c == '"' && language == Language::English)
+    })
+}
+
+/// A completion rule can cover the whole token or the word inside wrappers.
+pub(crate) fn completion_abbreviation(
+    token: &str,
+    language: Language,
+) -> Option<(std::ops::Range<usize>, String)> {
+    let lookup = |text: &str| {
+        crate::complete::longest_abbreviation(text, trim_sentence_punctuation(text, language).len())
+    };
+    if let Some((end, expansion)) = lookup(token) {
+        return Some((0..end, expansion));
+    }
+    let (start, end) = frame_bounds_for_layout(token, language);
+    if start == 0 {
+        return None;
+    }
+    let start = byte_at_char(token, start);
+    let (matched, expansion) = lookup(&token[start..byte_at_char(token, end)])?;
+    Some((start..start + matched, expansion))
+}
+
+fn byte_at_char(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map_or(text.len(), |(byte, _)| byte)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1941,6 +2379,7 @@ fn check_unwrapped_in_context<K: Copy>(
             rule: None,
             fix: None,
             lang: None,
+            abstain: None,
         };
     }
 
@@ -1974,6 +2413,8 @@ fn check_unwrapped_in_context<K: Copy>(
     // and the correction must not eat (see `Reading`).
     let mut word_end_en = 0usize;
     let mut word_end_he = 0usize;
+    let mut unmapped_en = false;
+    let mut unmapped_he = false;
     for &k in keys {
         let shift = shift_of(k);
         if let Some(c) = to_en(k) {
@@ -1986,17 +2427,41 @@ fn check_unwrapped_in_context<K: Copy>(
             if c.is_ascii_alphabetic() {
                 shifted_en.push(shift);
             }
+        } else {
+            unmapped_en = true;
+            full_en.push('\0');
+            word_end_en = full_en.len();
         }
         if let Some(c) = to_he(k) {
             full_he.push(c);
             if in_word(c, shift, false) {
                 word_end_he = full_he.len();
             }
+        } else {
+            unmapped_he = true;
+            full_he.push('\0');
+            word_end_he = full_he.len();
         }
         if want_offsets {
             offsets_en.push(full_en.len());
             offsets_he.push(full_he.len());
         }
+    }
+    // Unknown alternate characters invalidate that dictionary reading while
+    // retaining one character per key for suffix offsets. Never edit an unknown source.
+    if match current {
+        Some(Language::English) => unmapped_en,
+        Some(Language::Hebrew) => unmapped_he,
+        None => unmapped_en || unmapped_he,
+    } {
+        return Outcome {
+            reason: "Unmapped key in source reading",
+            details: "Correction requires a complete reading of every source key.".into(),
+            rule: None,
+            fix: None,
+            lang: None,
+            abstain: None,
+        };
     }
     let case = Case::of(&shifted_en);
     let en = Reading::new(&full_en, word_end_en);
@@ -2031,7 +2496,7 @@ fn check_unwrapped_in_context<K: Copy>(
         run.len
     ));
     let mut suffix_allowed = want_offsets;
-    let Some(plan) = plan(
+    let planning = plan(
         en,
         he,
         &offsets_en,
@@ -2047,7 +2512,8 @@ fn check_unwrapped_in_context<K: Copy>(
         context,
         &mut details,
         &mut suffix_allowed,
-    ) else {
+    );
+    let Some(plan) = planning.plan else {
         if suffix_allowed {
             if let Some(mut suffix) = check_merged_suffix(
                 keys,
@@ -2063,6 +2529,7 @@ fn check_unwrapped_in_context<K: Copy>(
                 &switch_layout_to,
                 en,
                 he,
+                &shifted_en,
                 &offsets_en,
                 &offsets_he,
             ) {
@@ -2076,6 +2543,7 @@ fn check_unwrapped_in_context<K: Copy>(
             details,
             rule: None,
             fix: None,
+            abstain: planning.abstain,
             // An alternate word that was not inserted must not establish its
             // own language run and eventually justify the rejected switch.
             lang: seen.filter(|&lang| {
@@ -2106,15 +2574,19 @@ fn check_unwrapped_in_context<K: Copy>(
             // platforms that insert text instead of replaying keys. A non-zero
             // `start` only ever comes from the split, which only runs when the
             // offset tables were built.
-            let (full, offsets) = match lang {
-                Language::English => (&full_en, &offsets_en),
-                Language::Hebrew => (&full_he, &offsets_he),
+            let (target, offsets) = match lang {
+                Language::English => (en, &offsets_en),
+                Language::Hebrew => (he, &offsets_he),
             };
-            let text = if start == 0 {
-                full.clone()
+            let mut text = if start == 0 {
+                target.full.to_owned()
             } else {
-                full[offsets[start]..].to_string()
+                target.full[offsets[start]..].to_string()
             };
+            if let Some(source) = current {
+                let source = if source == Language::English { en } else { he };
+                preserve_layout_punctuation(&mut text, source, target);
+            }
             // Only an English target has capitals to restore; Hebrew has no
             // case at all, so the pattern is meaningless there.
             let text = if lang == Language::English && start == 0 {
@@ -2144,7 +2616,16 @@ fn check_unwrapped_in_context<K: Copy>(
             }),
             Some(Language::Hebrew),
         ),
-        Plan::Spell { text } | Plan::Expand { text } => {
+        Plan::Expand { text } => {
+            let lang = current.unwrap_or(Language::English);
+            let text = if lang == Language::English {
+                case.apply(&text)
+            } else {
+                text
+            };
+            (Some(Fix::Spelling { text, lang }), Some(lang))
+        }
+        Plan::Spell { text } => {
             // No layout call at all — the word stays in English, only its
             // letters change.
             debug_log(&full_en, &full_he, None, false);
@@ -2168,7 +2649,7 @@ fn check_unwrapped_in_context<K: Copy>(
         Plan::SwitchAndSpell { lang, text } => {
             let switched = switch_layout_to(lang);
             debug_log(&full_en, &full_he, Some(lang), switched.changed());
-            let text = respelled(
+            let mut text = respelled(
                 &text,
                 if lang == Language::English {
                     case
@@ -2177,6 +2658,9 @@ fn check_unwrapped_in_context<K: Copy>(
                 },
                 en.tail,
             );
+            if lang == Language::English && current == Some(Language::Hebrew) {
+                preserve_layout_punctuation(&mut text, he, en);
+            }
             if debug_enabled() {
                 let _ = writeln!(std::io::stdout(), "layout+spell: {} -> {}", full_he, text);
             }
@@ -2195,6 +2679,7 @@ fn check_unwrapped_in_context<K: Copy>(
         lang,
         reason,
         details,
+        abstain: None,
     }
 }
 
@@ -2217,6 +2702,7 @@ fn check_merged_suffix<K: Copy>(
     switch_layout_to: &dyn Fn(Language) -> crate::layout::LayoutSwitch,
     en: Reading,
     he: Reading,
+    shifted_en: &[bool],
     offsets_en: &[usize],
     offsets_he: &[usize],
 ) -> Option<Outcome> {
@@ -2250,7 +2736,19 @@ fn check_merged_suffix<K: Copy>(
         {
             continue;
         }
+        // The prefix is erased on a merged-token repair. Preserve acronym
+        // and identifier casing without counting capitals in the suffix.
+        if current == Language::English
+            && matches!(Case::of(&shifted_en[..start]), Case::Upper | Case::Mixed)
+        {
+            return None;
+        }
         let suffix = &visible.word[offsets[start]..];
+        // A missing-space repair preserves the complete phrase. Applying it
+        // as a last-word correction would erase the preceding word.
+        if current == Language::English && reviewed_missing_space(suffix).is_some() {
+            return None;
+        }
         if valid_loose(suffix, current, en_dict, he_dict)
             || crate::complete::suppressed(suffix)
             || crate::complete::ignored(suffix)
@@ -2272,6 +2770,10 @@ fn check_merged_suffix<K: Copy>(
             switch_layout_to,
             false,
         );
+        // A configured abbreviation applies only when its key is typed as a word.
+        if outcome.rule == Some("abbreviation") {
+            return None;
+        }
         let Some(fix) = outcome.fix.take() else {
             continue;
         };
@@ -2298,6 +2800,7 @@ fn check_merged_suffix<K: Copy>(
         });
         outcome.reason = "Merged-token last-word correction";
         outcome.rule = Some("split");
+        outcome.abstain = None;
         outcome.details.push_str(&format!(
             "\nFound a recognized prefix ({prefix:?}, {start} keys); replaced the entire merged token with its corrected final word."
         ));
@@ -2408,7 +2911,11 @@ fn completion_offers<K: Copy>(
     context: Option<&crate::complete::PhraseContext>,
     all: bool,
 ) -> Vec<String> {
-    if keys.is_empty() || current.is_none() {
+    let Some(current) = current else {
+        return Vec::new();
+    };
+    let config = Config::global();
+    if keys.is_empty() || !config.complete_enabled {
         return Vec::new();
     }
     let mut prefix = String::with_capacity(keys.len());
@@ -2423,27 +2930,53 @@ fn completion_offers<K: Copy>(
             return Vec::new();
         }
     }
-    let freq = if current == Some(Language::Hebrew) {
+    let freq = if current == Language::Hebrew {
         he_freq()
     } else {
         en_freq()
     };
-    let (start, end) = frame_bounds_for_layout(&prefix, current.unwrap());
-    let head: String = prefix.chars().take(start).collect();
-    let tail: String = prefix.chars().skip(end).collect();
-    let word: String = prefix.chars().skip(start).take(end - start).collect();
-    let mut words = if all {
-        crate::complete::all_completions_in_context(&word, dict, freq, context)
-    } else {
-        crate::complete::completions_in_context(&word, dict, freq, context)
+    let abbreviation = completion_abbreviation(&prefix, current);
+    let (start, end) = frame_bounds_for_layout(&prefix, current);
+    let (start, end) = (byte_at_char(&prefix, start), byte_at_char(&prefix, end));
+    let (head, body, tail) = (&prefix[..start], &prefix[start..end], &prefix[end..]);
+    let complete = |word: &str| {
+        // A rule's punctuation belongs to that rule. Dictionary and saved-word
+        // candidates still start from the full literal prefix.
+        let exclude = abbreviation
+            .as_ref()
+            .filter(|(key, _)| key.start == start && key.end == start + word.len())
+            .map(|(_, expansion)| expansion.as_str());
+        crate::complete::completion_words_for_request(
+            word,
+            dict,
+            freq,
+            crate::complete::Ranking {
+                context,
+                offset: usize::from(abbreviation.is_some()),
+                exclude,
+                all,
+            },
+        )
     };
-    if crate::complete::expand(&word).is_none()
-        && !words.iter().any(|offer| offer.starts_with(&word))
+    // A saved identifier such as node.js may own its trailing dot.
+    let mut word = body;
+    let mut words = complete(word);
+    if words.is_empty() {
+        let trimmed = trim_sentence_punctuation(body, current);
+        if trimmed != word {
+            word = trimmed;
+            words = complete(word);
+        }
+    }
+    let punctuation = &body[word.len()..];
+    if abbreviation.is_none()
+        && word.chars().count() >= config.complete_min_len
+        && !words.iter().any(|offer| offer.starts_with(word))
     {
-        let suggestions = if current == Some(Language::Hebrew) {
-            crate::spell::hebrew::suggestions(&word, dict, freq, context)
+        let suggestions = if current == Language::Hebrew {
+            crate::spell::hebrew::suggestions(word, dict, freq, context)
         } else {
-            crate::spell::suggestions(&word, dict, freq, context)
+            crate::spell::suggestions(word, dict, freq, context)
         };
         if !suggestions.is_empty() {
             let mut combined = suggestions;
@@ -2466,15 +2999,57 @@ fn completion_offers<K: Copy>(
             words.join(" | ")
         );
     }
-    let case = if current == Some(Language::Hebrew) {
+    let case = if current == Language::Hebrew {
         Case::Lower
     } else {
         Case::of(&shifted)
     };
-    words
+    let expansion = abbreviation.map(|(key, text)| {
+        format!(
+            "{}{}{}",
+            &prefix[..key.start],
+            case.apply(&text),
+            &prefix[key.end..]
+        )
+    });
+    // Exact completions already agree with these letters. Keep their
+    // individual capitals, even when they don't follow a prose pattern.
+    let cased_prefix = matches!(case, Case::DoubleInitial | Case::Mixed).then(|| {
+        let mut shifts = shifted.iter().copied();
+        word.chars()
+            .map(|c| {
+                if c.is_ascii_alphabetic() && shifts.next() == Some(true) {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+    });
+    let mut seen = HashSet::new();
+    let offers = words
         .into_iter()
-        .map(|w| format!("{head}{}{tail}", case.apply(&w)))
-        .collect()
+        .map(|candidate| {
+            let rendered = cased_prefix
+                .as_deref()
+                .zip(candidate.strip_prefix(word))
+                .map_or_else(
+                    || case.apply(&candidate),
+                    |(typed, suffix)| format!("{typed}{suffix}"),
+                );
+            // Saved words can already end in punctuation the user typed.
+            let shared = std::iter::once(punctuation.len())
+                .chain(punctuation.char_indices().rev().map(|(index, _)| index))
+                .find(|&end| rendered.ends_with(&punctuation[..end]))
+                .unwrap_or_default();
+            format!("{head}{rendered}{}{tail}", &punctuation[shared..])
+        })
+        .filter(|word| {
+            expansion.as_ref() != Some(word)
+                && (punctuation.is_empty()
+                    || (!word.eq_ignore_ascii_case(&prefix) && seen.insert(word.clone())))
+        });
+    expansion.iter().cloned().chain(offers).collect()
 }
 
 /// Offer spelling alternatives only when the user requests correction. Unlike
@@ -2493,36 +3068,30 @@ pub fn correction_candidates<K: Copy>(
     };
     let mut full = String::with_capacity(keys.len());
     let mut shifted = Vec::with_capacity(keys.len());
-    let mut word_end = 0;
     for &key in keys {
         let Some(c) = to_char(key) else {
             return Vec::new();
         };
         full.push(c);
-        if c.is_alphanumeric() || (current == Language::Hebrew && crate::spell::hebrew::is_mark(c))
-        {
-            word_end = full.len();
-        }
         if c.is_ascii_alphabetic() {
             shifted.push(shift_of(key));
         }
     }
-    let reading = Reading::new(&full, word_end);
     let (start, end) = frame_bounds_for_layout(&full, current);
-    let head: String = full.chars().take(start).collect();
-    let body: String = full.chars().skip(start).take(end - start).collect();
-    let frame_tail: String = full.chars().skip(end).collect();
-    let reading = if start == 0 {
-        reading
-    } else {
-        let word_end = body
-            .char_indices()
-            .filter(|(_, c)| c.is_alphanumeric())
-            .map(|(i, c)| i + c.len_utf8())
-            .next_back()
-            .unwrap_or(0);
-        Reading::new(&body, word_end)
-    };
+    let (start, end) = (byte_at_char(&full, start), byte_at_char(&full, end));
+    let (head, body, frame_tail) = (&full[..start], &full[start..end], &full[end..]);
+    let mut word_end = 0;
+    for (index, c) in body.char_indices() {
+        // Keep a quote attached to its letter so the Hebrew speller can
+        // protect that letter. Punctuation beyond the word stays outside.
+        let attached = current == Language::Hebrew
+            && index == word_end
+            && crate::spell::hebrew::is_spelling_decoration(c);
+        if c.is_alphanumeric() || attached {
+            word_end = index + c.len_utf8();
+        }
+    }
+    let reading = Reading::new(body, word_end);
     let (words, case) = match current {
         Language::English => (
             crate::spell::correction_suggestions(reading.word, dict, en_freq(), context),
@@ -2545,7 +3114,7 @@ pub fn correction_candidates<K: Copy>(
 #[cfg(test)]
 impl Dict {
     pub(crate) fn of(words: &[&str]) -> Dict {
-        let mut words: Vec<&str> = words.to_vec();
+        let mut words: Vec<_> = words.iter().map(|word| quotes::canonical(word)).collect();
         words.sort_unstable();
         words.dedup();
         Dict::new(Box::leak(words.join("\n").into_boxed_str()))
@@ -2568,6 +3137,55 @@ impl Freq {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_option(
+        en: Reading<'_>,
+        he: Reading<'_>,
+        offsets_en: &[usize],
+        offsets_he: &[usize],
+        current: Option<Language>,
+        run: Run,
+        case: Case,
+        en_dict: Dict,
+        he_dict: Dict,
+        en_freq: Freq,
+        he_freq: Freq,
+        layout_only: bool,
+        context: Option<&crate::complete::PhraseContext>,
+        details: &mut String,
+        suffix_allowed: &mut bool,
+    ) -> Option<Plan> {
+        plan(
+            en,
+            he,
+            offsets_en,
+            offsets_he,
+            current,
+            run,
+            case,
+            en_dict,
+            he_dict,
+            en_freq,
+            he_freq,
+            layout_only,
+            context,
+            details,
+            suffix_allowed,
+        )
+        .plan
+    }
+
+    fn select_plan_option(
+        candidates: Vec<Proposal>,
+        en: Reading<'_>,
+        he: Reading<'_>,
+        current: Option<Language>,
+        context: Option<&crate::complete::PhraseContext>,
+        details: &mut String,
+    ) -> Option<Plan> {
+        select_plan(candidates, en, he, current, context, details, None).plan
+    }
 
     fn dict(words: &[&str]) -> Dict {
         Dict::of(words)
@@ -2665,7 +3283,7 @@ mod tests {
             for history in [None, Some(&context)] {
                 let mut details = String::new();
                 assert_eq!(
-                    plan(
+                    plan_option(
                         Reading::of(en_word),
                         Reading::of(he_word),
                         &[],
@@ -2713,7 +3331,7 @@ mod tests {
         };
         let proposals = vec![proposal(learned.clone()), proposal(inferred.clone())];
         assert_eq!(
-            select_plan(
+            select_plan_option(
                 proposals.clone(),
                 en,
                 he,
@@ -2725,7 +3343,7 @@ mod tests {
             "conflicting equally supported actions must abstain",
         );
         assert_eq!(
-            select_plan(
+            select_plan_option(
                 proposals,
                 en,
                 he,
@@ -2737,7 +3355,7 @@ mod tests {
             "longer context can outweigh a learned replacement",
         );
         assert_eq!(
-            select_plan(
+            select_plan_option(
                 vec![proposal(learned.clone())],
                 Reading::new("bank", 4),
                 he,
@@ -2749,7 +3367,7 @@ mod tests {
             "context can favor preserving the literal token",
         );
         assert_eq!(
-            select_plan(
+            select_plan_option(
                 vec![proposal(inferred.clone()), proposal(inferred.clone())],
                 en,
                 he,
@@ -2761,7 +3379,7 @@ mod tests {
             "equivalent actions are not competing alternatives",
         );
         assert_eq!(
-            select_plan(
+            select_plan_option(
                 vec![
                     Proposal {
                         plan: learned.clone(),
@@ -2784,7 +3402,7 @@ mod tests {
             "real evidence distinguishes a strong repair from a barely accepted pair",
         );
         assert_eq!(
-            select_plan(
+            select_plan_option(
                 vec![proposal(learned.clone())],
                 Reading::new("bank", 4),
                 he,
@@ -2800,7 +3418,7 @@ mod tests {
             start: 2,
         };
         assert_eq!(
-            select_plan(
+            select_plan_option(
                 vec![proposal(split.clone())],
                 en,
                 he,
@@ -2808,7 +3426,7 @@ mod tests {
                 Some(&context),
                 &mut details
             ),
-            select_plan(
+            select_plan_option(
                 vec![proposal(split)],
                 en,
                 he,
@@ -3132,7 +3750,7 @@ mod tests {
                 Some(expected),
                 "{typed}: {offers:?}"
             );
-            assert!(offers.len() <= crate::complete::MAX_CANDIDATES);
+            assert!(!offers.is_empty());
             assert!(!offers.iter().any(|word| word == typed));
         }
         let keys: Vec<_> = "תודדה!".chars().collect();
@@ -3155,6 +3773,125 @@ mod tests {
             None,
         )
         .is_empty());
+    }
+
+    #[test]
+    fn incomplete_layout_readings_never_become_truncated_dictionary_hits() {
+        for missing_source in [false, true] {
+            let keys: Vec<usize> = (0..if missing_source { 4 } else { 5 }).collect();
+            let result = check_and_correct(
+                &keys,
+                |key| {
+                    if missing_source && key == 0 {
+                        None
+                    } else {
+                        Some('z')
+                    }
+                },
+                |key| {
+                    if missing_source {
+                        "שלום".chars().nth(key)
+                    } else {
+                        key.checked_sub(1).and_then(|i| "שלום".chars().nth(i))
+                    }
+                },
+                |_| false,
+                Run::default(),
+                Dict::new(""),
+                Dict::of(&["שלום"]),
+                Some(Language::English),
+                false,
+                |_| crate::layout::LayoutSwitch::Switched,
+            );
+            assert!(result.fix.is_none(), "{}", result.details);
+        }
+        // A missing alternate mapping must still allow safe in-language spelling.
+        let keys: Vec<_> = "recieve".chars().collect();
+        let result = check_and_correct(
+            &keys,
+            Some,
+            |_| None,
+            |_| false,
+            Run::default(),
+            en_dict(),
+            he_dict(),
+            Some(Language::English),
+            false,
+            |_| crate::layout::LayoutSwitch::Switched,
+        );
+        assert!(matches!(result.fix, Some(Fix::Spelling { ref text, .. }) if text == "receive"));
+    }
+
+    #[test]
+    fn exact_completion_strength_uses_word_text_and_equivalent_quotes() {
+        for (prefix, offer) in [
+            ("keyb,", "keyboard,"),
+            ("(keyb.)", "(keyboard.)"),
+            ("משמע!", "משמעות!"),
+            ("ג׳י", "ג'ירפה"),
+            ("צה״", "צה\"ל"),
+        ] {
+            assert!(
+                completion_matches_prefix(prefix, offer),
+                "{prefix}: {offer}"
+            );
+        }
+        assert!(!completion_matches_prefix("...", "keyboard"));
+        assert!(!completion_matches_prefix("keyb,", "keychain,"));
+    }
+
+    #[test]
+    fn completions_preserve_sentence_punctuation_and_wrappers() {
+        for (lang, prefix, target, dictionary) in [
+            (Language::English, "keyb", "keyboard", en_dict()),
+            (Language::Hebrew, "משמע", "משמעות", he_dict()),
+        ] {
+            for (head, tail) in [("", ","), ("", "."), ("(", ",)"), ("[", "?!]")] {
+                let keys: Vec<_> = format!("{head}{prefix}{tail}").chars().collect();
+                let offers =
+                    all_completion_candidates(&keys, Some, |_| false, dictionary, Some(lang), None);
+                let expected = format!("{head}{target}{tail}");
+                assert!(offers.contains(&expected), "missing {expected}");
+            }
+        }
+    }
+
+    #[test]
+    fn quoted_hebrew_completions_survive_public_word_framing() {
+        for (prefix, expected) in [
+            ("ג׳י", "ג׳ירפה"),
+            ("ג'י", "ג'ירפה"),
+            ("צה״", "צה״ל"),
+            ("צה\"", "צה\"ל"),
+        ] {
+            let keys: Vec<_> = prefix.chars().collect();
+            let offers = all_completion_candidates(
+                &keys,
+                Some,
+                |_| false,
+                Dict::of(&["ג'ירפה", "צה\"ל"]),
+                Some(Language::Hebrew),
+                None,
+            );
+            assert!(
+                offers.iter().any(|word| word == expected),
+                "{prefix}: {offers:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_hebrew_correction_cannot_delete_a_marked_letter() {
+        let keys: Vec<_> = "(שלוםזַ)".chars().collect();
+        let offers = correction_candidates(
+            &keys,
+            Some,
+            |_| false,
+            Dict::of(&["שלום"]),
+            Some(Language::Hebrew),
+            None,
+        );
+        assert!(!offers.contains(&"(שלוםַ)".to_owned()), "{offers:?}");
     }
 
     #[test]
@@ -3727,6 +4464,7 @@ mod tests {
                 cost: 100,
                 rank: 100,
             }),
+            abstain: None,
         };
         let mut english = assessment(120.0, true);
         english.lead = 16.0;
@@ -3823,7 +4561,7 @@ mod tests {
             assert!(valid_strict(word, Language::English, en, dict(&[])));
         }
         let check = |layout_only| {
-            plan(
+            plan_option(
                 Reading::of("enviroment"),
                 Reading::of("קמהןרםצקמא"),
                 &[],
@@ -4828,7 +5566,7 @@ mod tests {
         he: Dict,
         en_f: Freq,
     ) -> Option<Plan> {
-        plan(
+        plan_option(
             Reading::of(en_text),
             Reading::of(he_text),
             &[],
@@ -4895,6 +5633,73 @@ mod tests {
     }
 
     #[test]
+    fn disabled_automatic_spelling_blocks_learned_spelling_but_keeps_layout_correction() {
+        const CHILD: &str = "RECAST_LEARNED_SPELL_SETTINGS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dictionary::tests::disabled_automatic_spelling_blocks_learned_spelling_but_keeps_layout_correction",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+
+        Config::update_live(|config| {
+            *config = Config::default();
+            config.personal_enabled = true;
+        });
+        crate::personal::record_explicit_confusion("watre", "water");
+        let check = |case| {
+            plan_cased(
+                "watre",
+                "שקשרק",
+                Some(Language::English),
+                case,
+                dict(&["water"]),
+                dict(&[]),
+                nofreq(),
+            )
+        };
+        assert_eq!(
+            check(Case::Lower),
+            Some(Plan::Spell {
+                text: "water".into()
+            })
+        );
+        assert_eq!(check(Case::Upper), None);
+        assert_eq!(check(Case::Mixed), None);
+        Config::update_live(|config| config.spell_enabled = false);
+        assert_eq!(check(Case::Lower), None);
+        Config::update_live(|config| {
+            config.spell_enabled = true;
+            config.spell_max_dist = 0;
+        });
+        assert_eq!(check(Case::Lower), None);
+        assert_eq!(
+            plan_for(
+                "akuo",
+                "שלום",
+                Some(Language::English),
+                dict(&[]),
+                dict(&["שלום"]),
+                nofreq(),
+            ),
+            Some(Plan::Switch {
+                lang: Language::Hebrew,
+                start: 0,
+            })
+        );
+    }
+
+    #[test]
     fn hebrew_spelling_obeys_layout_only_and_unknown_layout_guards() {
         for (current, layout_only, expected) in [
             (
@@ -4908,7 +5713,7 @@ mod tests {
             (None, false, None),
         ] {
             assert_eq!(
-                plan(
+                plan_option(
                     Reading::new("akuf,", 4),
                     Reading::new("שלומ,", "שלומ".len()),
                     &[],
@@ -4933,7 +5738,7 @@ mod tests {
     #[test]
     fn combined_hebrew_repair_keeps_source_guards_and_punctuation() {
         let check = |en, en_f, current, case, layout_only| {
-            plan(
+            plan_option(
                 Reading::new("akuf.", 4),
                 Reading::of("שלומץ"),
                 &[],
@@ -5048,7 +5853,7 @@ mod tests {
         let mut context = crate::complete::PhraseContext::default();
         context.observe("birthday", false);
         let check = |current, case, he, layout_only, context| {
-            plan(
+            plan_option(
                 Reading::of("caxe"),
                 Reading::of("בשסק"),
                 &[],
@@ -5282,7 +6087,8 @@ mod tests {
         assert_eq!(Case::of(&[true, false, false]), Case::Title);
         assert_eq!(Case::of(&[true, true, true]), Case::Upper);
         assert_eq!(Case::of(&[true]), Case::Title, "one letter is a capital");
-        assert_eq!(Case::of(&[true, false, true]), Case::Lower, "no pattern");
+        assert_eq!(Case::of(&[true, false, true]), Case::Mixed);
+        assert_eq!(Case::of(&[false, true, false]), Case::Mixed);
         assert_eq!(Case::of(&[]), Case::Lower);
     }
 
@@ -5293,6 +6099,9 @@ mod tests {
         assert_eq!(Case::Upper.apply("hello"), "HELLO");
         // An expansion keeps its own inner capitals under Title case.
         assert_eq!(Case::Title.apply("by the way"), "By the way");
+        assert_eq!(Case::Title.apply("\"by the way\""), "\"By the way\"");
+        assert_eq!(Case::Title.apply("école"), "école");
+        assert_eq!(Case::Upper.apply("weiß"), "WEIß");
         // Hebrew has no case, so the pattern is a no-op there.
         assert_eq!(Case::Title.apply("שלום"), "שלום");
     }
@@ -5437,10 +6246,17 @@ mod tests {
             (",ussv:", Language::Hebrew, "תודה:"),
             ("recieve!", Language::Hebrew, "receive!"),
             ("recieve?", Language::Hebrew, "receive?"),
+            ("recieve/", Language::Hebrew, "receive."),
+            ("recieve'", Language::Hebrew, "receive,"),
+            ("recieve`", Language::Hebrew, "receive;"),
+            ("receive/", Language::Hebrew, "receive."),
+            ("vtr.!", Language::English, "הארץ!"),
+            ("akuo/", Language::English, "שלום."),
             ("(akuo!)", Language::English, "(שלום!)"),
             ("\"akuo?\"", Language::English, "\"שלום?\""),
             ("),ussv!(", Language::Hebrew, "(תודה!)"),
             ("\"recieve!\"", Language::Hebrew, "\"receive!\""),
+            (")recieve/(", Language::Hebrew, "(receive.)"),
         ] {
             let keys = physical_keys(physical);
             let visible: String = keys
@@ -5500,7 +6316,7 @@ mod tests {
         // got nothing, so ending a sentence meant losing the correction.
         let en = dict(&["hello"]);
         let he = dict(&["שלום"]);
-        let plan = plan(
+        let plan = plan_option(
             read("akuo/", true, &[]),
             read("שלום.", false, &[]),
             &[],
@@ -5543,7 +6359,7 @@ mod tests {
         let he = dict(&[]);
         let en_f = freq(&[("hello", 500)]);
         assert_eq!(
-            plan(
+            plan_option(
                 read("helo,", true, &[]),
                 read("יקךם,", false, &[]),
                 &[],

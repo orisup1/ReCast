@@ -77,9 +77,12 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
             }
             let value: id = msg_send![text, string];
             let bytes: *const std::ffi::c_char = msg_send![value, UTF8String];
-            editor.text = std::ffi::CStr::from_ptr(bytes)
-                .to_string_lossy()
-                .into_owned();
+            if bytes.is_null() {
+                error = "\n\nCould not read the edited rules.".into();
+                continue;
+            }
+            let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), value.len());
+            editor.text = String::from_utf8_lossy(bytes).into_owned();
             match editor.save() {
                 Ok(()) => break,
                 Err(message) => error = format!("\n\n{message}"),
@@ -98,6 +101,26 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
     use winapi::um::winuser::*;
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
+    }
+    unsafe fn read_text(field: HWND) -> Result<String, String> {
+        use winapi::um::errhandlingapi::{GetLastError, SetLastError};
+
+        if field.is_null() {
+            return Err("The word rules editor is unavailable.".into());
+        }
+        SetLastError(0);
+        let len = GetWindowTextLengthW(field);
+        if len == 0 && GetLastError() != 0 {
+            return Err("Could not read the edited rules.".into());
+        }
+        let mut buffer = vec![0u16; len as usize + 1];
+        SetLastError(0);
+        let read = GetWindowTextW(field, buffer.as_mut_ptr(), len + 1);
+        if read != len || (read == 0 && GetLastError() != 0) {
+            return Err("Could not read the complete edited rules.".into());
+        }
+        String::from_utf16(&buffer[..read as usize])
+            .map_err(|_| "The edited rules contain invalid Unicode.".into())
     }
     unsafe extern "system" fn dialog(hwnd: HWND, message: UINT, w: WPARAM, l: LPARAM) -> isize {
         match message {
@@ -137,7 +160,7 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
                 make("STATIC", &hint, 12, 12, width - 24, 64, 0, 100);
                 let text = make(
                     "EDIT",
-                    &editor.text.replace('\n', "\r\n"),
+                    "",
                     12,
                     80,
                     width - 24,
@@ -150,6 +173,15 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
                         | ES_WANTRETURN,
                     101,
                 );
+                if text.is_null()
+                    || SetWindowTextW(
+                        text,
+                        wide(&super::desktop::windows_lines(&editor.text)).as_ptr(),
+                    ) == 0
+                {
+                    EndDialog(hwnd, -1);
+                    return 1;
+                }
                 SendMessageW(text, EM_SETLIMITTEXT.into(), 1024 * 1024, 0);
                 make(
                     "BUTTON",
@@ -207,12 +239,16 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
             WM_COMMAND if (w & 0xffff) as i32 == IDOK => {
                 let editor = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RuleEditor);
                 let field = GetDlgItem(hwnd, 101);
-                let len = GetWindowTextLengthW(field) as usize;
-                let mut buffer = vec![0u16; len + 1];
-                let read = GetWindowTextW(field, buffer.as_mut_ptr(), buffer.len() as i32);
-                editor.text =
-                    String::from_utf16_lossy(&buffer[..read as usize]).replace("\r\n", "\n");
-                match editor.save() {
+                let result = read_text(field).and_then(|text| {
+                    // Keep the file's existing newline convention across edits.
+                    editor.text = if editor.text.contains("\r\n") {
+                        text
+                    } else {
+                        text.replace("\r\n", "\n")
+                    };
+                    editor.save()
+                });
+                match result {
                     Ok(()) => {
                         EndDialog(hwnd, IDOK as isize);
                     }

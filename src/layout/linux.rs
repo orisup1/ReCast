@@ -241,6 +241,7 @@ impl Backend {
             // more direct than an index — and, unlike an index, it is right
             // even when a device has its own layout list.
             Backend::Hyprland => hypr::current(),
+            Backend::Sway => sway::current(),
             Backend::Gnome if !gnome::uses_x11() => {
                 let snapshot = super::desktop::request(serde_json::json!({"action":"layout"}))?;
                 compatible_keymap(
@@ -259,8 +260,7 @@ impl Backend {
 
     fn current_index(self) -> Option<usize> {
         match self {
-            Backend::Hyprland => None,
-            Backend::Sway => sway::current_index(),
+            Backend::Hyprland | Backend::Sway => None,
             Backend::Kde => kde::current_index(),
             Backend::Gnome => gnome::current_index(),
             Backend::X11 => x11::current_index(),
@@ -324,10 +324,6 @@ pub fn describe_backend() -> String {
     let b = backend();
     match b.names() {
         Some(names) if !names.is_empty() => {
-            let known = names
-                .iter()
-                .filter(|n| language_of_keymap(n).is_some())
-                .count();
             let mut out = format!("{} — layouts: {}", b.label(), names.join(", "));
             if names
                 .iter()
@@ -338,13 +334,13 @@ pub fn describe_backend() -> String {
             if matches!(b, Backend::Gnome | Backend::Kde)
                 && std::env::var("XDG_SESSION_TYPE").as_deref() == Ok("wayland")
             {
-                out.push_str(if crate::settings::flag("RECAST_DESKTOP_HELPER", false) {
+                out.push_str(if crate::settings::flag("RECAST_DESKTOP_HELPER", true) {
                     "  AT-SPI helper enabled; correction requires an accessible focused control."
                 } else {
                     "  ! Focus unavailable: install AT-SPI/PyGObject and enable RECAST_DESKTOP_HELPER=1."
                 });
             }
-            if known < 2 {
+            if !super::has_layout_pair(&names) {
                 out.push_str(
                     "  ! ReCast needs an English and a Hebrew layout configured; \
                      it can only switch between layouts you already have.",
@@ -379,14 +375,10 @@ pub fn focus_supported() -> bool {
 }
 
 pub fn focused_target() -> Option<Focus> {
-    let native = native_focused_target();
-    match (native, super::desktop::focus()) {
-        (Some(mut native), Some(accessible)) => {
-            native.id.push_str(&format!("/{}", accessible.id));
-            Some(native)
-        }
-        (native, accessible) => native.or(accessible),
-    }
+    // Do not combine identities from independent IPC queries. A busy helper
+    // must not make an unchanged native window appear to change focus.
+    // Native suffix edits separately validate their exact AT-SPI control.
+    native_focused_target().or_else(super::desktop::focus)
 }
 
 fn native_focused_target() -> Option<Focus> {
@@ -418,6 +410,23 @@ fn native_focused_target() -> Option<Focus> {
 
 pub fn query_layout() -> Option<Language> {
     backend().current()
+}
+
+/// A virtual keyboard can keep a different group from the physical keyboard,
+/// especially after reconnect or a per-device layout shortcut.
+pub fn prepare_injector(lang: Language) -> bool {
+    match backend() {
+        Backend::Hyprland => hypr::prepare_injector(lang),
+        Backend::Sway => sway::prepare_injector(lang),
+        _ => super::fresh_layout() == Some(lang),
+    }
+}
+
+fn injector_group(names: &[String], active: usize, lang: Language) -> Option<(usize, bool)> {
+    let desired = names
+        .iter()
+        .position(|name| compatible_keymap(name) == Some(lang))?;
+    Some((desired, active == desired))
 }
 
 pub fn switch_layout_to(lang: Language) -> LayoutSwitch {
@@ -455,16 +464,15 @@ pub fn switch_layout_to(lang: Language) -> LayoutSwitch {
     // and Windows have polled for this all along; Linux fired and hoped, which
     // is why corrections involving a layout change failed intermittently.
     let gaps = crate::timing::injection();
-    let deadline = Instant::now() + gaps.layout_confirm;
+    let start = Instant::now();
     loop {
         if query_layout() == Some(lang) {
             set_layout_cache(lang);
             return LayoutSwitch::Switched;
         }
-        if Instant::now() >= deadline {
+        if !crate::timing::pause_for_poll(start, gaps.layout_confirm, gaps.layout_poll) {
             return LayoutSwitch::Failed;
         }
-        crate::timing::pause(gaps.layout_poll);
     }
 }
 
@@ -691,6 +699,7 @@ mod hypr {
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::Duration;
+    use std::time::Instant;
 
     use super::{language_of_keymap, Language, INJECTOR};
 
@@ -775,7 +784,10 @@ mod hypr {
         Some(
             std::mem::take(keyboards)
                 .into_iter()
-                .filter(|block| block.get("name").and_then(|v| v.as_str()) != Some(INJECTOR)),
+                .filter(|block| block.get("name").and_then(|v| v.as_str()) != Some(INJECTOR))
+                .filter(|block| {
+                    block.get("active_keymap").and_then(|v| v.as_str()) != Some(INJECTOR)
+                }),
         )
     }
 
@@ -876,6 +888,76 @@ mod hypr {
         ))
     }
 
+    fn injector_state(json: &str, lang: Language) -> Option<(usize, bool)> {
+        let value: serde_json::Value = serde_json::from_str(json).ok()?;
+        let keyboard = value["keyboards"]
+            .as_array()?
+            .iter()
+            .find(|keyboard| keyboard["name"].as_str() == Some(INJECTOR))?;
+        let names = super::with_variants(
+            keyboard["layout"].as_str()?,
+            keyboard["variant"].as_str().unwrap_or(""),
+        );
+        let desired = names
+            .iter()
+            .position(|name| super::compatible_keymap(name) == Some(lang))?;
+        // Older Hyprland releases expose the active keymap name without a
+        // numeric group. Use that native answer rather than disabling replay.
+        let ready = if let Some(name) = keyboard["active_keymap"].as_str() {
+            super::compatible_keymap(name) == Some(lang)
+        } else {
+            usize::try_from(keyboard["active_layout_index"].as_u64()?).ok()? == desired
+        };
+        Some((desired, ready))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn compositor_injector_does_not_replace_the_physical_layout() {
+        let json = r#"{"keyboards":[{"name":"physical","layout":"us","active_keymap":"English (US)"},{"name":"virtual-native","layout":"recast-injector","active_keymap":"recast-injector","main":true}]}"#;
+        assert_eq!(parse_layout(json), Some(Language::English));
+        assert_eq!(parse_names(json), Some(vec!["us".into()]));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn injector_uses_its_own_layout_order_and_group() {
+        let json = r#"{"keyboards":[{"name":"physical","layout":"us,il","active_layout_index":1},{"name":"recast-injector","layout":"il,us","active_layout_index":1}]}"#;
+        assert_eq!(injector_state(json, Language::Hebrew), Some((0, false)));
+        assert_eq!(injector_state(json, Language::English), Some((1, true)));
+        let older = r#"{"keyboards":[{"name":"recast-injector","layout":"il,us","active_keymap":"English (US)"}]}"#;
+        assert_eq!(injector_state(older, Language::Hebrew), Some((0, false)));
+        assert_eq!(injector_state(older, Language::English), Some((1, true)));
+        assert_eq!(injector_state("{}", Language::English), None);
+    }
+
+    pub fn prepare_injector(lang: Language) -> bool {
+        let Some((index, ready)) = devices().and_then(|json| injector_state(&json, lang)) else {
+            return false;
+        };
+        if ready {
+            return true;
+        }
+        if request(&format!("/switchxkblayout {INJECTOR} {index}"))
+            .is_none_or(|reply| reply.trim() != "ok")
+        {
+            return false;
+        }
+        let gaps = crate::timing::injection();
+        let start = Instant::now();
+        loop {
+            if devices()
+                .and_then(|json| injector_state(&json, lang))
+                .is_some_and(|(_, ready)| ready)
+            {
+                return true;
+            }
+            if !crate::timing::pause_for_poll(start, gaps.layout_confirm, gaps.layout_poll) {
+                return false;
+            }
+        }
+    }
+
     pub fn set_index(index: usize) -> bool {
         if available() {
             // Hyprland answers "ok" and nothing else on success.
@@ -903,10 +985,12 @@ mod hypr {
 /// `i3-ipc`, a little-endian payload length, a little-endian type, then the
 /// payload; the reply has the same shape.
 mod sway {
+    use crate::types::Language;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::Duration;
+    use std::time::Instant;
 
     use super::INJECTOR;
 
@@ -993,6 +1077,28 @@ mod sway {
         recv(&mut stream)
     }
 
+    fn succeeded(reply: &serde_json::Value) -> bool {
+        reply.get("success").and_then(serde_json::Value::as_bool) == Some(true)
+    }
+
+    fn command_succeeded(reply: &str) -> bool {
+        serde_json::from_str::<Vec<serde_json::Value>>(reply)
+            .is_ok_and(|results| !results.is_empty() && results.iter().all(succeeded))
+    }
+
+    #[test]
+    fn command_success_requires_every_result_to_succeed() {
+        assert!(command_succeeded("[{\n \"success\" : true\n}]"));
+        for reply in [
+            r#"[{"success":true},{"success":false}]"#,
+            r#"[{"debug":{"success":true}}]"#,
+            r#"{"success":true}"#,
+            "[]",
+        ] {
+            assert!(!command_succeeded(reply), "{reply}");
+        }
+    }
+
     pub fn focused_target() -> Option<super::Focus> {
         fn focused(node: &serde_json::Value) -> Option<super::Focus> {
             if node.get("focused").and_then(|v| v.as_bool()) == Some(true) {
@@ -1017,21 +1123,43 @@ mod sway {
         focused(&tree)
     }
 
-    /// A connection of its own, subscribed to input events.
-    ///
-    /// It has to be a second connection: this one blocks forever waiting to be
-    /// told something, and the one `request` uses has a timeout because a
-    /// correction is waiting on it.
+    /// Use a separate connection for input events. Once subscribed, wait for
+    /// events with no idle timeout.
     pub fn subscribe() -> Option<super::Signals> {
-        let mut stream = UnixStream::connect(socket_path()?).ok()?;
+        let stream = UnixStream::connect(socket_path()?).ok()?;
+        Some(Box::new(subscribe_on(stream, IO_TIMEOUT)?))
+    }
+
+    fn subscribe_on(mut stream: UnixStream, timeout: Duration) -> Option<Events> {
+        stream.set_read_timeout(Some(timeout)).ok()?;
+        stream.set_write_timeout(Some(timeout)).ok()?;
         send(&mut stream, SUBSCRIBE, "[\"input\"]")?;
         // sway replies to the subscription itself before any event; reading it
         // here keeps the iterator's messages aligned with actual events.
-        let reply = recv(&mut stream)?;
-        if !reply.contains("\"success\": true") && !reply.contains("\"success\":true") {
+        let reply = serde_json::from_str(&recv(&mut stream)?).ok()?;
+        if !succeeded(&reply) {
             return None;
         }
-        Some(Box::new(Events { stream }))
+        // An idle event stream is healthy once its subscription is confirmed.
+        stream.set_read_timeout(None).ok()?;
+        Some(Events { stream })
+    }
+
+    #[test]
+    fn subscription_only_waits_indefinitely_after_acknowledgment() {
+        let (client, _silent_server) = UnixStream::pair().unwrap();
+        let (done, wait) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            done.send(subscribe_on(client, Duration::from_millis(20)).is_none())
+                .unwrap();
+        });
+        assert!(wait.recv_timeout(Duration::from_secs(2)).unwrap());
+        worker.join().unwrap();
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        send(&mut server, SUBSCRIBE, r#"{"success" : true}"#).unwrap();
+        let events = subscribe_on(client, IO_TIMEOUT).unwrap();
+        assert_eq!(events.stream.read_timeout().unwrap(), None);
     }
 
     /// Input events, narrowed to the ones that are layout changes.
@@ -1064,7 +1192,15 @@ mod sway {
                 .into_iter()
                 .filter(|block| block.get("type").and_then(|v| v.as_str()) == Some("keyboard"))
                 .filter(|block| block.get("identifier").and_then(|v| v.as_str()) != Some(INJECTOR))
-                .filter(|block| block.get("name").and_then(|v| v.as_str()) != Some(INJECTOR)),
+                .filter(|block| block.get("name").and_then(|v| v.as_str()) != Some(INJECTOR))
+                .filter(|block| {
+                    !block
+                        .get("xkb_layout_names")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|names| {
+                            names.iter().any(|name| name.as_str() == Some(INJECTOR))
+                        })
+                }),
         )
     }
 
@@ -1093,14 +1229,23 @@ mod sway {
     ///
     /// Read off the same keyboard the names came from: a device with its own
     /// shorter list indexes into that list, not into this one.
+    #[cfg(test)]
     pub fn parse_index(inputs_json: &str) -> Option<usize> {
         let (names, block) = preferred_keyboard(inputs_json)?;
-        let index = block
+        active_index(&block).filter(|&index| index < names.len())
+    }
+
+    fn active_index(block: &serde_json::Value) -> Option<usize> {
+        block
             .get("xkb_active_layout_index")?
             .as_u64()?
             .try_into()
-            .ok()?;
-        (index < names.len()).then_some(index)
+            .ok()
+    }
+
+    pub(super) fn parse_layout(inputs_json: &str) -> Option<Language> {
+        let (names, block) = preferred_keyboard(inputs_json)?;
+        super::compatible_keymap(names.get(active_index(&block)?)?)
     }
 
     fn inputs() -> Option<String> {
@@ -1111,8 +1256,85 @@ mod sway {
         parse_names(&inputs()?)
     }
 
-    pub fn current_index() -> Option<usize> {
-        parse_index(&inputs()?)
+    pub fn current() -> Option<Language> {
+        parse_layout(&inputs()?)
+    }
+
+    fn injector_state(json: &str, lang: Language) -> Option<(String, usize, bool)> {
+        let values: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+        let keyboard = values
+            .iter()
+            .find(|keyboard| keyboard["name"].as_str() == Some(INJECTOR))?;
+        let names: Vec<String> = keyboard["xkb_layout_names"]
+            .as_array()?
+            .iter()
+            .map(|name| name.as_str().map(str::to_owned))
+            .collect::<Option<_>>()?;
+        let active = keyboard["xkb_active_layout_index"]
+            .as_u64()?
+            .try_into()
+            .ok()?;
+        let (index, ready) = super::injector_group(&names, active, lang)?;
+        Some((keyboard["identifier"].as_str()?.to_owned(), index, ready))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn compositor_injector_does_not_replace_the_physical_layout() {
+        let json = r#"[{"type":"keyboard","name":"physical","xkb_layout_names":["English (US)"],"xkb_active_layout_index":0},{"type":"keyboard","name":"virtual-native","xkb_layout_names":["recast-injector"],"xkb_active_layout_index":0}]"#;
+        assert_eq!(parse_names(json), Some(vec!["English (US)".into()]));
+        assert_eq!(parse_index(json), Some(0));
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn injector_uses_its_own_layout_order_and_group() {
+        let json = r#"[{"name":"physical","xkb_layout_names":["English (US)","Hebrew"],"xkb_active_layout_index":1},{"name":"recast-injector","identifier":"0:0:recast-injector","xkb_layout_names":["Hebrew","English (US)"],"xkb_active_layout_index":1}]"#;
+        assert_eq!(
+            injector_state(json, Language::Hebrew),
+            Some(("0:0:recast-injector".into(), 0, false))
+        );
+        assert_eq!(
+            injector_state(json, Language::English),
+            Some(("0:0:recast-injector".into(), 1, true))
+        );
+        assert_eq!(injector_state("[]", Language::English), None);
+    }
+
+    pub fn prepare_injector(lang: Language) -> bool {
+        let Some((id, index, ready)) = inputs().and_then(|json| injector_state(&json, lang)) else {
+            return false;
+        };
+        if ready {
+            return true;
+        }
+        // JSON quoting also escapes command separators inside a quoted sway selector.
+        let selector = serde_json::to_string(&id).ok();
+        let Some(selector) = selector else {
+            return false;
+        };
+        let Some(reply) = request(
+            RUN_COMMAND,
+            &format!("input {selector} xkb_switch_layout {index}"),
+        ) else {
+            return false;
+        };
+        if !command_succeeded(&reply) {
+            return false;
+        }
+        let gaps = crate::timing::injection();
+        let start = Instant::now();
+        loop {
+            if inputs()
+                .and_then(|json| injector_state(&json, lang))
+                .is_some_and(|(_, _, ready)| ready)
+            {
+                return true;
+            }
+            if !crate::timing::pause_for_poll(start, gaps.layout_confirm, gaps.layout_poll) {
+                return false;
+            }
+        }
     }
 
     pub fn set_index(index: usize) -> bool {
@@ -1123,8 +1345,7 @@ mod sway {
             RUN_COMMAND,
             &format!("input type:keyboard xkb_switch_layout {index}"),
         );
-        // The reply is `[{"success": true}]`, or the same with a `parse_error`.
-        reply.is_some_and(|r| r.contains("\"success\": true") || r.contains("\"success\":true"))
+        reply.is_some_and(|reply| command_succeeded(&reply))
     }
 }
 
@@ -2246,6 +2467,18 @@ mod tests {
             Some(vec!["English (US)".to_string(), "Hebrew".to_string()])
         );
         assert_eq!(sway::parse_index(INPUTS), Some(1));
+        assert_eq!(sway::parse_layout(INPUTS), Some(Language::Hebrew));
+        // Hotplug can change both the selected keyboard and its layout order.
+        let after_hotplug = INPUTS
+            .replace(
+                r#""xkb_layout_names": ["English (US)", "Hebrew"]"#,
+                r#""xkb_layout_names": ["Hebrew", "English (US)"]"#,
+            )
+            .replace(
+                r#""xkb_active_layout_name": "Hebrew""#,
+                r#""xkb_active_layout_name": "English (US)""#,
+            );
+        assert_eq!(sway::parse_layout(&after_hotplug), Some(Language::English));
     }
 
     #[test]

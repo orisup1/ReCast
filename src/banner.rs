@@ -23,6 +23,11 @@ const LOGO_W: usize = 32;
 const LOGO_H: usize = 32;
 /// Alpha at or above this counts as an opaque pixel.
 const ALPHA_CUTOFF: u8 = 110;
+const STOP_HELP: &str = if cfg!(target_os = "windows") {
+    "Quit from the tray"
+} else {
+    "recast --stop"
+};
 
 /// True when stdout is connected to an interactive terminal, i.e. the program
 /// was run by a direct shell command rather than an autostart service.
@@ -54,7 +59,7 @@ fn info_lines(cyan: &str, dim: &str, bold: &str, reset: &str) -> Vec<String> {
         format!("{dim}──────────────────────────────{reset}"),
         format!("{cyan}Layouts{reset}   English ⇄ Hebrew"),
         format!("{cyan}Options{reset}   recast --help"),
-        format!("{cyan}Stop{reset}      recast --stop"),
+        format!("{cyan}Stop{reset}      {STOP_HELP}"),
     ]
 }
 
@@ -121,7 +126,7 @@ fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
 
     // Grayscale-ramp candidate (indices 232..=255, values 8,18,…,238).
     let gray = (r as i32 + g as i32 + b as i32) / 3;
-    let gray_i = ((gray - 8).max(0) / 10).min(23);
+    let gray_i = ((gray - 3).max(0) / 10).min(23);
     let gray_val = 8 + 10 * gray_i;
     let gray_code = 232 + gray_i;
 
@@ -223,7 +228,7 @@ fn plain_banner() -> String {
    | ,------. |      ------------------------------\n\
    | |  /\\  | |      Layouts   English <-> Hebrew\n\
    | | /  \\ | |      Options   recast --help\n\
-   | '------' |      Stop      recast --stop\n\
+   | '------' |      Stop      {STOP_HELP}\n\
    '----------'\n\n"
     )
 }
@@ -243,6 +248,8 @@ mod tests {
         // Pure white / black / brand blue land on reasonable indices.
         assert_eq!(rgb_to_256(0, 0, 0), 16);
         assert_eq!(rgb_to_256(255, 255, 255), 231);
+        assert_eq!(rgb_to_256(17, 17, 17), 233);
+        assert_eq!(rgb_to_256(17, 17, 25), 233);
         let _ = rgb_to_256(70, 167, 240); // must not panic / overflow
     }
 

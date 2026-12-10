@@ -6,6 +6,9 @@ const scenarios = [
     {name: 'Chat sends once', plain: '', rich: '', other: '',
      steps: 'In chat, type recieve then press Enter once. Exactly one intact message must appear. ReCast must not replay Enter.',
      expected: {plain: [''], rich: [''], other: [''], sent: [['receive', 'recieve']]}},
+    {name: 'Corrected draft sends once', plain: '', rich: '', other: '',
+     steps: 'In Full mode, type recieve and Space in chat. Once receive appears, press Enter. The sent draft must contain the correction.',
+     expected: {plain: [''], rich: [''], other: [''], sent: [['receive ', 'receive\u00a0']]}},
     {name: 'Select all, delete, restart', plain: 'old text שלום', rich: '', other: '',
      steps: 'In everyday typing, select all, Backspace, then type fresh start. No old text may reappear.',
      expected: {plain: ['fresh start'], rich: [''], other: [''], sent: []}},
@@ -33,6 +36,7 @@ if (typeof document !== 'undefined') {
     const trace = [];
     const sent = [];
     let started;
+    let draft;
     scenarios.forEach((scenario, index) => get('scenario').add(new Option(scenario.name, index)));
     const current = () => scenarios[Number(get('scenario').value)];
     const snapshot = () => ({plain: get('plain').value, rich: get('rich').innerText, other: get('other').value, sent: [...sent]});
@@ -45,10 +49,13 @@ if (typeof document !== 'undefined') {
     for (const id of ['plain', 'rich', 'other']) {
         for (const type of ['keydown', 'beforeinput', 'input', 'focus', 'blur']) get(id).addEventListener(type, record);
     }
+    // Controlled editors submit the draft updated by input events.
+    get('rich').addEventListener('input', () => { draft = get('rich').innerText; });
     get('rich').addEventListener('keydown', event => {
         if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
             event.preventDefault();
-            sent.push(get('rich').innerText);
+            sent.push(draft);
+            draft = '';
             get('rich').textContent = '';
             get('sent').textContent = JSON.stringify(sent);
         }
@@ -57,7 +64,8 @@ if (typeof document !== 'undefined') {
         const scenario = current();
         started = performance.now(); trace.length = 0; sent.length = 0;
         for (const id of ['plain', 'other']) get(id).value = scenario[id];
-        get('rich').textContent = scenario.rich;
+        draft = scenario.rich;
+        get('rich').textContent = draft;
         get('sent').textContent = '';
         get('steps').textContent = scenario.steps;
         get('result').textContent = 'Not checked.';

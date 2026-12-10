@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Optional ReCast desktop adapter. JSON lines on private parent-owned pipes only.
 
-Requires PyGObject and the Atspi 2.0 introspection package. No text is read until
-an explicit selection request; snapshots contain application/focus metadata only.
+Requires PyGObject and the Atspi 2.0 introspection package. Text reads are bounded
+to an explicit selection or the expected captured suffix; focus snapshots contain
+application/focus metadata only.
 """
 import json
 import os
@@ -14,26 +15,130 @@ MAX_TEXT = 65536
 MAX_REQUEST = 524288
 
 
+def replacement_target(snapshot, target):
+    """Keep a protected field distinct from unavailable native editing support."""
+    before = snapshot()
+    if before is None:
+        return None
+    try:
+        target()
+    except PermissionError:
+        return {'blocked': True}
+    return before if snapshot() == before else None
+
+
+def range_matches(target, start, expected, valid):
+    # The provider can block long enough for focus or the request deadline to change.
+    return valid() and target.text(start, start + len(expected)) == expected and valid()
+
+
 def replace_selection(target, expected, replacement, valid):
     """Insert before deleting: failed insertion can never erase the original."""
     # shortcut: AT-SPI edits are not atomic; use a native transaction if one becomes available.
     start, length, original = expected
-    if not valid() or target.selection() != expected:
+    if not valid() or target.selection() != expected or not valid():
         return False
     if not target.insert(start, replacement):
         return False
     inserted = len(replacement)
     # Check the exact affected range before any deletion. A concurrent editor
     # change or failed read stops here, retaining the original text.
-    if not valid() or target.text(start, start + inserted + length) != replacement + original:
+    if not range_matches(target, start, replacement + original, valid):
         return False
     if not target.delete(start + inserted, start + inserted + length):
         # Roll back only the verified inserted prefix, never guessed offsets.
-        if valid() and target.text(start, start + inserted + length) == replacement + original:
-            target.delete(start, start + inserted)
-            target.select(start, start + length)
+        if range_matches(target, start, replacement + original, valid):
+            if target.delete(start, start + inserted) and valid():
+                target.select(start, start + length)
         return False
     return valid() and target.select(start, start + inserted)
+
+
+def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
+    """Replace only captured text immediately before an unselected caret.
+
+    AT-SPI has no atomic replace operation. Insert first, then verify the exact
+    range and caret again before deleting. An interrupted transaction must never
+    fall back to blind key replay, even if it reports failure.
+    """
+    if not expected or not replacement or not valid() or target.has_selection():
+        return False
+    caret = target.caret()
+    count = target.character_count()
+    if not 0 <= caret <= count:
+        return False
+    start = caret - len(expected)
+    if start < 0 or target.text(start, caret) != expected:
+        # Capture can run before the app publishes the trigger Space. Keep
+        # the original anchor and wait only for one insertion at that caret.
+        start += 1
+        if (not expected.endswith(' ') or len(expected) <= 1 or start < 0
+                or target.text(start, caret) != expected[:-1]):
+            return False
+        deadline = time.monotonic() + 0.012
+        while time.monotonic() < deadline and valid() and not target.has_selection():
+            position = target.caret()
+            current_count = target.character_count()
+            if position == caret + 1 and current_count == count + 1:
+                if target.text(start, position) != expected:
+                    return False
+                caret, count = position, current_count
+                break
+            if position != caret or current_count != count:
+                return False
+            time.sleep(0.001)
+        else:
+            return False
+    if target.character_count() != count:
+        return False
+    if target.caret() != caret or target.has_selection() or not valid():
+        return False
+    begin()
+    if not target.insert(start, replacement):
+        return False
+    inserted = len(replacement)
+    # Providers differ in whether programmatic insertion advances the caret.
+    # Accept both unchanged and shifted positions, but never a third position.
+    if (not range_matches(target, start, replacement + expected, valid)
+            or target.has_selection()
+            or target.caret() not in (caret, caret + inserted)
+            or not valid()):
+        # Continued typing can move the caret past the inserted range. Roll
+        # back only our still-verifiable prefix, preserving the original and
+        # anything the user added. Never delete against a changed focus/range.
+        if range_matches(target, start, replacement + expected, valid):
+            target.delete(start, start + inserted)
+        return False
+    if not target.delete(start + inserted, caret + inserted):
+        if range_matches(target, start, replacement + expected, valid):
+            target.delete(start, start + inserted)
+        return False
+    end = start + inserted
+    if not valid() or target.text(start, end) != replacement or target.has_selection():
+        return False
+    position = target.caret()
+    if position == end:
+        return valid()
+    # Some providers don't move the caret on deletion. Only repair a
+    # known provider position in a document whose size still matches.
+    if (position not in (caret, caret + inserted)
+            or target.character_count() != count + inserted - len(expected)
+            or not valid() or not target.set_caret(end)):
+        return False
+    return target.caret() == end and not target.has_selection() and valid()
+
+
+def children_before(parent, deadline, limit=None):
+    """Stop before another provider call after the initial focus scan expires."""
+    if time.monotonic() >= deadline:
+        return
+    count = parent.get_child_count()
+    for index in range(count if limit is None else min(count, limit)):
+        if time.monotonic() >= deadline:
+            break
+        child = parent.get_child_at_index(index)
+        if child is not None and time.monotonic() < deadline:
+            yield child
 
 
 def main():
@@ -51,7 +156,10 @@ def main():
     def changed(event, *_args):
         nonlocal focus, revision
         revision += 1
-        focus = event.source if event.detail1 else None
+        if event.detail1:
+            focus = event.source
+        elif focus == event.source:
+            focus = None
 
     listener = Atspi.EventListener.new(changed)
     listener.register('object:state-changed:focused')
@@ -66,6 +174,9 @@ def main():
     def current():
         if focus is None:
             return None
+        # Focus events are dispatched by this same main loop. Synchronous edit
+        # requests must query current state rather than an unprocessed cache.
+        focus.clear_cache()
         states = focus.get_state_set()
         if not states.contains(Atspi.StateType.FOCUSED) or states.contains(Atspi.StateType.DEFUNCT):
             return None
@@ -94,8 +205,10 @@ def main():
         def __init__(self, node):
             self.node = node
             states = node.get_state_set()
-            if node.get_role() == Atspi.Role.PASSWORD_TEXT or not states.contains(Atspi.StateType.EDITABLE):
-                raise ValueError('Not an editable non-password field')
+            if node.get_role() == Atspi.Role.PASSWORD_TEXT:
+                raise PermissionError('Password fields cannot be edited')
+            if not states.contains(Atspi.StateType.EDITABLE):
+                raise ValueError('Not an editable field')
             self.reader = node.get_text_iface()
             self.writer = node.get_editable_text_iface()
             if self.reader is None or self.writer is None:
@@ -113,8 +226,20 @@ def main():
                 return None
             return start, end - start, text
 
+        def caret(self):
+            return self.reader.get_caret_offset()
+
+        def character_count(self):
+            return self.reader.get_character_count()
+
+        def set_caret(self, offset):
+            return self.reader.set_caret_offset(offset)
+
+        def has_selection(self):
+            return self.reader.get_n_selections() != 0
+
         def text(self, start, end):
-            return self.reader.get_text(start, end)
+            return Atspi.Text.get_text(self.reader, start, end)
 
         def insert(self, start, text):
             return self.writer.insert_text(start, text, len(text.encode('utf-8')))
@@ -139,11 +264,32 @@ def main():
             return gnome('Switch', GLib.Variant('(u)', (request['index'],)))
         if action == 'focus':
             return snapshot()
+        if action == 'replacement_target':
+            # Capability checks only: no text, selection, or caret reads.
+            return replacement_target(snapshot, lambda: Target(current()))
         expected_id = request['focus']
         before = snapshot()
         if before is None or before['id'] != expected_id:
             return None
-        target = Target(current())
+        try:
+            target = Target(current())
+        except PermissionError:
+            return {'status': 'unchanged'} if action == 'replace_suffix' else None
+        except ValueError:
+            return {'status': 'unsupported'} if action == 'replace_suffix' else None
+        if action == 'replace_suffix':
+            expected, replacement = request['expected'], request['text']
+            if (not isinstance(expected, str) or not isinstance(replacement, str)
+                    or max(len(expected.encode('utf-8')), len(replacement.encode('utf-8'))) > MAX_TEXT
+                    or '\x00' in expected + replacement):
+                return {'status': 'rejected'}
+            valid = lambda: snapshot() == before and time.time() < deadline
+            started = False
+            def begin():
+                nonlocal started
+                started = True
+            applied = replace_suffix(target, expected, replacement, valid, begin)
+            return {'status': 'applied' if applied else ('rejected' if started else 'unchanged')}
         if action == 'empty':
             return target.reader.get_character_count() == 0
         selected = target.selection()
@@ -180,6 +326,30 @@ def main():
             answer = None
         print(json.dumps({'sequence': request.get('sequence'), 'answer': answer}, ensure_ascii=True), flush=True)
         return True
+
+    # A listener receives future changes, not the already-focused control.
+    # Seed once from active windows so starting ReCast mid-session needs no
+    # focus-changing warmup. Read states/identity only, never document text.
+    seed_deadline = time.monotonic() + 0.5
+    try:
+        desktop = Atspi.get_desktop(0)
+        pending = []
+        for app in children_before(desktop, seed_deadline):
+            for window in children_before(app, seed_deadline):
+                if window.get_state_set().contains(Atspi.StateType.ACTIVE):
+                    pending.append(window)
+        visited = 0
+        while pending and visited < 512 and time.monotonic() < seed_deadline:
+            node = pending.pop()
+            visited += 1
+            states = node.get_state_set()
+            if states.contains(Atspi.StateType.FOCUSED):
+                focus = node
+                break
+            if not states.contains(Atspi.StateType.DEFUNCT):
+                pending.extend(children_before(node, seed_deadline, limit=128))
+    except (Exception,):
+        pass
 
     loop = GLib.MainLoop()
     GLib.io_add_watch(sys.stdin.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, incoming)
