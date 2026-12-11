@@ -107,10 +107,7 @@ const COST_EDIT: u32 = 100;
 /// fat finger, and by far the most common wrong-letter typo. The hand is
 /// already on that row and the finger lands one key over.
 ///
-/// This is the cheapest substitution there is, and `bag_bound` prunes the whole
-/// frequency scan at the cheapest rate any edit offers — so lowering it makes
-/// every correction slower (measurably: 65 → 60 costs ~10% of the scan) for a
-/// discrimination that the gap to [`COST_ADJACENT_DIAG`] already provides.
+/// This is the cheapest ordinary substitution.
 const COST_ADJACENT_ROW: u32 = 65;
 /// The same slip onto the row above or below (`g` for `t`, `g` for `b`). Still
 /// a finger in the wrong place, but reaching across rows is a deliberate
@@ -904,8 +901,7 @@ fn assess_with_visible_context(
 /// and both have to be scored and compared the same way.
 struct Search<'a> {
     typed: &'a [u8],
-    /// How many of each letter the typed word has, for [`bag_bound`].
-    typed_letters: [i16; 26],
+    typed_letters: LetterBag,
     budget: u32,
     max_rank: u32,
     /// The alignment matrix, reused across every candidate of a whole search.
@@ -928,7 +924,7 @@ impl<'a> Search<'a> {
     fn new(word: &'a str, budget: u32, max_rank: u32) -> Self {
         Self {
             typed: word.as_bytes(),
-            typed_letters: letter_counts(word.as_bytes()),
+            typed_letters: LetterBag::new(word),
             budget,
             max_rank,
             dp: Dp::default(),
@@ -945,14 +941,8 @@ impl<'a> Search<'a> {
 
     fn run(&mut self, word: &str, dict: Dict, freq: Freq) {
         for opening in openings(word) {
-            let prefix = [opening.letter];
-            let Ok(prefix) = std::str::from_utf8(&prefix) else {
-                continue;
-            };
-            freq.for_each_with_prefix(prefix, |cand, rank| {
-                if opening.admits(self.typed, cand.as_bytes()) {
-                    self.consider(cand, rank, dict);
-                }
+            freq.for_each_with_prefix(opening.prefix(), |cand, rank| {
+                self.consider(cand, rank, dict)
             });
         }
         self.consider_derivatives(word, dict, freq);
@@ -1016,7 +1006,11 @@ impl<'a> Search<'a> {
         // every entry is thrown out before the matrix is touched.
         let cb = cand.as_bytes();
         let len_gap = cb.len().abs_diff(self.typed.len()) as u32 * COST_DOUBLE;
-        if len_gap > self.budget {
+        if rank > self.max_rank || len_gap > self.budget {
+            return;
+        }
+        let lower_bound = len_gap.max(self.typed_letters.bound(cb));
+        if lower_bound > self.budget {
             return;
         }
         if if self.manual {
@@ -1035,7 +1029,7 @@ impl<'a> Search<'a> {
         {
             return;
         }
-        if rank > self.max_rank || lexicon::reviewed_misspelling(cand).is_some() {
+        if lexicon::reviewed_misspelling(cand).is_some() {
             return;
         }
         if self.manual && !manual_eligible(cand, 1) {
@@ -1053,7 +1047,7 @@ impl<'a> Search<'a> {
                 )
             })
         };
-        if len_gap > budget || bag_bound(&self.typed_letters, cb) > budget {
+        if lower_bound > budget {
             return;
         }
         let Some(cost) = self.dp.distance(self.typed, cb, budget) else {
@@ -1169,7 +1163,9 @@ impl<'a> Search<'a> {
             for second in b'a'..=b'z' {
                 let prefix = [first, second];
                 let prefix_text = std::str::from_utf8(&prefix).expect("ASCII opening");
-                let mut pair_reachable = None;
+                if self.dp.align(self.typed, &prefix, budget, true).is_none() {
+                    continue;
+                }
                 let mut third_reachable = [None; 26];
                 en_freq.for_each_with_prefix(prefix_text, |cand, rank| {
                     let bytes = cand.as_bytes();
@@ -1179,16 +1175,14 @@ impl<'a> Search<'a> {
                     if rank > max_rank
                         || bytes.starts_with(&[self.typed[1], self.typed[0]])
                         || covered.iter().any(|to| bytes.starts_with(to))
-                        || bytes.len().abs_diff(self.typed.len()) as u32 * COST_DOUBLE > budget
-                        || bag_bound(&self.typed_letters, bytes) > budget
+                        || bytes.len().abs_diff(self.typed.len()) as u32 * COST_DOUBLE > self.budget
+                        || self.typed_letters.bound(bytes) > self.budget
                     {
                         return;
                     }
                     // Check each opening only when a viable word uses it. The
                     // sorted run already visits candidates in third-letter order.
-                    if *pair_reachable.get_or_insert_with(|| {
-                        self.dp.align(self.typed, &prefix, budget, true).is_some()
-                    }) && *third_reachable[(third - b'a') as usize].get_or_insert_with(|| {
+                    if *third_reachable[(third - b'a') as usize].get_or_insert_with(|| {
                         self.dp
                             .align(self.typed, &bytes[..3], budget, true)
                             .is_some()
@@ -1201,94 +1195,51 @@ impl<'a> Search<'a> {
     }
 }
 
-/// One run of the frequency list worth scanning, and the reason it is worth
-/// scanning — which is also the only thing a candidate found there is allowed
-/// to be.
+/// Use the entire known prefix so a swap or rotation visits only its own run.
 #[derive(Clone, Copy)]
-struct Opening {
-    /// First letter of the run.
-    letter: u8,
-    why: Why,
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Why {
-    /// The word's own first letter: anything in this run is worth scoring.
-    Kept,
-    /// The word's *second* letter. Nothing lands here except a transposed
-    /// opening, so nothing else is scored — which is what stops a second full
-    /// run of the list from costing anything.
-    Transposed,
-    /// A letter moved across the next two letters.
+enum Opening {
+    Kept([u8; 1]),
+    Transposed([u8; 2]),
     Rotated([u8; 3]),
-    /// A word-initial rule, e.g. `f` → `ph`: the candidate has to actually
-    /// begin with what the rule intended.
     Rule(&'static str),
 }
 
 impl Opening {
-    /// Whether `cand` is the kind of word this run was opened for.
-    fn admits(self, typed: &[u8], cand: &[u8]) -> bool {
-        match self.why {
-            Why::Kept => true,
-            Why::Transposed => {
-                cand.len() >= 2 && typed.len() >= 2 && cand[0] == typed[1] && cand[1] == typed[0]
-            }
-            Why::Rotated(opening) => cand.starts_with(&opening),
-            Why::Rule(to) => cand.starts_with(to.as_bytes()),
-        }
+    fn prefix(&self) -> &str {
+        let bytes: &[u8] = match self {
+            Self::Kept(first) => first,
+            Self::Transposed(pair) => pair,
+            Self::Rotated(triple) => triple,
+            Self::Rule(to) => return to,
+        };
+        std::str::from_utf8(bytes).expect("ASCII spelling opening")
     }
 }
 
-/// The first letters a correction of `word` could plausibly have.
-///
-/// This is the one place recall is traded for speed, and it is deliberate: the
-/// opening of a word is what people get right, so rather than scan all 26
-/// letters we scan the ones an edit at position 0 could actually produce — the
-/// typed letter itself, the second letter for a transposed opening (`hte` →
-/// `the`), and the first letter of any rule matching at the start of the word,
-/// which is what makes `fone` → `phone` reachable.
-///
-/// Edited openings use bounded prefix scans. Their full channel cost and rank
-/// gates decide whether changing the opening is affordable, including additional
-/// errors beside it. See
-/// [`Search::consider_edited_openings`].
+/// Other changed openings go through [`Search::consider_edited_openings`].
 fn openings(word: &str) -> Vec<Opening> {
     let typed = word.as_bytes();
-    let mut openings = vec![Opening {
-        letter: typed[0],
-        why: Why::Kept,
-    }];
+    let mut openings = vec![Opening::Kept([typed[0]])];
     if typed.len() >= 2 && typed[1] != typed[0] {
-        openings.push(Opening {
-            letter: typed[1],
-            why: Why::Transposed,
-        });
+        openings.push(Opening::Transposed([typed[1], typed[0]]));
     }
     if typed.len() >= DIST2_MIN_LEN {
         for rotated in rotations(&typed[..3]) {
             if rotated[0] != typed[0] {
-                openings.push(Opening {
-                    letter: rotated[0],
-                    why: Why::Rotated(rotated),
-                });
+                openings.push(Opening::Rotated(rotated));
             }
         }
     }
     for rule in RULES {
-        if !word.starts_with(rule.from) {
-            continue;
+        if word.starts_with(rule.from)
+            && rule
+                .to
+                .as_bytes()
+                .first()
+                .is_some_and(|&first| first != typed[0])
+        {
+            openings.push(Opening::Rule(rule.to));
         }
-        let Some(&letter) = rule.to.as_bytes().first() else {
-            continue;
-        };
-        if letter == typed[0] {
-            continue; // already covered by the run we are scanning anyway
-        }
-        openings.push(Opening {
-            letter,
-            why: Why::Rule(rule.to),
-        });
     }
     openings
 }
@@ -1432,64 +1383,54 @@ fn letter_counts(word: &[u8]) -> [i16; 26] {
     counts
 }
 
-/// The cheapest any edit can be, per letter of bag difference it can account
-/// for, in hundredths of a cost unit. Derived from the tables rather than
-/// written down, so adding a cheap or wide rule can't silently invalidate the
-/// pruning in [`bag_bound`].
-fn min_cost_per_letter_x100() -> u32 {
-    static MIN: OnceLock<u32> = OnceLock::new();
-    *MIN.get_or_init(|| {
-        // A substitution changes two letter counts, an insertion or deletion
-        // one, a transposition none (so it can never help close a bag gap).
-        // Every cheap edit has to be represented here or the bound stops being
-        // one: a discount the matrix can give but this cannot see would let
-        // `bag_bound` reject a candidate the matrix would have accepted.
-        let cheapest_gap = COST_DOUBLE.min(COST_STRAY_KEY);
-        let cheapest_sub = COST_ADJACENT_ROW.min(COST_ADJACENT_DIAG).min(COST_VOWEL);
-        let mut min = (cheapest_gap * 100).min(cheapest_sub * 100 / 2);
+/// A normal edit removes at most one excess letter and adds at most one
+/// missing letter. Reordering costs nothing in this lower bound.
+struct LetterBag {
+    counts: [i16; 26],
+    removal_discount: u32,
+    insertion_discount: u32,
+}
+
+impl LetterBag {
+    fn new(word: &str) -> Self {
+        let mut bag = Self {
+            counts: letter_counts(word.as_bytes()),
+            removal_discount: 0,
+            insertion_discount: 0,
+        };
+        // A block edit can change several counts at once (e.g. ph -> f).
+        // Allow its saving for every possible occurrence in the typed word.
+        // Counting overlapping rules too only makes the bound more conservative.
         for rule in RULES {
-            // What the rule actually moves, not how long it is: `ance` → `ence`
-            // is four letters wide but only exchanges one of them.
-            let moved = bag_difference(rule.from.as_bytes(), rule.to.as_bytes());
-            if let Some(cost) = (rule.cost * 100).checked_div(moved) {
-                min = min.min(cost);
+            let occurrences = word.matches(rule.from).count() as u32;
+            if occurrences == 0 {
+                continue;
             }
+            let from = letter_counts(rule.from.as_bytes());
+            let to = letter_counts(rule.to.as_bytes());
+            let (removed, added) = Self::difference(from, to);
+            bag.removal_discount += occurrences * (removed * COST_DOUBLE).saturating_sub(rule.cost);
+            bag.insertion_discount += occurrences * (added * COST_DOUBLE).saturating_sub(rule.cost);
         }
-        min
-    })
-}
-
-/// Total letter-count difference between two words — how far apart their bags
-/// of letters are, ignoring order entirely.
-fn bag_difference(a: &[u8], b: &[u8]) -> u32 {
-    let mut diff = letter_counts(a);
-    for &c in b {
-        if c.is_ascii_lowercase() {
-            diff[(c - b'a') as usize] -= 1;
-        }
+        bag
     }
-    diff.iter().map(|d| d.unsigned_abs() as u32).sum()
-}
 
-/// A lower bound on the channel cost of turning the typed word into `cand`,
-/// from their letter counts alone — no alignment, no matrix.
-///
-/// No edit can close more letter-count difference than it is worth: a
-/// substitution moves the two bags two steps closer, an insertion or deletion
-/// one, a rule at most as many as it has letters, and a transposition none. So
-/// the total count difference priced at the cheapest rate any edit offers can
-/// never overstate the real distance — and it throws out most of the frequency
-/// list for a few additions per candidate, which is what keeps a scan under a
-/// millisecond.
-fn bag_bound(typed: &[i16; 26], cand: &[u8]) -> u32 {
-    let mut diff = *typed;
-    for &c in cand {
-        if c.is_ascii_lowercase() {
-            diff[(c - b'a') as usize] -= 1;
+    fn difference(from: [i16; 26], to: [i16; 26]) -> (u32, u32) {
+        let mut removed = 0;
+        let mut added = 0;
+        for (a, b) in from.into_iter().zip(to) {
+            removed += (a - b).max(0) as u32;
+            added += (b - a).max(0) as u32;
         }
+        (removed, added)
     }
-    let total: u32 = diff.iter().map(|d| d.unsigned_abs() as u32).sum();
-    total * min_cost_per_letter_x100() / 100
+
+    fn bound(&self, candidate: &[u8]) -> u32 {
+        let (removed, added) = Self::difference(self.counts, letter_counts(candidate));
+        let removal = (removed * COST_DOUBLE).saturating_sub(self.removal_discount);
+        let insertion = (added * COST_DOUBLE).saturating_sub(self.insertion_discount);
+        removal.max(insertion)
+    }
 }
 
 fn is_vowel(c: u8) -> bool {
@@ -3094,17 +3035,20 @@ mod tests {
             ("worjk", "work"),
             ("mnake", "make"),
             ("fone", "phone"),
+            ("phph", "ff"),
+            ("xx", "ksks"),
+            ("oox", "uks"),
             ("dependant", "dependent"),
             ("hello", "hello"),
         ] {
             let real = dp
                 .distance(a.as_bytes(), b.as_bytes(), 10 * COST_EDIT)
                 .expect("within budget");
-            let bound = bag_bound(&letter_counts(a.as_bytes()), b.as_bytes());
+            let bound = LetterBag::new(a).bound(b.as_bytes());
             assert!(bound <= real, "{a} -> {b}: bound {bound} > real {real}");
         }
         // And it does reject the obviously unrelated.
-        assert!(bag_bound(&letter_counts(b"hello"), b"zqxjkvw") > COST_EDIT);
+        assert!(LetterBag::new("hello").bound(b"zqxjkvw") > COST_EDIT);
     }
 
     #[test]
@@ -3120,12 +3064,18 @@ mod tests {
                     "{side} is not typeable"
                 );
             }
-            // A rule that undercuts the letter-bag bound would break pruning;
-            // the bound derives its rate from this same table, so this only
-            // pins that the derivation ran.
-            assert!(rule.cost > 0);
+            let bound = LetterBag::new(rule.from).bound(rule.to.as_bytes());
+            assert!(bound <= rule.cost, "{} -> {}", rule.from, rule.to);
         }
-        assert!(min_cost_per_letter_x100() > 0);
+        const {
+            assert!(
+                COST_DOUBLE <= COST_STRAY_KEY
+                    && COST_DOUBLE <= COST_ADJACENT_ROW
+                    && COST_DOUBLE <= COST_ADJACENT_DIAG
+                    && COST_DOUBLE <= COST_VOWEL
+                    && COST_DOUBLE <= COST_EDIT
+            )
+        }
     }
 
     #[test]
@@ -3182,7 +3132,12 @@ mod tests {
     fn openings_cover_the_reachable_first_letters() {
         // The typed letter, the transposed opening, the keys beside the typed
         // one, and whatever a word-initial rule could produce.
-        let letters = |w: &str| openings(w).iter().map(|o| o.letter).collect::<Vec<_>>();
+        let letters = |w: &str| {
+            openings(w)
+                .iter()
+                .map(|o| o.prefix().as_bytes()[0])
+                .collect::<Vec<_>>()
+        };
         assert_eq!(letters("helo")[..2], [b'h', b'e']);
         assert!(letters("fone").contains(&b'p'), "f -> ph");
         assert!(letters("nife").contains(&b'k'), "n -> kn");
@@ -3197,8 +3152,10 @@ mod tests {
         // And each run only admits what it was opened for: the second-letter
         // run is for transposed openings and nothing else.
         let swap = openings("hte")[1];
-        assert!(swap.admits(b"hte", b"the"));
-        assert!(!swap.admits(b"hte", b"time"), "not a transposed opening");
+        assert_eq!(swap.prefix(), "th");
+        assert!(openings("fone")
+            .iter()
+            .any(|opening| opening.prefix() == "ph"));
     }
 
     #[test]
@@ -3238,8 +3195,8 @@ mod tests {
         let letters = |w: &str| {
             openings(w)
                 .iter()
-                .filter(|o| !matches!(o.why, Why::Rotated(_)))
-                .map(|o| o.letter)
+                .filter(|o| !matches!(o, Opening::Rotated(_)))
+                .map(|o| o.prefix().as_bytes()[0])
                 .collect::<Vec<_>>()
         };
         assert_eq!(letters("beed"), vec![b'b', b'e']);

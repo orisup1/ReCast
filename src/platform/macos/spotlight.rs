@@ -1438,10 +1438,22 @@ mod suffix_edit_tests {
                 ("recieve the!", "receive the!", "ei"),
                 ("receive the!", "recieve the!", "ie"),
             ] {
+                let confirmed = Cell::new(false);
                 replace_suffix(
                     expected,
                     replacement,
-                    || Some(control.borrow().clone()),
+                    || {
+                        assert!(
+                            !confirmed.get(),
+                            "redundant read after text and caret matched"
+                        );
+                        let snapshot = control.borrow().clone();
+                        confirmed.set(
+                            snapshot.0 == format!("🙂 {replacement}|")
+                                && same_range(snapshot.1, caret),
+                        );
+                        Some(snapshot)
+                    },
                     |narrow, full| {
                         let range = if writable_range { narrow } else { full };
                         control.borrow_mut().1 = range;
@@ -1468,6 +1480,7 @@ mod suffix_edit_tests {
                     },
                 )
                 .unwrap();
+                assert!(confirmed.get());
                 let (value, restored) = &*control.borrow();
                 assert_eq!(value, &format!("🙂 {replacement}|"));
                 assert!(same_range(*restored, caret));

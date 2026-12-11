@@ -419,12 +419,11 @@ fn completions_from(
     } else {
         false
     };
-    let mut prefixes = if len < 3 || exact || len > MAX_EDITED_PREFIX_LEN {
-        HashSet::new()
+    let prefixes = if len < 3 || exact || len > MAX_EDITED_PREFIX_LEN {
+        HashSet::from([prefix.to_owned()])
     } else {
         edited_prefixes(prefix, english)
     };
-    prefixes.insert(prefix.to_owned());
     let mut consider = |word: &str, rank: u32, explicit: bool, fallback: bool, penalty: f64| {
         let Some(word_len) = candidate_len(word) else {
             return;
@@ -857,38 +856,35 @@ fn ranked_completions(mut candidates: Vec<Candidate>, offset: usize, all: bool) 
     out
 }
 
-/// Prefix variants within one edit, for both supported alphabets.
+/// Prefix runs covering exact matches and every single edit.
 fn edited_prefixes(prefix: &str, english: bool) -> HashSet<String> {
-    let chars: Vec<_> = prefix.chars().collect();
     let alphabet = if english {
         "abcdefghijklmnopqrstuvwxyz"
     } else {
         "אבגדהוזחטיךכלםמןנסעףפץצקרשת"
     };
     let mut variants = HashSet::new();
-    for i in 0..=chars.len() {
-        for c in alphabet.chars() {
-            let mut inserted = chars.clone();
-            inserted.insert(i, c);
-            variants.insert(inserted.iter().collect());
-            if i < chars.len() && c != chars[i] {
-                let mut replaced = chars.clone();
-                replaced[i] = c;
-                variants.insert(replaced.iter().collect());
+    for (index, current) in prefix.char_indices() {
+        let before = &prefix[..index];
+        let after = &prefix[index + current.len_utf8()..];
+        variants.insert(format!("{before}{after}"));
+        // Deleting the final letter already covers the exact prefix, every
+        // final substitution, and insertions on either side of that letter.
+        let Some(next) = after.chars().next() else {
+            break;
+        };
+        if current != next {
+            let rest = &after[next.len_utf8()..];
+            variants.insert(format!("{before}{next}{current}{rest}"));
+        }
+        for letter in alphabet.chars() {
+            let tail = &prefix[index..];
+            variants.insert(format!("{before}{letter}{tail}"));
+            if letter != current {
+                variants.insert(format!("{before}{letter}{after}"));
             }
         }
-        if i < chars.len() {
-            let mut deleted = chars.clone();
-            deleted.remove(i);
-            variants.insert(deleted.iter().collect());
-        }
-        if i + 1 < chars.len() && chars[i] != chars[i + 1] {
-            let mut swapped = chars.clone();
-            swapped.swap(i, i + 1);
-            variants.insert(swapped.iter().collect());
-        }
     }
-    variants.remove(prefix);
     variants
 }
 
@@ -3256,6 +3252,22 @@ mod real_data {
                 recovered += all.len() - bounded.len();
             }
             assert!(recovered > 10);
+        }
+    }
+
+    #[test]
+    fn edited_runs_cover_exact_and_changed_endings_in_both_languages() {
+        for (prefix, endings) in [
+            ("key", ["keyboard", "keeps", "keayboard", "keyxboard"]),
+            ("שלו", ["שלום", "שלם", "שליו", "שלוח"]),
+        ] {
+            let runs = super::edited_prefixes(prefix, prefix.is_ascii());
+            for word in endings {
+                assert!(
+                    runs.iter().any(|run| word.starts_with(run)),
+                    "{prefix} / {word}"
+                );
+            }
         }
     }
 
