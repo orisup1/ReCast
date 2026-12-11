@@ -527,6 +527,7 @@ impl AppControl {
         crate::platform::macos::dismiss_candidates();
         if !app.trim().is_empty() {
             *lock_forgiving(&self.paused_app) = Some(app.to_lowercase());
+            crate::personal::reset_key_timing();
         }
     }
 
@@ -590,6 +591,7 @@ impl AppControl {
         #[cfg(target_os = "macos")]
         crate::platform::macos::dismiss_candidates();
         self.enabled.store(value, Ordering::Relaxed);
+        crate::personal::reset_key_timing();
         self.resume();
         crate::prefs::save_enabled(value).map_err(|error| {
             format!("Could not save the correction switch. This change applies only to this session. {error}")
@@ -603,6 +605,7 @@ impl AppControl {
         if let Ok(mut until) = self.paused_until.lock() {
             *until = Some(Instant::now() + how_long);
         }
+        crate::personal::reset_key_timing();
     }
 
     /// End a running pause early.

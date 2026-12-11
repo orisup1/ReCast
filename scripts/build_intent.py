@@ -3,12 +3,11 @@
 
 import argparse
 from collections import Counter
-import hashlib
 from pathlib import Path
 import tarfile
 import unicodedata
 
-from build_phrases import ROOT, SOURCES, TOKEN
+from build_phrases import ROOT, SOURCES, TOKEN, read_sentences
 from expand_dictionary import replace_contents
 
 ORDER = 4
@@ -72,33 +71,6 @@ def ngram_counts(sentences, language=None):
                 for size in range(1, min(ORDER, len(run) - start) + 1):
                     counts[run[start:start + size]] += 1
     return counts
-
-
-def read_sentences(archive, language):
-    """Verify a pinned archive and read only its expected regular-file member."""
-    archive = Path(archive)
-    name, checksum = SOURCES[language]
-    digest = hashlib.sha256()
-    with archive.open("rb") as source:
-        for block in iter(lambda: source.read(1024 * 1024), b""):
-            digest.update(block)
-    if digest.hexdigest() != checksum:
-        raise ValueError(f"{archive}: checksum does not match pinned {name}")
-    with tarfile.open(archive) as corpus:
-        member = corpus.getmember(f"{name}/{name}-sentences.txt")
-        if not member.isfile():
-            raise ValueError(f"{archive}: expected a regular sentence file")
-        with corpus.extractfile(member) as source:
-            text = source.read().decode("utf-8")
-    sentences = []
-    for line in text.splitlines():
-        if not line:
-            continue
-        identifier, separator, sentence = line.partition("\t")
-        if not separator or not identifier.isascii() or not identifier.isdecimal():
-            raise ValueError(f"{archive}: invalid sentence row")
-        sentences.append(sentence)
-    return sentences
 
 
 def render_counts(language_counts):

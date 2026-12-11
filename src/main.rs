@@ -317,6 +317,10 @@ fn main() {
         eprintln!("{problem}");
         process::exit(1);
     }
+    #[cfg(target_os = "macos")]
+    if !platform::macos::setup_guidance() {
+        return;
+    }
 
     if banner::ran_from_terminal() {
         banner::print_logo();

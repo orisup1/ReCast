@@ -18,7 +18,8 @@ class BuildOrderingTests(unittest.TestCase):
             root = Path(directory)
             (root / "Cargo.toml").write_text('version = "0.0.0"\n')
             cargo = root / "cargo"
-            cargo.write_text('#!/bin/sh\nmkdir -p target/release\nprintf "%s" "$RUSTFLAGS" > target/release/recast\n')
+            cargo.write_text('#!/bin/sh\n[ "$1" = build ] && [ "$2" = --locked ] || exit 1\n'
+                             'mkdir -p target/release\nprintf "%s" "$RUSTFLAGS" > target/release/recast\n')
             cargo.chmod(0o755)
             for flags in ("-C opt-level=1", "-C opt-level=2"):
                 subprocess.run(

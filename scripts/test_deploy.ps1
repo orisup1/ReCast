@@ -27,6 +27,9 @@ try {
         if ($args[0] -eq 'clean' -and '--release' -notin $args) {
             throw 'Installer must keep existing packages when cleaning release builds'
         }
+        if ($args[0] -in @('build', 'run') -and '--locked' -notin $args) {
+            throw 'Installer must use the locked dependencies'
+        }
         if ($args[0] -eq 'build') {
             New-Item -Force -ItemType Directory -Path 'target/release' | Out-Null
             Set-Content -LiteralPath 'target/release/recast.exe' -Value $buildContents

@@ -1,7 +1,7 @@
 # recast — build / install / deploy
 #
 # The binary is self-contained: dictionaries are embedded at compile time
-# (prepared by build.rs, embedded in src/dictionary.rs) so it can be invoked
+# (prepared by build.rs, embedded in src/dictionary/blob.rs) so it can be invoked
 # from any directory without a wrapper or environment variable.
 #
 # Common targets:
@@ -109,7 +109,7 @@ all: build
 build: $(BIN_SRC)
 
 $(BIN_SRC): $(SRC)
-	$(CARGO) build --release --target-dir target
+	$(CARGO) build --locked --release --target-dir target
 
 clean:
 	$(CARGO) clean --release --target-dir target
@@ -147,12 +147,12 @@ deploy: clean
 	$(MAKE) install
 
 run:
-	$(CARGO) run --release --target-dir target -- $(ARGS)
+	$(CARGO) run --locked --release --target-dir target -- $(ARGS)
 
 # Stable, opt-in microbenchmarks. They print latency/throughput without making
 # timing-sensitive assertions that would be unreliable on shared CI runners.
 bench:
-	$(CARGO) test benchmark_ --release -- --ignored --nocapture --test-threads=1
+	$(CARGO) test benchmark_ --locked --release -- --ignored --nocapture --test-threads=1
 
 # ─── service: dispatch to the OS-specific target ───────────────────────────
 service: $(SERVICE_TARGET)
@@ -403,7 +403,7 @@ help:
 	@echo "recast Makefile (host OS detected as: $(OS_NAME))"
 	@echo
 	@echo "Targets:"
-	@echo "  build              cargo build --release (default)"
+	@echo "  build              cargo build --locked --release (default)"
 	@echo "  clean              remove Cargo release build output"
 	@echo "  rebuild            clean + build"
 	@echo "  install            build + copy bin to \$$BINDIR"
@@ -411,7 +411,7 @@ help:
 	@echo "  deploy             clean + build + install"
 	@echo "  service            install + register OS autostart unit"
 	@echo "  service-uninstall  remove autostart unit"
-	@echo "  run                cargo run --release (use ARGS=... for flags)"
+	@echo "  run                cargo run --locked --release (use ARGS=... for flags)"
 	@echo "  bench              run ignored correction/completion microbenchmarks"
 	@echo "  version            print the version from Cargo.toml"
 	@echo "  bundle-plist       regenerate the .app Info.plist from that version"
@@ -438,4 +438,4 @@ help:
 
 .PHONY: calibrate
 calibrate:
-	$(CARGO) test --release --bin recast dictionary::calibration::calibration_report -- --exact --ignored --nocapture --test-threads=1
+	$(CARGO) test --locked --release --bin recast dictionary::calibration::calibration_report -- --exact --ignored --nocapture --test-threads=1

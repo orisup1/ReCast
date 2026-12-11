@@ -10,7 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 
 use crate::complete::config_dir;
 use crate::config::Config;
@@ -768,76 +768,79 @@ struct TypingProfile {
     /// Total keystrokes seen.
     total_keys: u64,
     /// Last key press time for digraph calculation.
-    last_press: Option<(String, Instant)>,
+    last_press: Option<(String, SystemTime)>,
     /// Press time by held key, for dwell calculation on release.
-    presses: HashMap<String, Instant>,
+    presses: HashMap<String, SystemTime>,
 }
 
-fn typing_profile() -> &'static Mutex<TypingProfile> {
-    static PROFILE: OnceLock<Mutex<TypingProfile>> = OnceLock::new();
-    PROFILE.get_or_init(|| Mutex::new(TypingProfile::default()))
-}
-
-/// Record a key press for digraph timing.
-pub fn record_key_press(key_name: &str) {
-    if !enabled() {
-        return;
-    }
-    let now = Instant::now();
-    let key = key_name.to_lowercase();
-    if let Ok(mut profile) = typing_profile().lock() {
-        if let Some((prev_key, prev_time)) = profile.last_press.take() {
-            let interval = now.saturating_duration_since(prev_time).as_micros() as u64;
-            if interval < 1_000_000 {
-                // Cap at 1 second to filter pauses
-                let digraph_key = (prev_key.clone(), key.clone());
-                profile
-                    .digraphs
-                    .entry(digraph_key.clone())
-                    .or_default()
-                    .push_back(interval);
-                // Keep only recent N per digraph
-                if let Some(dq) = profile.digraphs.get_mut(&digraph_key) {
-                    while dq.len() > 100 {
-                        dq.pop_front();
-                    }
+impl TypingProfile {
+    fn press(&mut self, key: String, time: SystemTime) {
+        if let Some((previous, previous_time)) = self.last_press.take() {
+            if let Ok(interval) = time.duration_since(previous_time) {
+                if interval < Duration::from_secs(1) {
+                    let samples = self.digraphs.entry((previous, key.clone())).or_default();
+                    push_timing_sample(samples, interval);
                 }
             }
         }
-        profile.last_press = Some((key.clone(), now));
-        profile.presses.insert(key, now);
-        profile.total_keys += 1;
+        self.last_press = Some((key.clone(), time));
+        self.presses.insert(key, time);
+        increment(&mut self.total_keys);
+    }
+
+    fn release(&mut self, key: String, time: SystemTime) -> bool {
+        let Some(dwell) = self
+            .presses
+            .remove(&key)
+            .and_then(|press| time.duration_since(press).ok())
+            .filter(|&duration| duration <= Duration::from_secs(1))
+        else {
+            return false;
+        };
+        push_timing_sample(self.dwells.entry(key).or_default(), dwell);
+        true
+    }
+
+    fn reset_context(&mut self) {
+        self.last_press = None;
+        self.presses.clear();
+    }
+}
+
+fn push_timing_sample(samples: &mut VecDeque<u64>, duration: Duration) {
+    if samples.len() == 100 {
+        samples.pop_front();
+    }
+    samples.push_back(duration.as_micros() as u64);
+}
+
+static PROFILE: OnceLock<Mutex<TypingProfile>> = OnceLock::new();
+
+fn typing_profile() -> &'static Mutex<TypingProfile> {
+    PROFILE.get_or_init(|| Mutex::new(TypingProfile::default()))
+}
+
+/// Separate samples at a pause or capture boundary without discarding aggregates.
+pub(crate) fn reset_key_timing() {
+    if let Some(profile) = PROFILE.get() {
+        if let Ok(mut profile) = profile.lock() {
+            profile.reset_context();
+        }
+    }
+}
+
+pub(crate) fn record_key_press(key_name: &str, time: SystemTime) {
+    if let Ok(mut profile) = typing_profile().lock() {
+        profile.press(key_name.to_lowercase(), time);
         PROFILE_DIRTY.store(true, Ordering::Relaxed);
     }
 }
 
-/// Record a key release for dwell time.
-pub fn record_key_release(key_name: &str) {
-    if !enabled() {
-        return;
-    }
-    let key = key_name.to_lowercase();
+pub(crate) fn record_key_release(key_name: &str, time: SystemTime) {
     if let Ok(mut profile) = typing_profile().lock() {
-        let Some(press_time) = profile.presses.remove(&key) else {
-            return;
-        };
-        let dwell = Instant::now()
-            .saturating_duration_since(press_time)
-            .as_micros() as u64;
-        if dwell > 1_000_000 {
-            return;
+        if profile.release(key_name.to_lowercase(), time) {
+            PROFILE_DIRTY.store(true, Ordering::Relaxed);
         }
-        profile
-            .dwells
-            .entry(key.clone())
-            .or_default()
-            .push_back(dwell);
-        if let Some(dq) = profile.dwells.get_mut(&key) {
-            while dq.len() > 100 {
-                dq.pop_front();
-            }
-        }
-        PROFILE_DIRTY.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1056,6 +1059,26 @@ fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timing_uses_event_intervals_and_discards_pending_samples_on_reset() {
+        let mut profile = TypingProfile::default();
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let at = |ms| start + Duration::from_millis(ms);
+        profile.press("a".into(), at(0));
+        profile.press("b".into(), at(40));
+        assert!(profile.release("a".into(), at(60)));
+        assert_eq!(profile.dwells["a"], [60_000]);
+        assert_eq!(profile.digraphs[&("a".into(), "b".into())], [40_000]);
+
+        profile.reset_context();
+        assert!(!profile.release("b".into(), at(70)));
+        profile.press("c".into(), at(80));
+        assert_eq!(profile.digraphs.len(), 1);
+        assert!(!profile.release("c".into(), at(79)));
+        assert_eq!(profile.dwells.len(), 1);
+        assert_eq!(profile.total_keys, 3);
+    }
 
     #[test]
     fn correction_words_preserve_internal_punctuation_and_hebrew_marks() {

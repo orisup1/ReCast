@@ -56,6 +56,7 @@ impl<P: Platform> Engine<P> {
         if st.focus != focus {
             // Foreground targets can have different layouts without a hotkey.
             crate::layout::invalidate();
+            crate::personal::reset_key_timing();
             st.spelling_edit = None;
             st.phrase.clear();
             st.retype = None;
@@ -254,10 +255,17 @@ impl<P: Platform> Engine<P> {
                 || (!is_shift
                     && (st.held_keys.contains(&P::SHIFT_LEFT)
                         || st.held_keys.contains(&P::SHIFT_RIGHT))));
-        if rules_open || (layout_chord && (st.captures_replacement() || !st.keys.is_empty())) {
+        if rules_open
+            || !self.control.is_enabled()
+            || (layout_chord && (st.captures_replacement() || !st.keys.is_empty()))
+        {
             st.invalidate_text();
             st.action_down = None;
             st.completion_down = None;
+            if !rules_open && !chorded_shortcut && P::is_terminator(key) {
+                // A boundary typed while paused still ends the untracked word.
+                st.no_fix = false;
+            }
             return;
         }
         let is_action = shortcut_matches::<P>(&config.action_shortcut, key)
@@ -475,10 +483,8 @@ impl<P: Platform> Engine<P> {
             }
         }
 
-        // Record key press for typing pattern analysis (dwell, digraphs).
-        // Use Debug representation as a stable-ish key name.
-        if !st.practice && st.mode == crate::config::AppMode::Full && config.personal_enabled {
-            crate::personal::record_key_press(&format!("{key:?}"));
+        if fresh_press && self.tracks_key_timing(&st, &config) {
+            crate::personal::record_key_press(&format!("{key:?}"), timestamp);
         }
 
         if key == P::BACKSPACE {
@@ -667,6 +673,12 @@ impl<P: Platform> Engine<P> {
             st.completion_down = None;
             return;
         }
+        if !self.control.is_enabled() {
+            st.action_down = None;
+            st.completion_down = None;
+            st.last_action_tap = None;
+            return;
+        }
 
         // Ordinary releases have no text action. Tracking the held key above
         // is enough unless personalization needs its timing; an accessibility
@@ -699,8 +711,8 @@ impl<P: Platform> Engine<P> {
             };
             st = next;
         }
-        if !st.practice && st.mode == crate::config::AppMode::Full && config.personal_enabled {
-            crate::personal::record_key_release(&format!("{key:?}"));
+        if self.tracks_key_timing(&st, &config) {
+            crate::personal::record_key_release(&format!("{key:?}"), timestamp);
         }
 
         if is_action {
@@ -722,6 +734,14 @@ impl<P: Platform> Engine<P> {
             return;
         }
         self.queue_suggestion(st, is_correction);
+    }
+
+    fn tracks_key_timing(&self, st: &AppState<P>, config: &crate::config::Config) -> bool {
+        config.personal_enabled
+            && !st.practice
+            && st.mode == crate::config::AppMode::Full
+            && !st.captures_replacement()
+            && self.control.is_enabled()
     }
 
     pub(super) fn queue_suggestion(

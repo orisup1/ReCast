@@ -522,6 +522,7 @@ impl<P: Platform> AppState<P> {
     }
 
     pub(super) fn invalidate_text(&mut self) {
+        crate::personal::reset_key_timing();
         self.finish_completion_use(false);
         self.revision = self.revision.wrapping_add(1);
         self.generation = self.generation.wrapping_add(1);

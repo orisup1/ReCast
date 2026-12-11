@@ -6423,6 +6423,26 @@ fn typing_correction_undo_and_interrupted_replacements() {
         assert!(s.engine.lock().last_action.is_none());
     }
 
+    // Pausing mid-word clears capture but preserves physical key releases.
+    let s = Session::new();
+    s.type_text("reci");
+    s.engine.control.pause_for(Duration::from_secs(60));
+    s.type_text("eve");
+    {
+        let st = s.engine.lock();
+        assert!(st.keys.is_empty());
+        assert!(st.tracked_text.is_empty());
+        assert!(st.held_keys.is_empty());
+    }
+    s.engine.control.resume();
+    s.type_text(" ");
+    assert_eq!(s.text(), "recieve ");
+    assert_eq!(s.engine.control.fixed_count(), 0);
+    s.type_text("recieve ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "recieve receive ");
+
     // Focus can move after a successful correction, before an undo gesture.
     let s = Session::new();
     s.type_text("recieve ");

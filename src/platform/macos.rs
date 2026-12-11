@@ -976,17 +976,10 @@ impl Drop for EventTapHandle {
 /// the main thread to the menubar tray. Keeping it here means changes to the
 /// macOS launch path can't touch the Linux or Windows paths.
 pub fn start(en: Dict, he: Dict, control: Arc<AppControl>, with_gui: bool) {
-    if !setup_guidance() {
-        return;
-    }
-    super::start_background_tasks(&control);
     // The event tap must live on the main run loop (see `setup_event_tap`), so
     // a main-thread TUI can't coexist with it — the tray is the UI here.
     if with_gui {
         eprintln!("--gui is not supported on macOS; running with the menubar tray instead.");
-    }
-    if let Err(error) = crate::daemon::write_pidfile() {
-        eprintln!("Failed to write pidfile: {error}");
     }
     // Bind the tap to a named local so it stays alive for the whole session;
     // dropping it would disable and release the tap.
@@ -994,6 +987,10 @@ pub fn start(en: Dict, he: Dict, control: Arc<AppControl>, with_gui: bool) {
         crate::notify::dialog("ReCast could not start", "Keyboard capture could not start. If you just granted Accessibility access, quit and reopen ReCast. If an older ReCast entry is already enabled, remove that entry and add this copy again in Privacy & Security → Accessibility.", &["Quit"]);
         std::process::exit(1);
     };
+    if let Err(error) = crate::daemon::write_pidfile() {
+        eprintln!("Failed to write pidfile: {error}");
+    }
+    super::start_background_tasks(&control);
     crate::platform::tray::run(control);
     candidate_strip::shutdown();
 }

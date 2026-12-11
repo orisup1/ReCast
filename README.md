@@ -673,8 +673,9 @@ responses contain configuration and application identity, never typed words or
 recent corrections. Nothing is sent to a remote service.
 
 On macOS, ReCast suspends processing while the OS reports **Secure Input**.
-Linux and Windows have no equivalent check: exclusions can protect a whole app,
-but cannot identify individual password fields in an allowed browser or application.
+ReCast also skips protected native Windows edit controls and refuses Linux native
+edits when AT-SPI reports a password field. For browsers and custom controls
+that do not expose these protections, add the application to the Off list.
 
 `RECAST_DEBUG=1` prints checked words and may expose sensitive text in service logs.
 Set `rule_stats = true` in `config.toml` (or `RECAST_RULE_STATS=1`) to save
@@ -704,8 +705,10 @@ and appear in `recast --status`. The counts support acceptance and undo ratios;
 they do not automatically retune ranking. `--clear-personal-data` removes them.
 
 `RECAST_PERSONAL=1` saves word/correction data and aggregate key timings under
-`personal/`; on Linux/Windows, this may include password-field text. Personal files
-are user-only on Unix. Automatic corrections train word frequency and replacement
+`personal/`. On Linux and in Windows controls without supported password-field
+detection, the word data can include sensitive text. Personal files are user-only
+on Unix. Pausing or disabling correction stops tracking words and timing samples.
+Automatic corrections train word frequency and replacement
 pairs only after subsequent typing retains the result; undo, deletion, and detected
 focus changes cancel pending learning. Completion offers do not train replacement
 pairs merely by being displayed: only a retained choice, finished with Space or

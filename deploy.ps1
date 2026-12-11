@@ -5,7 +5,7 @@
 # Scheduled Task that starts recast at logon.
 #
 # The binary is self-contained: dictionaries are embedded at compile time
-# (prepared by build.rs, embedded in src/dictionary.rs), so the executable runs
+# (prepared by build.rs, embedded in src/dictionary/blob.rs), so the executable runs
 # identically from any working directory — no wrapper or data dir is required.
 #
 # Usage:
@@ -48,8 +48,8 @@ $RunValueName = 'ReCast'
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
 
 function Invoke-Build {
-    Write-Step 'cargo build --release --target-dir target'
-    & cargo build --release --target-dir target
+    Write-Step 'cargo build --locked --release --target-dir target'
+    & cargo build --locked --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)" }
 }
 
@@ -183,8 +183,8 @@ function Invoke-ServiceUninstall {
 
 function Invoke-Run {
     Invoke-Build
-    Write-Step 'cargo run --release --target-dir target'
-    & cargo run --release --target-dir target
+    Write-Step 'cargo run --locked --release --target-dir target'
+    & cargo run --locked --release --target-dir target
     if ($LASTEXITCODE -ne 0) { throw "cargo run failed (exit $LASTEXITCODE)" }
 }
 
@@ -193,7 +193,7 @@ function Invoke-Help {
 recast deploy.ps1 (Windows)
 
 Targets:
-  build              cargo build --release
+  build              cargo build --locked --release
   clean              remove Cargo release build output
   rebuild            clean + build
   install            build + copy binary to -Prefix
@@ -201,7 +201,7 @@ Targets:
   deploy             clean + build + install (default)
   service            install + register Scheduled Task (logon autostart)
   service-uninstall  remove the Scheduled Task and any tray-created Run entry
-  run                cargo run --release
+  run                cargo run --locked --release
   help               show this message
 
 Parameters:
