@@ -933,8 +933,25 @@ pub fn init() {
     });
 }
 
+thread_local! {
+    static PERSONAL_SUPPRESSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Suggestion ranking runs synchronously on one worker. Scope the restriction
+/// to that search, including both spellers and alternate-layout candidates.
+pub(crate) fn without_personalization<T>(search: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PERSONAL_SUPPRESSED.set(self.0);
+        }
+    }
+    let _restore = Restore(PERSONAL_SUPPRESSED.replace(true));
+    search()
+}
+
 fn enabled() -> bool {
-    Config::global().personal_enabled
+    !PERSONAL_SUPPRESSED.get() && Config::global().personal_enabled
 }
 
 /// Directory containing opt-in personal data, if this OS provides one.
@@ -946,7 +963,9 @@ pub fn data_dir() -> Option<PathBuf> {
 /// A live instance retains its loaded maps and could write deleted data back.
 /// The directory removal is non-recursive, so unexpected files are preserved.
 pub fn clear_data() -> Result<Option<PathBuf>, String> {
-    if !crate::instance::running_pids().is_empty() {
+    let running = crate::instance::running_pids()
+        .map_err(|error| format!("Could not verify that ReCast has stopped: {error}"))?;
+    if !running.is_empty() {
         return Err("Stop ReCast first (quit it from the tray or stop its login service), then rerun --clear-personal-data. A running instance can restore deleted data from memory.".into());
     }
     let Some(dir) = data_dir() else {
@@ -996,7 +1015,7 @@ fn clear_dir(dir: &std::path::Path) -> Result<(), String> {
         else {
             continue;
         };
-        let owned_snapshot = pid.bytes().all(|c| c.is_ascii_digit())
+        let owned_snapshot = !pid.starts_with('0') && pid.bytes().all(|c| c.is_ascii_digit())
             && pid.parse::<u32>().is_ok_and(|pid| pid > 0)
             && names
                 .iter()
@@ -1523,6 +1542,7 @@ mod tests {
             "freq.123.tmp.backup",
             "unknown.123.tmp",
             "freq.0.tmp",
+            "freq.0123.tmp",
         ];
         for name in keep {
             std::fs::write(dir.join(name), "user-owned\n").expect("write unexpected file");

@@ -4138,6 +4138,58 @@ fn ordinary_backspace_repairs_teach_repeated_typos() {
 }
 
 #[test]
+fn restricted_apps_keep_personal_vocabulary_and_votes_private() {
+    const CHILD: &str = "RECAST_RESTRICTED_LEARNING_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::engine::tests::restricted_apps_keep_personal_vocabulary_and_votes_private", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    crate::config::Config::update_live(|cfg| cfg.personal_enabled = true);
+    for _ in 0..2 {
+        crate::personal::record_word("qzcustomname");
+        crate::personal::record_confusion("akuo", "שלום");
+    }
+    for manual in [false, true] {
+        let s = Session::new();
+        if manual {
+            *lock_forgiving(&s.engine.control.manual_only_apps) = vec!["editor".into()];
+        }
+        s.type_text(" qzcustom");
+        s.tap(Simulated::SHIFT_RIGHT);
+        if s.engine.lock().is_replacing {
+            s.pending();
+            s.finish();
+        }
+        assert_eq!(s.text(), if manual { " qzcustom" } else { " qzcustomname" });
+    }
+
+    ALLOW_LAYOUT_SWITCH.store(true, Ordering::SeqCst);
+    let s = Session::new();
+    *lock_forgiving(&s.engine.control.layout_only_apps) = vec!["editor".into()];
+    s.type_text(" akuo ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), " שלום ");
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), " akuo ");
+    assert_eq!(
+        crate::personal::personal_correction("akuo").as_deref(),
+        Some("שלום")
+    );
+}
+
+#[test]
 fn completions_and_learning_require_retained_choices() {
     const CHILD: &str = "RECAST_COMPLETION_LEARNING_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {

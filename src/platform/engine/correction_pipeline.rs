@@ -1007,7 +1007,8 @@ impl<P: Platform> Engine<P> {
                 // Candidate search can be expensive. Snapshot bounded context so
                 // capture can keep canceling/replaying input without waiting for it.
                 let generation = st.generation;
-                let phrase = (!st.practice).then(|| st.phrase.clone());
+                let manual_only = st.mode == crate::config::AppMode::ManualOnly;
+                let phrase = (!st.practice && !manual_only).then(|| st.phrase.clone());
                 drop(st);
                 let offers = |candidate_lang| {
                     let candidates = if correction {
@@ -1015,18 +1016,25 @@ impl<P: Platform> Engine<P> {
                     } else {
                         all_completion_candidates
                     };
-                    candidates(
-                        &framed_keys,
-                        |typed| candidate_char(typed, candidate_lang),
-                        |(typed, _): (Typed<P::Key>, bool)| typed.shift,
-                        if candidate_lang == Language::English {
-                            self.en_dict
-                        } else {
-                            self.he_dict
-                        },
-                        Some(candidate_lang),
-                        phrase.as_ref(),
-                    )
+                    let search = || {
+                        candidates(
+                            &framed_keys,
+                            |typed| candidate_char(typed, candidate_lang),
+                            |(typed, _): (Typed<P::Key>, bool)| typed.shift,
+                            if candidate_lang == Language::English {
+                                self.en_dict
+                            } else {
+                                self.he_dict
+                            },
+                            Some(candidate_lang),
+                            phrase.as_ref(),
+                        )
+                    };
+                    if manual_only {
+                        crate::personal::without_personalization(search)
+                    } else {
+                        search()
+                    }
                 };
                 let typeable_offers = |lang| {
                     offers(lang)

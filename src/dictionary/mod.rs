@@ -1434,31 +1434,32 @@ fn plan_candidate(
 
     // Retained pairs supply another hypothesis, never an unconditional return.
     // They must compete with the literal token and same-layout spelling.
-    let learned = (!crate::complete::ignored(typed) && !crate::complete::learned(typed))
-        .then(|| crate::personal::personal_candidate(typed))
-        .flatten()
-        .and_then(|(correction, lead)| {
-            let config = Config::global();
-            // Older versions learned configured expansions as spelling pairs.
-            if !config.complete_enabled
-                && crate::complete::configured_abbreviation(visible.full, visible.word.len())
-                    .is_some_and(|(_, expansion)| {
-                        crate::personal::correction_word(&expansion) == correction
-                    })
-            {
-                return None;
-            }
-            let layout_only = layout_only || !config.spell_enabled || config.spell_max_dist == 0;
-            let plan = learned_plan(&correction, word_en, word_he, current, layout_only)?;
-            if protects_english_spelling && matches!(plan, Plan::Spell { .. }) {
-                return None;
-            }
-            Some(Proposal {
-                plan,
-                lead,
-                context_scored: false,
-            })
-        });
+    let learned =
+        (!layout_only && !crate::complete::ignored(typed) && !crate::complete::learned(typed))
+            .then(|| crate::personal::personal_candidate(typed))
+            .flatten()
+            .and_then(|(correction, lead)| {
+                let config = Config::global();
+                // Older versions learned configured expansions as spelling pairs.
+                if !config.complete_enabled
+                    && crate::complete::configured_abbreviation(visible.full, visible.word.len())
+                        .is_some_and(|(_, expansion)| {
+                            crate::personal::correction_word(&expansion) == correction
+                        })
+                {
+                    return None;
+                }
+                let spelling_disabled = !config.spell_enabled || config.spell_max_dist == 0;
+                let plan = learned_plan(&correction, word_en, word_he, current, spelling_disabled)?;
+                if protects_english_spelling && matches!(plan, Plan::Spell { .. }) {
+                    return None;
+                }
+                Some(Proposal {
+                    plan,
+                    lead,
+                    context_scored: false,
+                })
+            });
     // These policy margins compare proposals that passed their own hard gates.
     // Context cannot manufacture an otherwise ineligible edit or layout switch.
     let mut candidates = Vec::with_capacity(4);
@@ -1588,13 +1589,13 @@ fn select_plan(
 }
 
 /// Route learned pairs through the correct layout and injection path. Exact
-/// alternate readings need no spelling search and remain valid in layout-only mode.
+/// alternate readings need no spelling search when automatic spelling is off.
 fn learned_plan(
     correction: &str,
     word_en: &str,
     word_he: &str,
     current: Option<Language>,
-    layout_only: bool,
+    spelling_disabled: bool,
 ) -> Option<Plan> {
     let current = current?;
     let alternate = if current == Language::English {
@@ -1608,7 +1609,7 @@ fn learned_plan(
             start: 0,
         });
     }
-    if layout_only {
+    if spelling_disabled {
         return None;
     }
     if is_english_text(correction) {

@@ -255,7 +255,10 @@ fn query(path: &Path, pid: u32) -> io::Result<String> {
 }
 
 pub fn print() {
-    let pids = crate::instance::running_pids();
+    let pids = crate::instance::running_pids().unwrap_or_else(|error| {
+        eprintln!("Could not check for running ReCast processes: {error}");
+        std::process::exit(1);
+    });
     if pids.is_empty() {
         crate::require_readable_config();
         println!("recast {}\n  running:        no", env!("CARGO_PKG_VERSION"));

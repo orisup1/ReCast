@@ -649,7 +649,7 @@ impl<P: Platform> Engine<P> {
                 learning_pair,
                 ..
             }) => {
-                if !practice {
+                if !practice && mode == crate::config::AppMode::Full {
                     if let Some((from, to)) = learning_pair {
                         crate::personal::reject_confusion(&from, &to);
                     }

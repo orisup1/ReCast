@@ -52,7 +52,7 @@ const FORCE_GRACE: Duration = Duration::from_millis(500);
 const POLL: Duration = Duration::from_millis(20);
 
 /// Discover running copies without signalling them, including Windows and GUI modes.
-pub fn running_pids() -> Vec<u32> {
+pub fn running_pids() -> std::io::Result<Vec<u32>> {
     imp::peers()
 }
 
@@ -99,7 +99,7 @@ pub enum Outcome {
 /// Called after startup preflight and before opening a second listener, so
 /// only the existing copy can correct text during the checks.
 pub fn replace_running() -> std::io::Result<Vec<(u32, Outcome)>> {
-    let others = imp::peers();
+    let others = running_pids()?;
     if others.is_empty() {
         return Ok(Vec::new());
     }
@@ -186,21 +186,19 @@ mod imp {
     /// Scan `/proc` to find every copy, including releases that recorded no PID
     /// when launched with a control window or terminal dashboard.
     ///
-    pub fn peers() -> Vec<u32> {
+    pub fn peers() -> std::io::Result<Vec<u32>> {
         let me = std::process::id();
-        let Ok(entries) = std::fs::read_dir("/proc") else {
-            return Vec::new();
-        };
-        entries
-            .filter_map(|entry| {
-                let entry = entry.ok()?;
-                let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
-                if pid == me {
-                    return None;
-                }
-                crate::daemon::is_our_process(pid).then_some(pid)
-            })
-            .collect()
+        let mut found = Vec::new();
+        for entry in std::fs::read_dir("/proc")? {
+            let name = entry?.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse().ok()) else {
+                continue;
+            };
+            if pid != me && crate::daemon::is_our_process(pid) {
+                found.push(pid);
+            }
+        }
+        Ok(found)
     }
 
     /// How to start the service again, if the instance about to be stopped is
@@ -263,13 +261,13 @@ mod imp {
         crate::daemon::is_our_process(pid)
     }
 
-    pub fn peers() -> Vec<u32> {
+    pub fn peers() -> std::io::Result<Vec<u32>> {
         let me = std::process::id();
         // Asked for the size first: the process table changes between the two
         // calls, so the buffer is deliberately generous rather than exact.
         let bytes = unsafe { proc_listpids(PROC_ALL_PIDS, 0, std::ptr::null_mut(), 0) };
         if bytes <= 0 {
-            return Vec::new();
+            return Err(std::io::Error::last_os_error());
         }
         let room = (bytes as usize / std::mem::size_of::<i32>()) + 64;
         let mut pids = vec![0i32; room];
@@ -282,14 +280,17 @@ mod imp {
             )
         };
         if filled <= 0 {
-            return Vec::new();
+            return Err(std::io::Error::last_os_error());
+        }
+        if filled as usize >= std::mem::size_of_val(pids.as_slice()) {
+            return Err(std::io::Error::other("Incomplete process list. Try again."));
         }
         pids.truncate(filled as usize / std::mem::size_of::<i32>());
-        pids.into_iter()
+        Ok(pids.into_iter()
             .filter(|&pid| pid > 0)
             .map(|pid| pid as u32)
             .filter(|&pid| pid != me && is_ours(pid))
-            .collect()
+            .collect())
     }
 
     /// launchd is the only supervisor here, and a supervised instance is never
@@ -318,7 +319,7 @@ mod imp {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStringExt;
     use winapi::shared::minwindef::FALSE;
-    use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, WAIT_TIMEOUT};
+    use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, WAIT_TIMEOUT};
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
     use winapi::um::processthreadsapi::{
@@ -380,17 +381,17 @@ mod imp {
     ///
     /// The snapshot is walked in full rather than stopping at the first match:
     /// the whole point is that there may be several.
-    pub fn peers() -> Vec<u32> {
+    pub fn peers() -> std::io::Result<Vec<u32>> {
         let me = std::process::id();
         let ours = our_name();
         let Some(mine) = session_of(unsafe { GetCurrentProcessId() }) else {
-            return Vec::new();
+            return Err(std::io::Error::last_os_error());
         };
         let mut found = Vec::new();
 
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
-            return found;
+            return Err(std::io::Error::last_os_error());
         }
         let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -409,8 +410,13 @@ mod imp {
             }
             more = unsafe { Process32NextW(snapshot, &mut entry) };
         }
+        // Read the enumeration result before CloseHandle can change it.
+        let error = unsafe { GetLastError() };
         unsafe { CloseHandle(snapshot) };
-        found
+        if error != ERROR_NO_MORE_FILES {
+            return Err(std::io::Error::from_raw_os_error(error as i32));
+        }
+        Ok(found)
     }
 
     pub fn service_note(_pid: u32) -> Option<&'static str> {
@@ -486,8 +492,8 @@ mod imp {
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod imp {
     pub const STOP_SERVICE: &str = "";
-    pub fn peers() -> Vec<u32> {
-        Vec::new()
+    pub fn peers() -> std::io::Result<Vec<u32>> {
+        Ok(Vec::new())
     }
     pub fn restarts_on_any_exit(_pid: u32) -> bool {
         false
@@ -510,7 +516,7 @@ mod tests {
     /// Everything downstream sends a signal to whatever comes back from here.
     #[test]
     fn we_are_never_our_own_peer() {
-        assert!(!imp::peers().contains(&std::process::id()));
+        assert!(!running_pids().unwrap().contains(&std::process::id()));
     }
 
     /// A liveness check that says "yes" about a process that is gone turns the
