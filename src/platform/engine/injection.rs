@@ -1,6 +1,6 @@
 //! Replacement workers, guarded injection, replay, and retry context.
 
-use super::word_buffer::{PendingLearning, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX};
+use super::word_buffer::{PendingLearning, SpellingEdit, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX};
 use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Platform, Typed,
     MAX_SELECTION_BYTES,
@@ -209,16 +209,10 @@ impl<P: Platform> AppState<P> {
             _ => self.last_action = None,
         }
         if self.keys.is_empty() && !self.no_fix && self.last_action.is_none() {
-            self.last_action = self.deletion_tail.as_ref().and_then(|tail| {
-                let end = tail.iter().position(|typed| P::is_terminator(typed.key))?;
-                let (separator, spaces) = tail[end..].split_first()?;
-                (spaces.len() <= MAX_UNDO_SPACES).then(|| LastAction::Unchanged {
-                    keys: tail[..end].to_vec(),
-                    terminator: Some(separator.key),
-                    trailing_spaces: spaces.to_vec(),
-                    layout: Some(layout),
-                })
-            });
+            self.last_action = self
+                .deletion_tail
+                .as_deref()
+                .and_then(|tail| LastAction::from_finished_tail(tail, Some(layout)));
         }
         self.cycle = None;
         self.pending_learning = None;
@@ -844,6 +838,11 @@ impl<P: Platform> Engine<P> {
                     }
                 }
             }
+            // Only editing this word in place can reject its spelling for this occurrence.
+            st.spelling_edit = undo
+                .as_ref()
+                .filter(|fix| fix.is_automatic_spelling() && fix.suffix.chars().all(|ch| ch == ' '))
+                .map(|fix| SpellingEdit::Corrected(fix.restore_layout, fix.restore.clone()));
             // Keep one correction and its exact bounded suffix for undo.
             st.last_action = undo
                 .map(LastAction::Fixed)
@@ -879,19 +878,7 @@ impl<P: Platform> Engine<P> {
                     {
                         return None;
                     }
-                    let layout = finished_layout?;
-                    let tail = deletion_tail.as_ref()?;
-                    let end = tail
-                        .iter()
-                        .rposition(|typed| !P::is_terminator(typed.key))?
-                        + 1;
-                    let (separator, spaces) = tail[end..].split_first()?;
-                    Some(LastAction::Unchanged {
-                        keys: tail[..end].to_vec(),
-                        terminator: Some(separator.key),
-                        trailing_spaces: spaces.to_vec(),
-                        layout: Some(layout),
-                    })
+                    LastAction::from_finished_tail(deletion_tail.as_deref()?, finished_layout)
                 });
             st.deletion_tail = deletion_tail.or_else(|| match &st.last_action {
                 Some(LastAction::Fixed(fix))
@@ -927,6 +914,9 @@ impl<P: Platform> Engine<P> {
                         })
                         .count();
                     preserved.extend(buffered[..leading].iter().copied());
+                    if !automatic && leading == buffered.len() && !keep_nonempty {
+                        st.spelling_edit = previous_layout.map(SpellingEdit::Restored);
+                    }
                     st.deletion_tail = Some(preserved);
                 }
             }

@@ -281,19 +281,67 @@ fn select_with_arrows(
     None
 }
 
+/// Equal edges are measured in Unicode scalars, then converted to AX offsets.
+struct SuffixChange<'a> {
+    leading: &'a str,
+    inserted: &'a str,
+    trailing: &'a str,
+}
+
+impl<'a> SuffixChange<'a> {
+    fn between(expected: &str, replacement: &'a str) -> Self {
+        let mut start = expected
+            .chars()
+            .zip(replacement.chars())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        let suffix = expected[start..]
+            .chars()
+            .rev()
+            .zip(replacement[start..].chars().rev())
+            .take_while(|(a, b)| a == b)
+            .map(|(ch, _)| ch.len_utf8())
+            .sum::<usize>();
+        let mut end = replacement.len() - suffix;
+        // Literal keyboard insertion cannot emit an empty replacement. Keep one
+        // adjacent scalar for deletions so composers never need a Delete event.
+        if start == end && !replacement.is_empty() {
+            if let Some(ch) = replacement[end..].chars().next() {
+                end += ch.len_utf8();
+            } else if let Some(ch) = replacement[..start].chars().next_back() {
+                start -= ch.len_utf8();
+            }
+        }
+        Self {
+            leading: &replacement[..start],
+            inserted: &replacement[start..end],
+            trailing: &replacement[end..],
+        }
+    }
+
+    fn range(&self, full: CFRange) -> CFRange {
+        let leading = self.leading.encode_utf16().count() as isize;
+        CFRange {
+            location: full.location + leading,
+            length: full.length - leading - self.trailing.encode_utf16().count() as isize,
+        }
+    }
+}
+
 // Keep the edit protocol shared with fault-injection tests, including readback.
 fn replace_suffix(
     expected: &str,
     replacement: &str,
     mut snapshot: impl FnMut() -> Option<(String, CFRange)>,
-    mut select: impl FnMut(CFRange) -> Option<()>,
-    write: impl FnOnce(&str, CFRange) -> Option<()>,
+    mut select: impl FnMut(CFRange, CFRange) -> Option<CFRange>,
+    write: impl FnOnce(&str, CFRange, &str) -> Option<()>,
 ) -> Option<()> {
     let (mut original, mut caret) = snapshot()?;
     // Capture can be a few keystrokes ahead of a busy editor. Wait only when
     // a matching prefix anchors the edit. Even the final letter may still be
     // queued. Require the entire suffix and unchanged surroundings before selecting.
-    let selected = if let Some(range) = suffix_range(&original, caret, expected) {
+    let full = if let Some(range) = suffix_range(&original, caret, expected) {
         range
     } else {
         let (word, _) = expected.split_once(' ')?;
@@ -327,27 +375,45 @@ fn replace_suffix(
         .ok()?;
         suffix_range(&original, caret, expected)?
     };
-    let mut units: Vec<_> = original.encode_utf16().collect();
-    units.splice(
-        selected.location as usize..caret.location as usize,
-        replacement.encode_utf16(),
-    );
-    let wanted = String::from_utf16(&units).ok()?;
-    if wanted.len() > engine::MAX_SELECTION_BYTES {
-        return None;
+    if expected == replacement {
+        return Some(());
     }
+    let change = SuffixChange::between(expected, replacement);
+    let preferred = change.range(full);
     let collapsed = CFRange {
-        location: selected.location + replacement.encode_utf16().count() as isize,
+        location: full.location + replacement.encode_utf16().count() as isize,
         length: 0,
     };
+    // Reject oversized writes before changing the selection, including rich-text
+    // spaces and apostrophes retained on either side of a narrow edit.
+    let wanted_text = |range: CFRange, inserted: &str| {
+        let mut units: Vec<_> = original.encode_utf16().collect();
+        units.splice(
+            range.location as usize..(range.location + range.length) as usize,
+            inserted.encode_utf16(),
+        );
+        let wanted = String::from_utf16(&units).ok()?;
+        (wanted.len() <= engine::MAX_SELECTION_BYTES).then_some((wanted, units))
+    };
+    let narrow = wanted_text(preferred, change.inserted)?;
+    let mut requested = None;
     let result = (|| {
         let (current, range) = snapshot()?;
         if current != original || !same_range(range, caret) {
             return None;
         }
-        select(selected)?;
+        requested = Some(preferred);
+        let selected = select(preferred, full)?;
+        let (inserted, (wanted, units)) = if same_range(selected, preferred) {
+            (change.inserted, narrow)
+        } else if same_range(selected, full) {
+            (replacement, wanted_text(full, replacement)?)
+        } else {
+            return None;
+        };
+        requested = Some(selected);
         confirm_edit(&mut snapshot, &original, Some(selected))?;
-        write(&original, selected)?;
+        write(&original, selected, inserted)?;
         // Confirm the text that actually reached the editor before moving the caret.
         let (applied, after) = wait_for_edit(&mut snapshot, |text, _| {
             if text == wanted {
@@ -355,23 +421,28 @@ fn replace_suffix(
             }
             let actual: Vec<_> = text.encode_utf16().collect();
             let start = selected.location as usize;
-            let end = collapsed.location as usize;
+            let end = start + inserted.encode_utf16().count();
             actual.len() == units.len()
                 && actual[..start] == units[..start]
-                && matches_typed(&actual[start..end], &units[start..end])
+                && matches_typed(
+                    &actual[full.location as usize..collapsed.location as usize],
+                    &units[full.location as usize..collapsed.location as usize],
+                )
                 && actual[end..] == units[end..]
         })
         .ok()?;
-        if !same_range(after, collapsed) {
-            select(collapsed)?;
+        if same_range(after, collapsed) {
+            return Some(());
         }
+        select(collapsed, collapsed)?;
         confirm_edit(&mut snapshot, &applied, Some(collapsed))
     })();
-    if result.is_none() {
+    if let Some(selected) = requested.filter(|range| result.is_none() && !same_range(*range, caret))
+    {
         // Restore only an unchanged document and our own temporary selection.
         if snapshot().is_some_and(|(value, range)| value == original && same_range(range, selected))
         {
-            let _ = select(caret);
+            let _ = select(caret, caret);
         }
     }
     result
@@ -455,15 +526,19 @@ pub(super) fn replace_expected_suffix(
             Some(T3_BUNDLE_ID | "net.whatsapp.WhatsApp")
         ) || exposes_dom_attributes(focus));
     let native_text = !composer_keys && native_range && settable(&text_attribute);
-    let replacement_value = CFString::new(replacement);
-    let events = if native_text {
+    if replacement.is_empty() && !native_text {
+        return None;
+    }
+    let change = SuffixChange::between(expected, replacement);
+    let planned_text = if native_range {
+        change.inserted
+    } else {
+        replacement
+    };
+    let prepared = if native_text {
         Vec::new()
     } else {
-        // A literal insertion can replace a verified selection without sending Delete.
-        if replacement.is_empty() {
-            return None;
-        }
-        text_events(replacement, composer_keys)?
+        text_events(planned_text, composer_keys)?
     };
     let snapshot = || text_snapshot(engine, focus, generation);
     let arrow = |right, shift| {
@@ -533,22 +608,24 @@ pub(super) fn replace_expected_suffix(
         expected,
         replacement,
         snapshot,
-        |range| {
+        |preferred, full| {
             select_range(
                 &mut native_range,
-                || set_native_range(range),
-                || select_with_keys(range),
-            )
+                || set_native_range(preferred),
+                || select_with_keys(full),
+            )?;
+            Some(if native_range { preferred } else { full })
         },
-        |original, range| {
+        |original, range, inserted| {
             // Some controls expose only a value and selection range. Use selected
             // text as an additional check when the control supplies it.
             if let Some(selected) = ax_attribute(focus, "AXSelectedText") {
                 let selected = selected.downcast::<CFString>()?;
+                let units: Vec<_> = original.encode_utf16().collect();
                 if selected.char_len() != range.length
                     || !matches_typed(
                         &selected.to_string().encode_utf16().collect::<Vec<_>>(),
-                        &expected.encode_utf16().collect::<Vec<_>>(),
+                        &units[range.location as usize..(range.location + range.length) as usize],
                     )
                 {
                     return None;
@@ -561,7 +638,8 @@ pub(super) fn replace_expected_suffix(
             {
                 return None;
             }
-            let events = if native_text {
+            if native_text {
+                let replacement_value = CFString::new(inserted);
                 let status = unsafe {
                     AXUIElementSetAttributeValue(
                         focus.0,
@@ -569,21 +647,26 @@ pub(super) fn replace_expected_suffix(
                         replacement_value.as_CFTypeRef(),
                     )
                 };
-                match status {
-                    AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED
-                        if !replacement.is_empty() =>
-                    {
-                        let fallback = text_events(replacement, false)?;
-                        let (value, selection) = snapshot()?;
-                        if value != original || !same_range(selection, range) {
-                            return None;
-                        }
-                        fallback
-                    }
-                    status => return ax_write_may_have_applied(status),
+                if inserted.is_empty()
+                    || !matches!(
+                        status,
+                        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED
+                    )
+                {
+                    return ax_write_may_have_applied(status);
                 }
+            }
+            let events = if !native_text && inserted == planned_text {
+                prepared
             } else {
-                events
+                // A native setter explicitly refused. Prepare the literal fallback
+                // for the range actually selected, then revalidate before posting.
+                let fallback = text_events(inserted, composer_keys)?;
+                let (value, selection) = snapshot()?;
+                if value != original || !same_range(selection, range) {
+                    return None;
+                }
+                fallback
             };
             post_key_pairs(
                 &events,
@@ -875,11 +958,11 @@ mod suffix_edit_tests {
                     Ok(control.borrow().clone())
                 })
             },
-            |range| {
+            |range, _| {
                 control.borrow_mut().1 = range;
-                Some(())
+                Some(range)
             },
-            |_, _| {
+            |_, _, _| {
                 writes.set(writes.get() + 1);
                 control.borrow_mut().0 = "receive ".to_owned();
                 timeout.set(true);
@@ -927,15 +1010,15 @@ mod suffix_edit_tests {
                 }
                 Some(control.borrow().clone())
             },
-            |range| {
+            |range, _| {
                 control.borrow_mut().1 = range;
-                Some(())
+                Some(range)
             },
-            |_, range| {
-                control
-                    .borrow_mut()
-                    .0
-                    .replace_range(range.location as usize.., "שלום ");
+            |_, range, inserted| {
+                control.borrow_mut().0.replace_range(
+                    range.location as usize..(range.location + range.length) as usize,
+                    inserted,
+                );
                 Some(())
             },
         )
@@ -961,13 +1044,20 @@ mod suffix_edit_tests {
                 expected,
                 replacement,
                 || Some(control.borrow().clone()),
-                |range| {
+                |range, _| {
                     control.borrow_mut().1 = range;
-                    Some(())
+                    Some(range)
                 },
-                |_, range| {
-                    assert_eq!(range.location, 3);
-                    assert_eq!(range.length, expected.encode_utf16().count() as isize);
+                |_, range, inserted| {
+                    assert_eq!(range.location, 9);
+                    assert_eq!(
+                        (range.length, inserted),
+                        if expected == "shouldve " {
+                            (0, "'")
+                        } else {
+                            (2, "v")
+                        }
+                    );
                     control.borrow_mut().0 = format!("{prefix}{displayed}tail");
                     Some(())
                 },
@@ -1022,13 +1112,13 @@ mod suffix_edit_tests {
                     }
                     Some(control.borrow().clone())
                 },
-                |range| {
+                |range, _| {
                     control.borrow_mut().1 = range;
-                    Some(())
+                    Some(range)
                 },
-                |_, range| {
-                    assert_eq!((range.location, range.length), (3, 10));
-                    control.borrow_mut().0 = "🙂 receive ne|".into();
+                |_, range, inserted| {
+                    assert_eq!((range.location, range.length, inserted), (6, 2, "ei"));
+                    control.borrow_mut().0 = "🙂 receive\u{a0}ne|".into();
                     Some(())
                 },
             )
@@ -1057,8 +1147,8 @@ mod suffix_edit_tests {
                     },
                 ))
             },
-            |_| panic!("selected a different occurrence"),
-            |_, _| panic!("changed a different occurrence"),
+            |_, _| panic!("selected a different occurrence"),
+            |_, _, _| panic!("changed a different occurrence"),
         )
         .is_none());
     }
@@ -1077,12 +1167,12 @@ mod suffix_edit_tests {
             "recieve ",
             "receive ",
             || Some(control.borrow().clone()),
-            |range| {
+            |range, _| {
                 control.borrow_mut().1 = range;
-                Some(())
+                Some(range)
             },
-            |_, range| {
-                assert_eq!((range.location, range.length), (7, 8));
+            |_, range, inserted| {
+                assert_eq!((range.location, range.length, inserted), (10, 2, "ei"));
                 control.borrow_mut().0 = "🙂 abc receive\u{a0}tail".into();
                 Some(())
             },
@@ -1307,17 +1397,17 @@ mod suffix_edit_tests {
                 expected,
                 replacement,
                 || Some(control.borrow().clone()),
-                |range| {
+                |range, _| {
                     control.borrow_mut().1 = range;
-                    Some(())
+                    Some(range)
                 },
-                |_, range| {
+                |_, range, inserted| {
                     let mut control = control.borrow_mut();
                     assert!(same_range(control.1, range));
                     let mut units: Vec<_> = control.0.encode_utf16().collect();
                     units.splice(
                         range.location as usize..(range.location + range.length) as usize,
-                        replacement.encode_utf16(),
+                        inserted.encode_utf16(),
                     );
                     control.0 = String::from_utf16(&units).unwrap();
                     Some(())
@@ -1333,6 +1423,55 @@ mod suffix_edit_tests {
                     length: 0,
                 }
             ));
+        }
+    }
+
+    #[test]
+    fn continuous_typing_and_undo_keep_the_following_word_and_caret() {
+        let caret = CFRange {
+            location: 15,
+            length: 0,
+        };
+        for writable_range in [true, false] {
+            let control = RefCell::new(("🙂 recieve the!|".to_owned(), caret));
+            for (expected, replacement, changed) in [
+                ("recieve the!", "receive the!", "ei"),
+                ("receive the!", "recieve the!", "ie"),
+            ] {
+                replace_suffix(
+                    expected,
+                    replacement,
+                    || Some(control.borrow().clone()),
+                    |narrow, full| {
+                        let range = if writable_range { narrow } else { full };
+                        control.borrow_mut().1 = range;
+                        Some(range)
+                    },
+                    |original, range, inserted| {
+                        let mut units: Vec<_> = original.encode_utf16().collect();
+                        let start = range.location as usize;
+                        let end = start + range.length as usize;
+                        if writable_range {
+                            assert_eq!((start, end, inserted), (6, 8, changed));
+                        } else {
+                            assert_eq!((start, end, inserted), (3, 15, replacement));
+                        }
+                        units.splice(start..end, inserted.encode_utf16());
+                        *control.borrow_mut() = (
+                            String::from_utf16(&units).unwrap(),
+                            CFRange {
+                                location: range.location + inserted.encode_utf16().count() as isize,
+                                length: 0,
+                            },
+                        );
+                        Some(())
+                    },
+                )
+                .unwrap();
+                let (value, restored) = &*control.borrow();
+                assert_eq!(value, &format!("🙂 {replacement}|"));
+                assert!(same_range(*restored, caret));
+            }
         }
     }
 
@@ -1357,8 +1496,8 @@ mod suffix_edit_tests {
                     },
                 ))
             },
-            |_| panic!("stale snapshot changed selection"),
-            |_, _| panic!("stale snapshot wrote text"),
+            |_, _| panic!("stale snapshot changed selection"),
+            |_, _, _| panic!("stale snapshot wrote text"),
         )
         .is_none());
         for (expected, replacement) in [
@@ -1375,8 +1514,8 @@ mod suffix_edit_tests {
                         length: 0
                     }
                 )),
-                |_| panic!("invalid edit changed selection"),
-                |_, _| panic!("invalid edit wrote text"),
+                |_, _| panic!("invalid edit changed selection"),
+                |_, _, _| panic!("invalid edit wrote text"),
             )
             .is_none());
         }
@@ -1408,13 +1547,13 @@ mod suffix_edit_tests {
                 "akuo ",
                 "שלום ",
                 || Some(control.borrow().clone()),
-                |_| {
+                |range, _| {
                     if let Some(range) = wrong_range {
                         control.borrow_mut().1 = range;
                     }
-                    ax_write_may_have_applied(AX_ERROR_CANNOT_COMPLETE)
+                    ax_write_may_have_applied(AX_ERROR_CANNOT_COMPLETE).map(|_| range)
                 },
-                |_, _| {
+                |_, _, _| {
                     writes.set(writes.get() + 1);
                     Some(())
                 },
@@ -1445,12 +1584,12 @@ mod suffix_edit_tests {
                 "recieve ",
                 "receive ",
                 || Some(control.borrow().clone()),
-                |range| {
+                |range, _| {
                     selections.borrow_mut().push(range);
                     control.borrow_mut().1 = range;
-                    Some(())
+                    Some(range)
                 },
-                |_, _| {
+                |_, _, _| {
                     writes.set(writes.get() + 1);
                     control.borrow_mut().0 = after.to_owned();
                     success.then_some(())
@@ -1491,7 +1630,7 @@ mod suffix_edit_tests {
                 }
                 Some(control.borrow().clone())
             },
-            |range| {
+            |range, _| {
                 assert!(!pending.get(), "caret moved before write landed");
                 select_range(
                     &mut native,
@@ -1501,8 +1640,9 @@ mod suffix_edit_tests {
                     },
                     || panic!("timed-out selection was already applied"),
                 )
+                .map(|_| range)
             },
-            |_, _| {
+            |_, _, _| {
                 pending.set(true);
                 ax_write_may_have_applied(AX_ERROR_CANNOT_COMPLETE)
             },
@@ -1534,12 +1674,12 @@ mod suffix_edit_tests {
                     length: 0
                 }
             )),
-            |_| {
+            |range, _| {
                 selections.set(selections.get() + 1);
                 valid.set(false);
-                Some(())
+                Some(range)
             },
-            |_, _| {
+            |_, _, _| {
                 writes.set(writes.get() + 1);
                 Some(())
             },

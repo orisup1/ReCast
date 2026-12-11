@@ -1015,6 +1015,10 @@ impl<'a> Search<'a> {
         // Cheap gates first: the whole point of scanning the list is that almost
         // every entry is thrown out before the matrix is touched.
         let cb = cand.as_bytes();
+        let len_gap = cb.len().abs_diff(self.typed.len()) as u32 * COST_DOUBLE;
+        if len_gap > self.budget {
+            return;
+        }
         if if self.manual {
             self.manual_offers.contains(cand)
         } else {
@@ -1049,7 +1053,6 @@ impl<'a> Search<'a> {
                 )
             })
         };
-        let len_gap = cb.len().abs_diff(self.typed.len()) as u32 * COST_DOUBLE;
         if len_gap > budget || bag_bound(&self.typed_letters, cb) > budget {
             return;
         }
@@ -1165,38 +1168,34 @@ impl<'a> Search<'a> {
             }
             for second in b'a'..=b'z' {
                 let prefix = [first, second];
-                if self.dp.align(self.typed, &prefix, budget, true).is_none() {
-                    continue;
-                }
                 let prefix_text = std::str::from_utf8(&prefix).expect("ASCII opening");
-                let mut thirds = 0u32;
+                let mut pair_reachable = None;
+                let mut third_reachable = [None; 26];
                 en_freq.for_each_with_prefix(prefix_text, |cand, rank| {
-                    if rank <= max_rank {
-                        if let Some(&third) =
-                            cand.as_bytes().get(2).filter(|b| b.is_ascii_lowercase())
-                        {
-                            thirds |= 1 << (third - b'a');
-                        }
+                    let bytes = cand.as_bytes();
+                    let Some(&third) = bytes.get(2).filter(|b| b.is_ascii_lowercase()) else {
+                        return;
+                    };
+                    if rank > max_rank
+                        || bytes.starts_with(&[self.typed[1], self.typed[0]])
+                        || covered.iter().any(|to| bytes.starts_with(to))
+                        || bytes.len().abs_diff(self.typed.len()) as u32 * COST_DOUBLE > budget
+                        || bag_bound(&self.typed_letters, bytes) > budget
+                    {
+                        return;
+                    }
+                    // Check each opening only when a viable word uses it. The
+                    // sorted run already visits candidates in third-letter order.
+                    if *pair_reachable.get_or_insert_with(|| {
+                        self.dp.align(self.typed, &prefix, budget, true).is_some()
+                    }) && *third_reachable[(third - b'a') as usize].get_or_insert_with(|| {
+                        self.dp
+                            .align(self.typed, &bytes[..3], budget, true)
+                            .is_some()
+                    }) {
+                        self.consider(cand, rank, en_dict);
                     }
                 });
-                for third in b'a'..=b'z' {
-                    if thirds & (1 << (third - b'a')) == 0 {
-                        continue;
-                    }
-                    let prefix = [first, second, third];
-                    if self.dp.align(self.typed, &prefix, budget, true).is_none() {
-                        continue;
-                    }
-                    let prefix = std::str::from_utf8(&prefix).expect("ASCII opening");
-                    en_freq.for_each_with_prefix(prefix, |cand, rank| {
-                        if rank <= max_rank
-                            && !cand.as_bytes().starts_with(&[self.typed[1], self.typed[0]])
-                            && !covered.iter().any(|to| cand.as_bytes().starts_with(to))
-                        {
-                            self.consider(cand, rank, en_dict);
-                        }
-                    });
-                }
             }
         }
     }

@@ -144,6 +144,21 @@ pub struct Cycle<P: Platform> {
 }
 
 impl<P: Platform> LastAction<P> {
+    pub(super) fn from_finished_tail(
+        tail: &[Typed<P::Key>],
+        layout: Option<Language>,
+    ) -> Option<Self> {
+        let layout = layout?;
+        let end = tail.iter().position(|typed| P::is_terminator(typed.key))?;
+        let (separator, spaces) = tail[end..].split_first()?;
+        (end > 0 && spaces.len() <= MAX_UNDO_SPACES).then(|| Self::Unchanged {
+            keys: tail[..end].to_vec(),
+            terminator: Some(separator.key),
+            trailing_spaces: spaces.to_vec(),
+            layout: Some(layout),
+        })
+    }
+
     pub(super) fn trailing_spaces_mut(&mut self) -> Option<&mut Vec<Typed<P::Key>>> {
         match self {
             Self::Fixed(fix) => Some(&mut fix.trailing_spaces),
@@ -208,6 +223,12 @@ pub(super) struct PendingLearning {
     pub(super) manual_pair: Option<(String, String)>,
 }
 
+/// The user can edit a correction back in place or request alternatives after undo.
+pub(super) enum SpellingEdit<K> {
+    Corrected(Language, Vec<Typed<K>>),
+    Restored(Language),
+}
+
 /// A tracked word before the user edits it with Backspace.
 pub(super) struct Retype {
     pub(super) original: String,
@@ -216,6 +237,11 @@ pub(super) struct Retype {
 }
 
 impl<P: Platform> LastFix<P> {
+    /// Same-layout automatic spelling stores the complete original word.
+    pub(super) fn is_automatic_spelling(&self) -> bool {
+        self.rule == Some("spelling") && self.restore_layout == self.visible_layout
+    }
+
     pub(super) fn retain_active_layout(&mut self, layout: Language) {
         self.layout = None;
         self.visible_layout = layout;
@@ -279,6 +305,7 @@ pub struct AppState<P: Platform> {
     pub(super) text_presses: u64,
     pub(super) pending_learning: Option<PendingLearning>,
     pub(super) retype: Option<Retype>,
+    pub(super) spelling_edit: Option<SpellingEdit<P::Key>>,
     pub(super) phrase: crate::complete::PhraseContext,
     pub(super) completion_use: Option<bool>,
     /// What language the last few finished words were in — the context every
@@ -341,6 +368,7 @@ impl<P: Platform> AppState<P> {
             text_presses: 0,
             pending_learning: None,
             retype: None,
+            spelling_edit: None,
             phrase: crate::complete::PhraseContext::default(),
             completion_use: None,
             history: History::default(),
@@ -503,6 +531,7 @@ impl<P: Platform> AppState<P> {
         self.forget_gestures();
         self.pending_learning = None;
         self.retype = None;
+        self.spelling_edit = None;
         self.deletion_tail = None;
         self.preserved_word_tail = None;
         self.tracked_text.clear();

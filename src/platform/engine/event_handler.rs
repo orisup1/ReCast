@@ -1,7 +1,7 @@
 //! Physical input capture, held-key tracking, and focus validation.
 
 use super::gesture_detector::{shortcut_matches, within_window};
-use super::word_buffer::{MAX_SUGGESTION_REQUESTS, MAX_UNDO_SPACES};
+use super::word_buffer::{SpellingEdit, MAX_SUGGESTION_REQUESTS, MAX_UNDO_SPACES};
 use super::{AppState, Engine, LastAction, Platform, Typed, TAP_MAX};
 use crate::types::Language;
 #[cfg(target_os = "linux")]
@@ -56,6 +56,7 @@ impl<P: Platform> Engine<P> {
         if st.focus != focus {
             // Foreground targets can have different layouts without a hotkey.
             crate::layout::invalidate();
+            st.spelling_edit = None;
             st.phrase.clear();
             st.retype = None;
         }
@@ -412,7 +413,9 @@ impl<P: Platform> Engine<P> {
                 || key == P::BACKSPACE
                 || preserve_spaces
                 || (st.pending_learning.is_some() && !is_modifier_key)
-                || (P::is_terminator(key) && !st.keys.is_empty())
+                || (P::is_terminator(key)
+                    && (!st.keys.is_empty()
+                        || matches!(st.spelling_edit, Some(SpellingEdit::Restored(_)))))
                 || (is_text && st.keys.is_empty()));
         let focus = if needs_focus {
             let Some((next, focus)) = self.refresh_focus(st) else {
@@ -536,6 +539,7 @@ impl<P: Platform> Engine<P> {
         } else if is_text {
             let new_focus = st.focus.is_some() && focus.is_some() && st.focus != focus;
             if (st.keys.is_empty() || new_focus) && !st.captures_replacement() {
+                st.spelling_edit = None;
                 if st
                     .deletion_tail
                     .as_ref()
@@ -598,6 +602,7 @@ impl<P: Platform> Engine<P> {
             }
             if !st.captures_replacement() && st.keys.is_empty() {
                 // The word buffer gave up on an overlong token.
+                st.spelling_edit = None;
                 st.deletion_tail = None;
                 st.retype = None;
                 st.no_fix = true;

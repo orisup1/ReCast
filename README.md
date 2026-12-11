@@ -332,8 +332,13 @@ apply to both gestures.
 Extra spaces preserve undo. Supported native controls also preserve undo across
 a bounded typed suffix, as described above. Enter or cursor movement ends the undo
 opportunity. Undo restores the original text and, when changed, the previous layout.
-One undo suppresses that word
-for the session. Repeated undos never create persistent word exceptions.
+After an automatic spelling fix, you can also use Backspace to edit the word.
+If you restore the original spelling in place before starting the next word,
+ReCast keeps it for that occurrence. Fully erasing and retyping a word starts a
+fresh check. If you use the undo shortcut after Space, you can request spelling
+alternatives immediately, with your trailing spaces preserved.
+
+One undo suppresses that word for the session. Repeated undos never create persistent word exceptions.
 Use **Ignore this word** to save an explicit exception. Existing legacy exceptions
 remain editable in Word rules; allowing a word again clears its saved exception.
 On macOS, an undo gesture completed while a correction is landing waits for that

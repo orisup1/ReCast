@@ -2,7 +2,8 @@
 
 use super::injection::{Commit, RetryContext};
 use super::word_buffer::{
-    hebrew_char, non_empty, Retype, MAX_SUGGESTION_REQUESTS, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX,
+    hebrew_char, non_empty, Retype, SpellingEdit, MAX_SUGGESTION_REQUESTS, MAX_UNDO_SPACES,
+    MAX_UNDO_SUFFIX,
 };
 use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Plan, Platform, Typed,
@@ -20,9 +21,7 @@ pub(super) struct WordCheck<P: Platform> {
     key: P::Key,
     shift: bool,
     focus: Option<Arc<P::Focus>>,
-    run: crate::dictionary::Run,
     mode: crate::config::AppMode,
-    phrase: crate::complete::PhraseContext,
     layout: Option<Language>,
     generation: u64,
     presses: u64,
@@ -91,9 +90,7 @@ impl<P: Platform> AppState<P> {
                     key: typed.key,
                     shift: typed.shift,
                     focus: focus.clone(),
-                    run: self.history.run(),
                     mode: self.mode,
-                    phrase: self.phrase.clone(),
                     layout,
                     generation: self.generation,
                     presses: self.press_revision.wrapping_sub(following as u64),
@@ -211,7 +208,9 @@ impl<P: Platform> Engine<P> {
             if P::is_line_break(key) {
                 st.invalidate_text();
                 st.no_fix = false;
-            } else if st.last_action.is_some() {
+            } else if st.last_action.is_some()
+                || matches!(st.spelling_edit, Some(SpellingEdit::Restored(_)))
+            {
                 if st.focus != focus || !P::input_allowed() {
                     st.invalidate_text();
                     st.no_fix = false;
@@ -315,7 +314,10 @@ impl<P: Platform> Engine<P> {
         let mut tail = st.keys.to_vec();
         tail.push(Typed { key, shift });
         st.deletion_tail = Some(tail);
-        if st.mode == crate::config::AppMode::ManualOnly {
+        let restored = matches!(st.spelling_edit.take(), Some(SpellingEdit::Corrected(lang, original))
+            if Some(lang) == layout && original == *st.keys);
+        if restored || st.mode == crate::config::AppMode::ManualOnly {
+            st.retype = None;
             st.last_action = Some(LastAction::Unchanged {
                 keys: st.keys.to_vec(),
                 terminator: Some(key),
@@ -347,9 +349,7 @@ impl<P: Platform> Engine<P> {
             key,
             shift,
             focus: focus.map(Arc::new),
-            run: st.history.run(),
             mode: st.mode,
-            phrase: st.phrase.clone(),
             layout,
             generation: st.generation,
             presses: st.press_revision,
@@ -387,7 +387,7 @@ impl<P: Platform> Engine<P> {
                 st.word_check_worker = false;
                 return;
             }
-            let Some(mut check) = st.word_checks.pop_front() else {
+            let Some(check) = st.word_checks.pop_front() else {
                 st.word_check_worker = false;
                 return;
             };
@@ -398,22 +398,25 @@ impl<P: Platform> Engine<P> {
                 continue;
             }
             // Earlier queued words have now supplied the context that fast typing missed.
-            check.run = st.history.run();
-            check.phrase = st.phrase.clone();
+            let run = st.history.run();
+            let phrase = st.phrase.clone();
             drop(st);
-            engine.check_word(check);
+            engine.check_word(check, run, &phrase);
         });
     }
 
-    fn check_word(self: &Arc<Self>, check: WordCheck<P>) {
+    fn check_word(
+        self: &Arc<Self>,
+        check: WordCheck<P>,
+        run: crate::dictionary::Run,
+        phrase: &crate::complete::PhraseContext,
+    ) {
         let WordCheck {
             keys,
             key,
             shift,
             focus,
-            run,
             mode,
-            phrase,
             layout,
             generation,
             presses,
@@ -433,7 +436,7 @@ impl<P: Platform> Engine<P> {
             self.he_dict,
             layout,
             mode == crate::config::AppMode::LayoutOnly,
-            Some(&phrase),
+            Some(phrase),
             |_| crate::layout::LayoutSwitch::Switched,
         );
         let Some(mut st) =
@@ -485,17 +488,7 @@ impl<P: Platform> Engine<P> {
             let Some(checked_start) = start.checked_sub(keys.len() + 1) else {
                 return fallback(st);
             };
-            let checked: Vec<_> = st
-                .tracked_text
-                .iter()
-                .skip(checked_start)
-                .take(keys.len())
-                .collect();
-            if checked
-                .iter()
-                .zip(&keys)
-                .any(|(a, b)| a.key != b.key || a.shift != b.shift)
-            {
+            if !st.tracked_text.range(checked_start..start - 1).eq(&keys) {
                 return fallback(st);
             }
             let Some(terminator) = st.tracked_text.get(checked_start + keys.len()) else {
@@ -507,19 +500,18 @@ impl<P: Platform> Engine<P> {
             let following: Vec<_> = st.tracked_text.iter().skip(start).copied().collect();
             // A finished word inside the following text needs its own check
             // after this one; spaces-only and unfinished-word tails do not.
-            let preserved = following.iter().enumerate().any(|(index, typed)| {
-                !P::is_terminator(typed.key)
-                    && following[index + 1..]
-                        .iter()
-                        .any(|next| P::is_terminator(next.key))
-            });
+            let preserved = following
+                .iter()
+                .skip_while(|typed| P::is_terminator(typed.key))
+                .any(|typed| P::is_terminator(typed.key));
             Some((following, preserved))
         };
-        let current = |st: &AppState<P>| {
-            st.generation == generation && following_of(st).is_some() && !st.is_replacing
-        };
-        if !current(&st) {
-            if st.is_replacing && st.generation == generation {
+        if st.generation != generation {
+            return;
+        }
+        let following = following_of(&st);
+        if st.is_replacing || following.is_none() {
+            if st.is_replacing {
                 // An earlier correction may preserve several queued words verbatim.
                 // Defer checks whose captured text or reconstructed tail still matches.
                 let preserved = st.preserved_word_tail.as_ref().map(|tail| {
@@ -533,15 +525,13 @@ impl<P: Platform> Engine<P> {
                             .zip(&keys)
                             .all(|(a, b)| a.key == b.key && a.shift == b.shift)
                 });
-                if preserved == Some(true) || following_of(&st).is_some() {
+                if preserved == Some(true) || following.is_some() {
                     st.word_checks.push_front(WordCheck {
                         keys,
                         key,
                         shift,
                         focus,
-                        run,
                         mode,
-                        phrase,
                         layout,
                         generation,
                         presses,
@@ -563,11 +553,15 @@ impl<P: Platform> Engine<P> {
         else {
             return;
         };
-        if !current(&st)
+        if st.generation != generation
+            || st.is_replacing
             || st.revision.wrapping_sub(revision) != st.press_revision.wrapping_sub(focus_presses)
         {
             return;
         }
+        let Some((following, preserved_word)) = following_of(&st) else {
+            return;
+        };
         if current_mode != Some(mode) {
             st.invalidate_text();
             return;
@@ -576,7 +570,6 @@ impl<P: Platform> Engine<P> {
             || current_focus.as_ref() != focus.as_deref()
             || st.mode != mode
             || current_layout != layout
-            || st.is_replacing
             || !self.control.is_enabled()
         {
             return;
@@ -591,9 +584,6 @@ impl<P: Platform> Engine<P> {
         }
 
         let keep = st.keys.to_vec();
-        let Some((following, preserved_word)) = following_of(&st) else {
-            return;
-        };
         let leading_spaces = following
             .iter()
             .take_while(|typed| P::is_terminator(typed.key) && !P::is_line_break(typed.key))
@@ -896,7 +886,19 @@ impl<P: Platform> Engine<P> {
                 .map_or(0, |index| index + 1);
             (tail[..end].to_vec(), tail[end..].to_vec(), active_lang)
         } else {
-            let (keys, terminator, spaces, layout) = match &st.last_action {
+            // Undo consumes the action. Only an explicit suggestion may reuse the restored word.
+            let restored = match st.spelling_edit {
+                Some(SpellingEdit::Restored(layout))
+                    if st.last_action.is_none() && !st.no_fix && layout == active_lang =>
+                {
+                    st.deletion_tail
+                        .as_deref()
+                        .and_then(|tail| LastAction::<P>::from_finished_tail(tail, Some(layout)))
+                }
+                _ => None,
+            };
+            let action = st.last_action.as_ref().or(restored.as_ref());
+            let (keys, terminator, spaces, layout) = match action {
                 Some(LastAction::Fixed(fix)) => (
                     &fix.visible,
                     fix.terminator,
@@ -1478,6 +1480,20 @@ impl<P: Platform> Engine<P> {
         if appended.is_none() {
             st.last_action = Some(LastAction::Fixed(fix));
             return;
+        }
+        if let Some(space) = fix
+            .terminator
+            .filter(|_| !extended && fix.restore_layout == layout && fix.is_automatic_spelling())
+        {
+            // The original word and its spaces remain editable after Undo.
+            restore.resize(
+                restore.len() + suffix_chars,
+                Typed {
+                    key: space,
+                    shift: false,
+                },
+            );
+            st.preserved_word_tail = Some(restore);
         }
         let different_layout = fix.restore_layout != fix.layout.unwrap_or(layout);
         let keep = if extended

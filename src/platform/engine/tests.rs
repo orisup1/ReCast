@@ -3904,6 +3904,104 @@ fn explicit_feedback_requires_acceptance_and_trusted_focus() {
 }
 
 #[test]
+fn rejecting_spelling_fits_ordinary_editing() {
+    const CHILD: &str = "RECAST_REEDIT_SPELLING_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::engine::tests::rejecting_spelling_fits_ordinary_editing",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    for (layout, original, fixed) in [(0, "recieve", "receive"), (1, "תודדה", "תודה")] {
+        SIMULATED_LAYOUT.store(layout, Ordering::SeqCst);
+        let physical = |text: &str| {
+            if layout == 1 {
+                crate::keymap::convert_selection(text)
+            } else {
+                text.to_owned()
+            }
+        };
+        for personal in [false, true] {
+            crate::config::Config::update_live(|cfg| cfg.personal_enabled = personal);
+            let s = Session::new();
+            s.type_text(&physical(&format!("{original} ")));
+            s.pending();
+            s.finish();
+            s.type_text(" ");
+            assert_eq!(s.text(), format!("{fixed}  "));
+            let shared = original
+                .chars()
+                .zip(fixed.chars())
+                .take_while(|(a, b)| a == b)
+                .count();
+            for _ in shared..fixed.chars().count() + 2 {
+                s.backspace();
+            }
+            let rest: String = original.chars().skip(shared).collect();
+            s.type_text(&physical(&format!("{rest} ")));
+            assert!(
+                !s.engine.lock().is_replacing,
+                "reapplied rejected spelling for {original}"
+            );
+            assert_eq!(s.text(), format!("{original} "));
+            s.type_text(&physical(&format!("{original} ")));
+            s.pending();
+            s.finish();
+            assert_eq!(s.text(), format!("{original} {fixed} "));
+        }
+
+        let s = Session::new();
+        s.type_text(&physical(&format!("{original} ")));
+        s.pending();
+        s.finish();
+        s.type_text(" ");
+        s.undo();
+        s.pending();
+        s.type_text(" ");
+        s.finish();
+        s.type_text(" ");
+        assert_eq!(s.text(), format!("{original}    "));
+        s.undo();
+        assert!(!s.engine.lock().is_replacing);
+        s.tap(Simulated::SHIFT_LEFT);
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), format!("{fixed}    "));
+        crate::complete::unlist(original);
+    }
+
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    for (edit, fixed, new_field) in [("keyboad", "keyboard", false), ("recieve", "receive", true)] {
+        let s = Session::new();
+        s.type_text("recieve ");
+        s.pending();
+        s.finish();
+        for _ in "receive ".chars() {
+            s.backspace();
+        }
+        if new_field {
+            s.engine.mouse_click();
+        }
+        s.type_text(&format!("{edit} "));
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), format!("{fixed} "));
+    }
+}
+
+#[test]
 fn ordinary_backspace_repairs_teach_repeated_typos() {
     const CHILD: &str = "RECAST_RETYPE_LEARNING_CHILD";
     if std::env::var_os(CHILD).is_none() {
