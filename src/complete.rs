@@ -29,7 +29,7 @@
 //! has taken back, which nothing may correct again until restart.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::config::Config;
 use crate::dictionary::{Dict, Freq};
@@ -57,7 +57,10 @@ const RARE_SUFFIX_MAX: usize = 8;
 #[derive(Clone, Default)]
 pub(crate) struct PhraseContext {
     history: crate::intent::Context,
-    pairs: HashMap<(String, String), u16>,
+    // Search workers share a snapshot. Index each word separately so a
+    // candidate lookup can borrow both strings without allocating a tuple.
+    pairs: Arc<HashMap<String, HashMap<String, u16>>>,
+    pair_count: usize,
 }
 
 impl PhraseContext {
@@ -75,7 +78,7 @@ impl PhraseContext {
 
     pub(crate) fn clear(&mut self) {
         self.history.clear();
-        self.pairs.clear();
+        self.forget_learning();
     }
 
     #[cfg(test)]
@@ -84,12 +87,15 @@ impl PhraseContext {
     }
 
     pub(crate) fn forget_learning(&mut self) {
-        self.pairs.clear();
+        if self.pair_count != 0 {
+            self.pairs = Arc::default();
+            self.pair_count = 0;
+        }
     }
 
     pub(crate) fn observe(&mut self, word: &str, learn: bool) {
         if !learn {
-            self.pairs.clear();
+            self.forget_learning();
         }
         let word = word.to_lowercase();
         if word.is_empty()
@@ -100,33 +106,37 @@ impl PhraseContext {
             self.history.clear();
             return;
         }
-        if let Some(previous) = self.previous_word().filter(|_| learn) {
-            let pair = (previous.to_owned(), word.clone());
-            if self.pairs.len() < 256 || self.pairs.contains_key(&pair) {
-                let count = self.pairs.entry(pair).or_default();
+        if let Some(previous) = self.history.previous_word().filter(|_| learn) {
+            let pairs = Arc::make_mut(&mut self.pairs);
+            if let Some(count) = pairs.get_mut(previous).and_then(|row| row.get_mut(&word)) {
                 *count = count.saturating_add(1);
+            } else if self.pair_count < 256 {
+                pairs
+                    .entry(previous.to_owned())
+                    .or_default()
+                    .insert(word.clone(), 1);
+                self.pair_count += 1;
             }
         }
         self.history.observe(word);
     }
 
     fn previous_word_boost(&self, word: &str) -> f64 {
-        let count = if self.pairs.is_empty() {
-            0
-        } else {
-            self.previous_word()
-                .and_then(|previous| self.pairs.get(&(previous.to_owned(), word.to_owned())))
-                .copied()
-                .unwrap_or(0)
+        let Some(previous) = self.previous_word() else {
+            return 1.0;
         };
+        let count = self
+            .pairs
+            .get(previous)
+            .and_then(|row| row.get(word))
+            .copied()
+            .unwrap_or(0);
         let personal = if count < 2 {
             1.0
         } else {
             1.0 + f64::from(count.min(4)) / 2.0
         };
-        let bundled = self
-            .previous_word()
-            .map_or(1.0, |previous| phrase_boost(previous, word));
+        let bundled = phrase_boost(previous, word);
         personal.max(bundled)
     }
 
@@ -2426,7 +2436,27 @@ mod tests {
                 context.retain(&format!("word{a}{b}"));
             }
         }
-        assert_eq!(context.pairs.len(), 256);
+        assert_eq!(context.pair_count, 256);
+        assert_eq!(context.pairs.values().map(HashMap::len).sum::<usize>(), 256);
+        assert_eq!(context.pairs["my"]["keyboard"], u16::MAX);
+    }
+
+    #[test]
+    fn phrase_snapshots_keep_their_own_evidence_across_learning_and_reset() {
+        let mut context = PhraseContext::default();
+        for word in ["my", "keyboards", "my"] {
+            context.retain(word);
+        }
+        let snapshot = context.clone();
+        assert!(Arc::ptr_eq(&snapshot.pairs, &context.pairs));
+        context.retain("keyboards");
+        context.retain("my");
+        assert_eq!(snapshot.pairs["my"]["keyboards"], 1);
+        assert_eq!(context.pairs["my"]["keyboards"], 2);
+        context.forget_learning();
+        assert_eq!(context.pair_count, 0);
+        assert!(context.pairs.is_empty());
+        assert_eq!(snapshot.pair_count, 2);
     }
 
     #[test]

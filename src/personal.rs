@@ -74,9 +74,7 @@ pub(crate) enum UseEvent {
 fn usefulness() -> &'static Mutex<[u64; 7]> {
     static COUNTS: OnceLock<Mutex<[u64; 7]>> = OnceLock::new();
     COUNTS.get_or_init(|| {
-        let text = personal_path(USEFULNESS_FILE)
-            .and_then(|path| crate::settings::read_user_text(&path).ok())
-            .unwrap_or_default();
+        let text = read_personal(USEFULNESS_FILE);
         Mutex::new(parse_usefulness(&text))
     })
 }
@@ -157,9 +155,7 @@ fn increment(count: &mut u64) {
 fn rule_stats() -> &'static Mutex<[[u64; 2]; RULES.len()]> {
     static STATS: OnceLock<Mutex<[[u64; 2]; RULES.len()]>> = OnceLock::new();
     STATS.get_or_init(|| {
-        let saved = personal_path(RULE_STATS_FILE)
-            .and_then(|path| crate::settings::read_user_text(&path).ok())
-            .unwrap_or_default();
+        let saved = read_personal(RULE_STATS_FILE);
         Mutex::new(parse_rule_stats(&saved))
     })
 }
@@ -225,9 +221,7 @@ fn flush_rule_stats() -> std::io::Result<()> {
 fn abstain_stats() -> &'static Mutex<[[u64; 2]; ABSTAIN_TAGS.len()]> {
     static STATS: OnceLock<Mutex<[[u64; 2]; ABSTAIN_TAGS.len()]>> = OnceLock::new();
     STATS.get_or_init(|| {
-        let saved = personal_path(ABSTAIN_FILE)
-            .and_then(|path| crate::settings::read_user_text(&path).ok())
-            .unwrap_or_default();
+        let saved = read_personal(ABSTAIN_FILE);
         Mutex::new(parse_abstain_stats(&saved))
     })
 }
@@ -318,14 +312,7 @@ fn personal_freq_map() -> &'static Mutex<HashMap<String, u64>> {
 
 /// Load the personal frequency file, or return empty map.
 fn load_personal_freq() -> HashMap<String, u64> {
-    let Some(path) = personal_path(PERSONAL_FREQ_FILE) else {
-        return HashMap::new();
-    };
-    crate::settings::read_user_text(&path)
-        .ok()
-        .as_deref()
-        .map(parse_freq_file)
-        .unwrap_or_default()
+    parse_freq_file(&read_personal(PERSONAL_FREQ_FILE))
 }
 
 /// Parse `word<TAB>count` lines.
@@ -491,15 +478,15 @@ fn confusions_map() -> &'static Mutex<Confusions> {
 
 /// Load confusions file.
 fn load_confusions() -> Confusions {
-    let Some(path) = personal_path(CONFUSIONS_FILE) else {
-        return HashMap::new();
-    };
-    let Ok(text) = crate::settings::read_user_text(&path) else {
-        return HashMap::new();
-    };
+    let text = read_personal(CONFUSIONS_FILE);
     let map = parse_confusions_file(&text);
     // Save timestamps for legacy entries so their age survives the next restart.
-    if !map.is_empty() {
+    if !map.is_empty()
+        && text.lines().any(|line| {
+            let line = line.trim();
+            !line.starts_with('#') && line.split('\t').count() == 3
+        })
+    {
         CONFUSIONS_DIRTY.store(true, Ordering::Relaxed);
     }
     map
@@ -1015,7 +1002,8 @@ fn clear_dir(dir: &std::path::Path) -> Result<(), String> {
         else {
             continue;
         };
-        let owned_snapshot = !pid.starts_with('0') && pid.bytes().all(|c| c.is_ascii_digit())
+        let owned_snapshot = !pid.starts_with('0')
+            && pid.bytes().all(|c| c.is_ascii_digit())
             && pid.parse::<u32>().is_ok_and(|pid| pid > 0)
             && names
                 .iter()
@@ -1045,13 +1033,56 @@ fn personal_path(name: &str) -> Option<PathBuf> {
     data_dir().map(|dir| dir.join(name))
 }
 
+// Each store loads once. An unreadable file is not an empty store: flushing
+// a fresh map over it would permanently discard the user's previous data.
+static FAILED_LOADS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn read_personal(name: &str) -> String {
+    let Some(path) = personal_path(name) else {
+        return String::new();
+    };
+    match read_private(&path) {
+        Ok(contents) => contents.unwrap_or_default(),
+        Err(error) => {
+            eprintln!(
+                "Cannot read {}: {error}. Saving this file is disabled until restart.",
+                path.display()
+            );
+            crate::types::lock_forgiving(&FAILED_LOADS).push(path);
+            String::new()
+        }
+    }
+}
+
+fn read_private(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    if let Some(dir) = path.parent() {
+        check_personal_directory(dir)?;
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
+        return Err(std::io::Error::other("Personal data file is a symlink"));
+    }
+    crate::settings::read_optional_user_text(path)
+}
+
 // A linked personal directory can point at unrelated files with the same names.
 fn check_personal_directory(path: &std::path::Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::other(
-            "Personal data directory is a symlink",
-        )),
-        Ok(_) => Ok(()),
+        Ok(metadata) => {
+            // Windows junctions can redirect clear_data just like symlinks.
+            #[cfg(windows)]
+            let linked = {
+                use std::os::windows::fs::MetadataExt;
+                metadata.file_attributes() & winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT != 0
+            };
+            #[cfg(not(windows))]
+            let linked = metadata.is_symlink();
+            if linked || !metadata.is_dir() {
+                return Err(std::io::Error::other(
+                    "The personal data path must be a directory, not a link or junction",
+                ));
+            }
+            Ok(())
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
@@ -1069,6 +1100,12 @@ fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
 }
 
 fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if crate::types::lock_forgiving(&FAILED_LOADS)
+        .iter()
+        .any(|failed| failed == path)
+    {
+        return Err(std::io::Error::other("Personal data failed to load"));
+    }
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
     }
@@ -1160,9 +1197,20 @@ mod tests {
             std::fs::write(dir.join(file), format!("\u{feff}{first_row}\r\n")).unwrap();
         }
         assert_eq!(load_confusions()["legacy"]["fixed"].count, 3);
+        assert!(CONFUSIONS_DIRTY.swap(false, Ordering::Relaxed));
+        std::fs::write(dir.join(CONFUSIONS_FILE), "current\tfixed\t3\t123\n").unwrap();
+        assert_eq!(load_confusions()["current"]["fixed"].count, 3);
+        assert!(!CONFUSIONS_DIRTY.load(Ordering::Relaxed));
         assert_eq!(rule_stats().lock().unwrap()[0], [7, 2]);
         assert_eq!(abstain_stats().lock().unwrap()[0], [4, 1]);
         assert_eq!(usefulness().lock().unwrap()[0], 9);
+        // An unreadable store must survive a later flush of the empty fallback.
+        let freq = dir.join(PERSONAL_FREQ_FILE);
+        std::fs::write(&freq, b"word\t4\n\xff").unwrap();
+        assert!(personal_freq_map().lock().unwrap().is_empty());
+        assert!(flush_personal_freq().is_err());
+        assert_eq!(std::fs::read(freq).unwrap(), b"word\t4\n\xff");
+        flush_rule_stats().unwrap();
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
     }
 
@@ -1218,6 +1266,7 @@ mod tests {
 
             std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+            assert!(read_private(&path).is_err());
             assert!(flush().is_err());
             assert!(std::fs::symlink_metadata(&path)
                 .unwrap()
@@ -1596,6 +1645,7 @@ mod tests {
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(target.join(PROFILE_FILE), "unrelated").unwrap();
         symlink(&target, &linked).unwrap();
+        assert!(read_private(&linked.join(PROFILE_FILE)).is_err());
         assert!(write_private(&linked.join(PROFILE_FILE), "new profile").is_err());
         assert!(clear_dir(&linked).is_err());
         assert_eq!(

@@ -286,7 +286,8 @@ mod imp {
             return Err(std::io::Error::other("Incomplete process list. Try again."));
         }
         pids.truncate(filled as usize / std::mem::size_of::<i32>());
-        Ok(pids.into_iter()
+        Ok(pids
+            .into_iter()
             .filter(|&pid| pid > 0)
             .map(|pid| pid as u32)
             .filter(|&pid| pid != me && is_ours(pid))
@@ -319,7 +320,9 @@ mod imp {
     use std::mem::size_of;
     use std::os::windows::ffi::OsStringExt;
     use winapi::shared::minwindef::FALSE;
-    use winapi::shared::winerror::{ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, WAIT_TIMEOUT};
+    use winapi::shared::winerror::{
+        ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, WAIT_TIMEOUT,
+    };
     use winapi::um::errhandlingapi::GetLastError;
     use winapi::um::handleapi::{CloseHandle, INVALID_HANDLE_VALUE};
     use winapi::um::processthreadsapi::{
@@ -408,6 +411,8 @@ mod imp {
             if pid != me && pid != 0 && name == ours && session_of(pid) == Some(mine) {
                 found.push(pid);
             }
+            // Drop allocated strings before the API sets its last-error code.
+            drop(name);
             more = unsafe { Process32NextW(snapshot, &mut entry) };
         }
         // Read the enumeration result before CloseHandle can change it.

@@ -30,14 +30,6 @@ pub(super) fn hide() {
 
 fn caret(focus: &Focus) -> Option<NSRect> {
     use core_foundation::{base::TCFType, string::CFString};
-    extern "C" {
-        fn AXUIElementCopyParameterizedAttributeValue(
-            element: *const c_void,
-            name: *const c_void,
-            parameter: *const c_void,
-            result: *mut *const c_void,
-        ) -> i32;
-    }
     let caret_bounds = || -> Option<NSRect> {
         let selection = selected_range(focus)?;
         let insertion = core_foundation_sys::base::CFRange {

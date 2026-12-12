@@ -3,7 +3,7 @@ use super::*;
 use core_foundation::{base::TCFType, string::CFString};
 use core_foundation_sys::base::CFRange;
 
-const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
+const AX_ERROR_NO_VALUE: i32 = -25212;
 const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
 const AX_ERROR_NOT_IMPLEMENTED: i32 = -25208;
 
@@ -184,6 +184,71 @@ fn confirm_edit(
     .map(|_| ())
 }
 
+// Some editors expose their document only through the range API. Keep
+// offsets absolute and require the complete bounded UTF-16 document.
+fn range_text(focus: &Focus) -> Result<CFString, i32> {
+    use core_foundation::number::CFNumber;
+    let length = read_ax_attribute(focus, "AXNumberOfCharacters")?
+        .downcast::<CFNumber>()
+        .and_then(|n| n.to_i64())
+        .ok_or(AX_ERROR_FAILURE)?;
+    checked_range_text(length, |range| unsafe {
+        let parameter = AXValueCreate(4, (&range as *const CFRange).cast());
+        if parameter.is_null() {
+            return Err(AX_ERROR_FAILURE);
+        }
+        let parameter = core_foundation::base::CFType::wrap_under_create_rule(parameter);
+        let mut value = std::ptr::null();
+        let status = AXUIElementCopyParameterizedAttributeValue(
+            focus.0,
+            CFString::new("AXStringForRange")
+                .as_concrete_TypeRef()
+                .cast(),
+            parameter.as_CFTypeRef(),
+            &mut value,
+        );
+        if status != 0 {
+            return Err(status);
+        }
+        if value.is_null() {
+            return Err(AX_ERROR_FAILURE);
+        }
+        core_foundation::base::CFType::wrap_under_create_rule(value)
+            .downcast::<CFString>()
+            .ok_or(AX_ERROR_FAILURE)
+    })
+}
+
+fn checked_range_text(
+    length: i64,
+    read: impl FnOnce(CFRange) -> Result<CFString, i32>,
+) -> Result<CFString, i32> {
+    if !(0..=engine::MAX_SELECTION_BYTES as i64).contains(&length) {
+        return Err(AX_ERROR_FAILURE);
+    }
+    let text = read(CFRange {
+        location: 0,
+        length: length as isize,
+    })?;
+    if text.char_len() != length as isize {
+        return Err(AX_ERROR_FAILURE);
+    }
+    Ok(text)
+}
+
+#[test]
+fn range_only_editors_require_complete_bounded_utf16_text() {
+    let read = |range: CFRange| {
+        assert_eq!((range.location, range.length), (0, 4));
+        Ok(CFString::new("🙂אב"))
+    };
+    assert_eq!(checked_range_text(4, read).unwrap().to_string(), "🙂אב");
+    assert!(checked_range_text(5, |_| Ok(CFString::new("🙂אב"))).is_err());
+    for length in [-1, engine::MAX_SELECTION_BYTES as i64 + 1] {
+        assert!(checked_range_text(length, |_| panic!("invalid range")).is_err());
+    }
+}
+
 fn text_snapshot(
     engine: &Engine<Mac>,
     focus: &Focus,
@@ -193,13 +258,24 @@ fn text_snapshot(
         if !engine.replacement_valid_for(generation, focus) {
             return Err(AX_ERROR_FAILURE);
         }
-        let value = read_ax_attribute(focus, "AXValue")?
-            .downcast::<CFString>()
-            .ok_or(AX_ERROR_FAILURE)?;
+        let value = match read_ax_attribute(focus, "AXValue") {
+            Ok(value) => value.downcast::<CFString>().ok_or(AX_ERROR_FAILURE)?,
+            Err(AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE | AX_ERROR_NOT_IMPLEMENTED) => {
+                range_text(focus)?
+            }
+            Err(error) => return Err(error),
+        };
         if value.char_len() > engine::MAX_SELECTION_BYTES as isize {
             return Err(AX_ERROR_FAILURE);
         }
-        Ok((value.to_string(), read_selected_range(focus)?))
+        let selection = read_selected_range(focus)?;
+        // Some web editors return an empty AXValue even with a nonzero caret.
+        let value = if value.char_len() == 0 && (selection.location > 0 || selection.length > 0) {
+            range_text(focus)?
+        } else {
+            value
+        };
+        Ok((value.to_string(), selection))
     })
 }
 
@@ -523,7 +599,12 @@ pub(super) fn replace_expected_suffix(
     let composer_keys = !replacement.is_empty()
         && (matches!(
             Mac::app_id(focus).as_deref(),
-            Some(T3_BUNDLE_ID | "net.whatsapp.WhatsApp")
+            Some(
+                T3_BUNDLE_ID
+                    | "net.whatsapp.WhatsApp"
+                    | "app.zen-browser.zen"
+                    | "org.mozilla.firefox"
+            )
         ) || exposes_dom_attributes(focus));
     let native_text = !composer_keys && native_range && settable(&text_attribute);
     if replacement.is_empty() && !native_text {

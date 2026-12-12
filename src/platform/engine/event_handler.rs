@@ -51,7 +51,11 @@ impl<P: Platform> Engine<P> {
         }
         let mode = mode.unwrap();
         if st.mode != mode {
+            // A policy change cancels old work, but does not introduce an
+            // unknown prefix when capture was already at a word boundary.
+            let at_boundary = !st.no_fix && st.keys.is_empty() && !st.captures_replacement();
             st.invalidate_text();
+            st.no_fix = !at_boundary;
         }
         if st.focus != focus {
             // Foreground targets can have different layouts without a hotkey.

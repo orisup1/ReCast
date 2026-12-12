@@ -128,7 +128,7 @@ impl Platform for Mac {
         editor_focus(
             focused_target,
             || system_focus_attribute("AXFocusedApplication"),
-            enable_t3_accessibility,
+            enable_editor_accessibility,
         )
     }
     fn app_id(focus: &Focus) -> Option<String> {
@@ -1401,6 +1401,12 @@ extern "C" {
         attribute: core_foundation_sys::string::CFStringRef,
         value: *mut *const c_void,
     ) -> i32;
+    fn AXUIElementCopyParameterizedAttributeValue(
+        element: *const c_void,
+        name: *const c_void,
+        parameter: *const c_void,
+        result: *mut *const c_void,
+    ) -> i32;
     fn AXUIElementSetMessagingTimeout(element: *const c_void, seconds: f32) -> i32;
     fn AXUIElementIsAttributeSettable(
         element: *const c_void,
@@ -1422,6 +1428,7 @@ fn ax_attribute(focus: &Focus, name: &str) -> Option<core_foundation::base::CFTy
     read_ax_attribute(focus, name).ok()
 }
 
+const AX_ERROR_CANNOT_COMPLETE: i32 = -25204;
 const AX_ERROR_FAILURE: i32 = -25200;
 
 fn read_ax_attribute(focus: &Focus, name: &str) -> Result<core_foundation::base::CFType, i32> {
@@ -1552,12 +1559,12 @@ fn replace_selected_text(
     }
 }
 
-// Electron may expose only a window, or no element, before its renderer tree
+// A browser may expose only a window, or no element, before its renderer tree
 // is enabled. Use the application only to negotiate access, never as the editor.
 fn editor_focus<T>(
     mut field: impl FnMut() -> Option<T>,
     application: impl FnOnce() -> Option<T>,
-    enable: impl FnOnce(&T) -> bool,
+    enable: impl FnOnce(&T, bool) -> bool,
 ) -> Option<T> {
     let initial = field();
     let app = if initial.is_none() {
@@ -1565,21 +1572,22 @@ fn editor_focus<T>(
     } else {
         None
     };
-    if enable(initial.as_ref().or(app.as_ref())?) {
+    if enable(initial.as_ref().or(app.as_ref())?, initial.is_none()) {
         return field();
     }
     initial
 }
 
 #[test]
-fn electron_focus_is_requeried_and_never_falls_back_to_the_application() {
+fn browser_focus_is_requeried_and_never_falls_back_to_the_application() {
     for initial in [None, Some("window")] {
         for exposed in [None, Some("composer")] {
             let mut reads = [initial, exposed].into_iter();
             let field = editor_focus(
                 || reads.next().unwrap(),
                 || Some("app"),
-                |target| {
+                |target, missing| {
+                    assert_eq!(missing, initial.is_none());
                     assert_eq!(*target, initial.unwrap_or("app"));
                     true
                 },
@@ -1587,14 +1595,18 @@ fn electron_focus_is_requeried_and_never_falls_back_to_the_application() {
             assert_eq!(field, exposed);
         }
     }
-    assert_eq!(editor_focus(|| None, || Some("app"), |_| false), None);
+    assert_eq!(editor_focus(|| None, || Some("app"), |_, _| false), None);
     assert_eq!(
-        editor_focus(|| Some("editor"), || panic!("already focused"), |_| false),
+        editor_focus(
+            || Some("editor"),
+            || panic!("already focused"),
+            |_, _| false
+        ),
         Some("editor")
     );
 }
 
-fn enable_t3_accessibility(element: &Focus) -> bool {
+fn enable_editor_accessibility(element: &Focus, missing: bool) -> bool {
     use core_foundation::{base::TCFType, boolean::CFBoolean, string::CFString};
     use std::time::{Duration, Instant};
     static CHECKED: Mutex<(i32, Option<Instant>)> = Mutex::new((0, None));
@@ -1606,33 +1618,39 @@ fn enable_t3_accessibility(element: &Focus) -> bool {
         }
         {
             let mut checked = crate::types::lock_forgiving(&CHECKED);
-            if checked.0 == pid && checked.1.is_none_or(|retry| Instant::now() < retry) {
+            if checked.0 == pid && checked.1.map_or(!missing, |retry| Instant::now() < retry) {
                 return false;
             }
             // A busy renderer must not add an AX timeout to every focus check.
             *checked = (pid, Some(Instant::now() + Duration::from_secs(1)));
-        }
-        let Some(bundle) = Mac::app_id(element) else {
-            return false;
-        };
-        if bundle != T3_BUNDLE_ID {
-            *crate::types::lock_forgiving(&CHECKED) = (pid, None);
-            return false;
         }
         let app = Focus(AXUIElementCreateApplication(pid));
         if app.0.is_null() {
             return false;
         }
         AXUIElementSetMessagingTimeout(app.0, 0.05);
-        let status = AXUIElementSetAttributeValue(
-            app.0,
-            CFString::new("AXManualAccessibility").as_concrete_TypeRef(),
-            CFBoolean::true_value().as_CFTypeRef(),
-        );
-        if status == 0 {
+        // Gecko activates its accessibility tree on an application role query.
+        // Query the application even if the system already returned a window.
+        let role = read_ax_attribute(&app, "AXRole");
+        let manual = CFString::new("AXManualAccessibility");
+        let mut writable = 0;
+        let probe =
+            AXUIElementIsAttributeSettable(app.0, manual.as_concrete_TypeRef(), &mut writable);
+        // Electron apps can defer creating their editor tree until requested.
+        // Preserve T3's explicit opt-in even if its probe is inconclusive.
+        let request =
+            (probe == 0 && writable != 0) || Mac::app_id(element).as_deref() == Some(T3_BUNDLE_ID);
+        let enabled = request
+            && AXUIElementSetAttributeValue(
+                app.0,
+                manual.as_concrete_TypeRef(),
+                CFBoolean::true_value().as_CFTypeRef(),
+            ) == 0;
+        if !missing && (enabled || (!request && role.is_ok() && probe != AX_ERROR_CANNOT_COMPLETE))
+        {
             *crate::types::lock_forgiving(&CHECKED) = (pid, None);
         }
-        status == 0
+        enabled || role.is_ok()
     }
 }
 

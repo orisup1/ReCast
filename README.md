@@ -653,9 +653,10 @@ reopen the editor before saving, so newer changes are not overwritten.
 
 ## Privacy
 
-ReCast processes global keyboard events locally: no telemetry, remote dictionaries,
-or update checks. Recent corrections stay in memory. Undo counts and explicitly
-ignored words are saved locally; debug logging and personalization are off by default.
+ReCast processes global keyboard events locally. It uses no telemetry, remote
+dictionaries, or update checks. Recent corrections and new undo exceptions stay
+in memory. Explicitly ignored words are saved locally. Saving aggregate undo counts
+requires `rule_stats = true`. Debug logging and personalization are off by default.
 Synthetic input replaces text without using the clipboard.
 
 The live log starts only when you choose **Help > Start live log…** in the tray/menubar
@@ -845,8 +846,11 @@ offer contributes nothing. Undo withdraws three votes, saturating at zero,
 weakening the rejected pair and its learned edit-class evidence. Ordinary word
 frequency still counts each retained word once.
 
-Learned exact layout pairs switch in either direction, including in layout-only
-mode. Accepted exact alternate-layout matches and independently confident
+In Full correction mode, learned exact layout pairs can switch in either direction
+even when automatic spelling is off. Layout only and Manual only neither consult
+nor update personal vocabulary and correction pairs. Explicitly configured word
+rules remain available for manual suggestions.
+Accepted exact alternate-layout matches and independently confident
 alternate-layout typo repairs are chosen before learned pairs are considered.
 Otherwise, learned pairs compete with independently inferred actions and preserving
 the original token. Configured
@@ -886,8 +890,13 @@ candidates even when absent from the bundled dictionary. To clear these files,
 recast --clear-personal-data
 ```
 
-This removes ReCast's personalization and rule-statistics files, not your ignored
-words or undo exceptions.
+This removes ReCast's personalization and rule-statistics files. Your ignored
+words and saved exceptions remain intact. If ReCast cannot check for running
+copies, it leaves the data in place and reports the error.
+
+If ReCast cannot read a saved vocabulary, correction, or statistics file at
+startup, it skips saving that file for the rest of the session. Fix the file's
+permissions or UTF-8 encoding and restart ReCast to load it again.
 
 ## Troubleshooting
 

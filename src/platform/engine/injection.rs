@@ -369,6 +369,8 @@ impl<P: Platform> Engine<P> {
         let layout_matches = completion_layout.is_none_or(|lang| P::current_layout() == Some(lang));
         let st = self.lock();
         (layout_matches
+            // Pause and disable can happen while the native queries block.
+            && self.control.is_enabled()
             && mode.is_some_and(|mode| mode != crate::config::AppMode::Off && mode == st.mode)
             && st.generation == generation
             && st.focus == focus

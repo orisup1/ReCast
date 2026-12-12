@@ -4173,16 +4173,24 @@ fn restricted_apps_keep_personal_vocabulary_and_votes_private() {
     }
 
     ALLOW_LAYOUT_SWITCH.store(true, Ordering::SeqCst);
+    // A mode change in the middle of a word still leaves an untrusted prefix.
+    let interrupted = Session::new();
+    interrupted.type_text("prefix");
+    *lock_forgiving(&interrupted.engine.control.layout_only_apps) = vec!["editor".into()];
+    interrupted.type_text("akuo ");
+    assert!(!interrupted.engine.lock().is_replacing);
+    assert_eq!(interrupted.text(), "prefixakuo ");
+
     let s = Session::new();
     *lock_forgiving(&s.engine.control.layout_only_apps) = vec!["editor".into()];
-    s.type_text(" akuo ");
+    s.type_text("akuo ");
     s.pending();
     s.finish();
-    assert_eq!(s.text(), " שלום ");
+    assert_eq!(s.text(), "שלום ");
     s.undo();
     s.pending();
     s.finish();
-    assert_eq!(s.text(), " akuo ");
+    assert_eq!(s.text(), "akuo ");
     assert_eq!(
         crate::personal::personal_correction("akuo").as_deref(),
         Some("שלום")
@@ -6494,6 +6502,25 @@ fn typing_correction_undo_and_interrupted_replacements() {
     s.pending();
     s.finish();
     assert_eq!(s.text(), "recieve receive ");
+
+    // A pause while the final native focus query is outstanding must take
+    // effect even if no further keystroke arrives to cancel the generation.
+    let s = Session::new();
+    s.type_text("recieve ");
+    s.pending();
+    let (ready, reached) = mpsc::sync_channel(0);
+    let (proceed, resume) = mpsc::channel();
+    *FOCUS_GATE.lock().unwrap() = Some(FocusGate {
+        ready,
+        proceed: resume,
+    });
+    s.proceed.send(()).unwrap();
+    reached.recv_timeout(Duration::from_secs(3)).unwrap();
+    s.engine.control.pause_for(Duration::from_secs(60));
+    proceed.send(()).unwrap();
+    s.idle();
+    assert_eq!(s.text(), "recieve ");
+    assert_eq!(s.engine.control.fixed_count(), 0);
 
     // Focus can move after a successful correction, before an undo gesture.
     let s = Session::new();

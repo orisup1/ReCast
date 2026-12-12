@@ -91,6 +91,23 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(target.value, 'left שלוםakuo right')
         self.assertEqual(target.deleted, [])
 
+    def test_document_change_during_delete_never_selects_unrelated_text(self):
+        for rollback in [False, True]:
+            target = Target()
+            target.fail_delete = rollback
+            delete = target.delete
+
+            def change_document(start, end):
+                if not delete(start, end):
+                    return False
+                target.value = 'another document'
+                target.selected = None
+                return True
+
+            target.delete = change_document
+            self.assertFalse(replace_selection(target, target.selection(), 'שלום', lambda: True))
+            self.assertIsNone(target.selection())
+
 
 class SuffixTarget(Target):
     def __init__(self, value='left recieve Next'):

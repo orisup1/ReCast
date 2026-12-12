@@ -48,10 +48,14 @@ def replace_selection(target, expected, replacement, valid):
     if not target.delete(start + inserted, start + inserted + length):
         # Roll back only the verified inserted prefix, never guessed offsets.
         if range_matches(target, start, replacement + original, valid):
-            if target.delete(start, start + inserted) and valid():
+            if (target.delete(start, start + inserted)
+                    and range_matches(target, start, original, valid)):
                 target.select(start, start + length)
         return False
-    return valid() and target.select(start, start + inserted)
+    # Deletion can dispatch another edit before the provider returns. Never
+    # select an unrelated range or read its contents back as the new selection.
+    return (range_matches(target, start, replacement, valid)
+            and target.select(start, start + inserted) and valid())
 
 
 def replace_suffix(target, expected, replacement, valid, begin=lambda: None):

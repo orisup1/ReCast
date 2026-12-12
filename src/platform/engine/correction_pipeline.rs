@@ -401,7 +401,7 @@ impl<P: Platform> Engine<P> {
             let run = st.history.run();
             let phrase = st.phrase.clone();
             drop(st);
-            engine.check_word(check, run, &phrase);
+            engine.check_word(check, run, phrase);
         });
     }
 
@@ -409,7 +409,7 @@ impl<P: Platform> Engine<P> {
         self: &Arc<Self>,
         check: WordCheck<P>,
         run: crate::dictionary::Run,
-        phrase: &crate::complete::PhraseContext,
+        phrase: crate::complete::PhraseContext,
     ) {
         let WordCheck {
             keys,
@@ -436,9 +436,11 @@ impl<P: Platform> Engine<P> {
             self.he_dict,
             layout,
             mode == crate::config::AppMode::LayoutOnly,
-            Some(phrase),
+            Some(&phrase),
             |_| crate::layout::LayoutSwitch::Switched,
         );
+        // Release the snapshot before retaining this word in the live context.
+        drop(phrase);
         let Some(mut st) =
             self.captured_state(generation, crate::timing::injection().held_release_timeout)
         else {

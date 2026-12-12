@@ -5588,9 +5588,15 @@ mod tests {
 
     #[test]
     fn learned_pairs_keep_layout_and_spelling_separate() {
-        for layout_only in [false, true] {
+        for spelling_disabled in [false, true] {
             assert_eq!(
-                learned_plan("שלום", "akuo", "שלום", Some(Language::English), layout_only),
+                learned_plan(
+                    "שלום",
+                    "akuo",
+                    "שלום",
+                    Some(Language::English),
+                    spelling_disabled
+                ),
                 Some(Plan::Switch {
                     lang: Language::Hebrew,
                     start: 0
@@ -5602,7 +5608,7 @@ mod tests {
                     "hello",
                     "יקךךם",
                     Some(Language::Hebrew),
-                    layout_only
+                    spelling_disabled
                 ),
                 Some(Plan::Switch {
                     lang: Language::English,
@@ -5610,7 +5616,7 @@ mod tests {
                 })
             );
             assert_eq!(
-                learned_plan("hello", "hello", "יקךךם", None, layout_only),
+                learned_plan("hello", "hello", "יקךךם", None, spelling_disabled),
                 None
             );
         }
@@ -5679,6 +5685,30 @@ mod tests {
         assert_eq!(check(Case::Mixed), None);
         Config::update_live(|config| config.spell_enabled = false);
         assert_eq!(check(Case::Lower), None);
+        // Neither reading is in these dictionaries. Only a personal pair can
+        // supply a switch, and the app's privacy setting takes priority.
+        crate::personal::record_explicit_confusion("akuo", "שלום");
+        let learned_switch = |layout_only| {
+            plan_option(
+                Reading::of("akuo"),
+                Reading::of("שלום"),
+                &[],
+                &[],
+                Some(Language::English),
+                Run::default(),
+                Case::Lower,
+                dict(&[]),
+                dict(&[]),
+                nofreq(),
+                nofreq(),
+                layout_only,
+                None,
+                &mut String::new(),
+                &mut true,
+            )
+        };
+        assert!(matches!(learned_switch(false), Some(Plan::Switch { .. })));
+        assert_eq!(learned_switch(true), None);
         Config::update_live(|config| {
             config.spell_enabled = true;
             config.spell_max_dist = 0;

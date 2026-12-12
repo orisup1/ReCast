@@ -59,6 +59,9 @@ desktop latency measurement. macOS delivery is unchanged by this follow-up.
   rebuilds the cache; edit costs, rank limits, and confidence gates are unchanged.
 - Short completion prefixes with exact candidates no longer generate hundreds
   of one-edit variants before immediately discarding them.
+- Edited prefixes use borrowed slices at Unicode character boundaries. Personal
+  phrase lookups borrow both words, and workers share a read-only snapshot of
+  up to 256 learned pairs. Counts saturate and reset with the typing context.
 - Engine press/release handlers reuse the configuration snapshot already taken
   for that event when checking personalization, avoiding a second configuration
   lock and clone at those checks.
@@ -88,6 +91,13 @@ corpora and compares indexed and unindexed searches within the same binary.
 The spelling distribution benchmark warms its ten inputs, then reports p50, p95,
 and maximum over 1,000 samples, including changed openings and long unknown words.
 No benchmark asserts a wall-clock threshold.
+
+On an Apple Silicon Mac, one release run before and after the phrase index
+change measured 100,000 lookups per language and 5,000 snapshots of 256 pairs.
+Mean lookup time fell from 179 ns to 58 ns for `keyboard` and from 172 ns to
+58 ns for `עולם`. Mean snapshot time fell from 53.9 µs to 1.1 µs. To repeat
+the current measurement, run
+`cargo test --release --locked --bin recast benchmark_personal_phrase -- --ignored --nocapture`.
 
 These measurements cover search work, not the complete keyboard-to-screen path.
 Physical key release, layout confirmation, and injection delivery also affect
@@ -147,9 +157,9 @@ Apple describes [executable paging and virtual memory](https://developer.apple.c
 Automatic correction starts only on Space, after a word is finished. Enter clears
 context without an automatic rewrite. Continued typing during replacement is
 buffered and replayed, with cancellation for stale focus or cursor context.
-Automatic search uses one worker with at most one waiting word. Supported native
-fields can verify a same-layout correction across a bounded freshly typed suffix;
-older completed words and unverifiable suffixes are left untouched. Native macOS
+Automatic search uses one worker with a queue of up to 32 word checks. It skips
+expired checks and gives explicit requests priority. Supported native fields can
+verify edits across up to 32 following characters. Native macOS
 and Windows replacement includes tracked buffered text when it matches, avoiding
 erasure/replay where a verified edit is available.
 Adding an idle debounce would change when edits can safely land after the cursor
@@ -158,21 +168,9 @@ and layout races. No debounce or injection delay was added in the module split.
 
 ## Further opportunities
 
-1. **Completion variant allocation.** `edited_prefixes` clones a character vector
-   for each insertion, substitution, deletion, and transposition, then allocates
-   a string. Reusing one scratch vector or constructing variants from borrowed
-   string slices could remove the temporary vector allocations. Keep Unicode
-   boundaries and candidate deduplication intact; benchmark Hebrew as well as
-   English.
-2. **Native capture latency.** Automatic dictionary search now runs off capture,
-   with stale-work and continuation tests. Focus queries still run on the capture
-   path at word boundaries and the start of a new word. Measure their desktop
-   latency before changing validation or introducing a cache that could weaken
-   focus and application-exclusion guarantees.
-3. **Phrase lookup allocation.** `PhraseContext::boost` clones the previous word
-   and allocates the candidate to look up a tuple key. Nested maps with borrowed
-   string lookups could avoid those allocations. Preserve the 256-pair limit,
-   saturating counts, and context reset behavior.
+Focus queries still run on the capture path at word boundaries and the start of
+a new word. Measure their desktop latency before changing validation or adding a
+cache that could weaken focus and application-exclusion guarantees.
 
 ## Correctness checks
 

@@ -192,6 +192,40 @@ fn benchmark_completion_candidates() {
 
 #[test]
 #[ignore = "microbenchmark; run with `make bench`"]
+fn benchmark_personal_phrase_ranking() {
+    let mut context = crate::complete::PhraseContext::default();
+    for _ in 0..2 {
+        for word in ["my", "keyboard", "שלום", "עולם"] {
+            context.retain(word);
+        }
+    }
+    for a in 'a'..='z' {
+        for b in 'a'..='z' {
+            context.retain(&format!("word{a}{b}"));
+        }
+    }
+    for (previous, next) in [("my", "keyboard"), ("שלום", "עולם")] {
+        context.retain(previous);
+        black_box(context.boost(next));
+        let started = Instant::now();
+        for _ in 0..100_000 {
+            black_box(context.boost(black_box(next)));
+        }
+        report(
+            &format!("personal phrase lookup ({next})"),
+            100_000,
+            started,
+        );
+    }
+    let started = Instant::now();
+    for _ in 0..5_000 {
+        black_box(context.clone());
+    }
+    report("personal phrase snapshot (256 pairs)", 5_000, started);
+}
+
+#[test]
+#[ignore = "microbenchmark; run with `make bench`"]
 fn benchmark_intent_latency_distribution() {
     use crate::complete::PhraseContext;
     use crate::dictionary::{he_freq, Freq};
