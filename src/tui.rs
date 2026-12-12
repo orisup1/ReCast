@@ -5,6 +5,8 @@
 //! item below used to repeat that gate as a `cfg(any(linux, macos, windows))`
 //! attribute, which was true on all three and so decided nothing.
 
+mod startup;
+
 use crate::types::{AppControl, Correction};
 use std::io;
 use std::sync::Arc;
@@ -97,14 +99,23 @@ pub fn run_tui(control: Arc<AppControl>) -> std::io::Result<()> {
 }
 
 fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Result<()> {
+    let depth = crate::banner::color_depth();
+    let mut intro = std::env::var_os("NO_COLOR").is_none();
     loop {
         #[cfg(target_os = "linux")]
         if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        terminal.draw(|f| ui(f, &app))?;
-        if crossterm::event::poll(Duration::from_millis(100))? {
+        terminal.draw(|f| {
+            intro = intro && startup::draw(f, app.start.elapsed(), depth);
+            if !intro {
+                ui(f, &app);
+            }
+        })?;
+        let delay = if intro { 25 } else { 100 };
+        if crossterm::event::poll(Duration::from_millis(delay))? {
             if let Some(key) = command_key(crossterm::event::read()?) {
+                intro = false;
                 match key {
                     KeyCode::Char('q') => break,
                     KeyCode::Esc => break,

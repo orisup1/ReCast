@@ -40,9 +40,9 @@ winresource = "0.1"
 getrandom = "0.3" # already in the graph; authenticate local status queries
 dirs = "4.0"
 chrono = "0.4"
+crossterm = "0.28"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-crossterm = "0.28"
 ratatui = { version = "0.26", features = ["crossterm"] }
 
 [target.'cfg(unix)'.dependencies]

@@ -16,11 +16,12 @@
 //! otherwise — notably for stock macOS Terminal.app, which is not truecolor.
 
 use std::io::{IsTerminal, Write};
+use std::time::{Duration, Instant};
 
 /// Raw 32×32 RGBA of the upright keycap icon, baked in at compile time.
 const LOGO_RGBA: &[u8] = include_bytes!("../assets/banner-logo.rgba");
-const LOGO_W: usize = 32;
-const LOGO_H: usize = 32;
+pub(crate) const LOGO_W: usize = 32;
+pub(crate) const LOGO_H: usize = 32;
 /// Alpha at or above this counts as an opaque pixel.
 const ALPHA_CUTOFF: u8 = 110;
 const STOP_HELP: &str = if cfg!(target_os = "windows") {
@@ -39,16 +40,64 @@ pub fn ran_from_terminal() -> bool {
 /// [`ran_from_terminal`] returns true. Honors `NO_COLOR` (https://no-color.org)
 /// by falling back to a plain monochrome rendering (the half-block drawing needs
 /// color to convey shape).
-pub fn print_logo() {
-    let banner = if std::env::var_os("NO_COLOR").is_some() {
-        plain_banner()
+pub fn print_logo(animate: bool) {
+    let mut out = std::io::stdout().lock();
+    if std::env::var_os("NO_COLOR").is_some() {
+        let _ = out.write_all(plain_banner().as_bytes());
+        return;
+    }
+    let depth = color_depth();
+    if animate && std::env::var("TERM").as_deref() != Ok("dumb") {
+        let _ = animate_logo(&mut out, depth);
+    }
+    let _ = out.write_all(color_banner(depth).as_bytes());
+}
+
+pub(crate) const SWEEP: Duration = Duration::from_millis(720);
+
+pub(crate) fn sweep_front(elapsed: Duration) -> f32 {
+    elapsed.as_secs_f32() / SWEEP.as_secs_f32() * (LOGO_W + LOGO_H + 9) as f32
+}
+
+pub(crate) fn sweep_color((r, g, b): (u8, u8, u8), distance: f32) -> (u8, u8, u8) {
+    let glow = (1.0 - distance.abs() / 9.0).max(0.0);
+    let light = if distance > 0.0 {
+        0.18 + 0.82 * glow
     } else {
-        color_banner()
+        1.0
     };
-    // Ignore write errors: a failed greeting must never take down startup.
-    let mut out = std::io::stdout();
-    let _ = out.write_all(banner.as_bytes());
-    let _ = out.flush();
+    let channel = |v: u8| ((v as f32 + (255 - v) as f32 * glow) * light).round() as u8;
+    (channel(r), channel(g), channel(b))
+}
+
+// Keep the cursor visible and the terminal in normal mode even if interrupted.
+// Only rewind rows we just wrote. A resize can reflow them, so stop on resize.
+fn animate_logo(out: &mut impl Write, depth: ColorDepth) -> std::io::Result<()> {
+    let size = crossterm::terminal::size()?;
+    let lines = LOGO_H / 2 + 1;
+    if size.0 as usize <= LOGO_W + 2 || size.1 as usize <= lines {
+        return Ok(());
+    }
+    let start = Instant::now();
+    while start.elapsed() < SWEEP {
+        let elapsed = start.elapsed();
+        if crossterm::terminal::size()? != size {
+            return Ok(());
+        }
+        let rows = logo_rows(depth, sweep_front(elapsed));
+        write!(out, "\n  {}\n", rows.join("\n  "))?;
+        out.flush()?;
+        std::thread::sleep(
+            (elapsed + Duration::from_millis(32))
+                .min(SWEEP)
+                .saturating_sub(start.elapsed()),
+        );
+        if crossterm::terminal::size()? != size {
+            return Ok(());
+        }
+        write!(out, "\r\x1b[{lines}A")?;
+    }
+    Ok(())
 }
 
 /// Info lines shown to the right of the drawing (label, value), neofetch-style.
@@ -75,7 +124,7 @@ pub enum ColorDepth {
 /// Assume truecolor only when the terminal advertises it via `COLORTERM`
 /// (iTerm2, kitty, WezTerm, Alacritty, Ghostty, most modern Linux terminals).
 /// Everything else — notably stock macOS Terminal.app — gets the 256-color path.
-fn color_depth() -> ColorDepth {
+pub(crate) fn color_depth() -> ColorDepth {
     match std::env::var("COLORTERM") {
         Ok(v) if v.contains("truecolor") || v.contains("24bit") => ColorDepth::True,
         _ => ColorDepth::Ansi256,
@@ -100,7 +149,7 @@ fn bg(depth: ColorDepth, r: u8, g: u8, b: u8) -> String {
 
 /// Map a 24-bit color to the nearest xterm-256 index, considering both the
 /// 6×6×6 color cube and the grayscale ramp and picking whichever is closer.
-fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
+pub(crate) fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
     const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
     let nearest_level = |v: u8| -> usize {
         let mut best = 0usize;
@@ -138,13 +187,13 @@ fn rgb_to_256(r: u8, g: u8, b: u8) -> u8 {
 }
 
 /// Compose the logo drawing beside the info panel.
-fn color_banner() -> String {
+fn color_banner(depth: ColorDepth) -> String {
     let cyan = "\x1b[38;5;39m";
     let dim = "\x1b[2m";
     let bold = "\x1b[1m";
     let reset = "\x1b[0m";
 
-    let rows = logo_rows(color_depth());
+    let rows = logo_rows(depth, sweep_front(SWEEP));
     let info = info_lines(cyan, dim, bold, reset);
     // Vertically center the info panel against the drawing.
     let start = rows.len().saturating_sub(info.len()) / 2;
@@ -163,52 +212,42 @@ fn color_banner() -> String {
     s
 }
 
+pub(crate) fn logo_pixel(x: usize, y: usize) -> Option<(u8, u8, u8)> {
+    let i = (y * LOGO_W + x) * 4;
+    (LOGO_RGBA[i + 3] >= ALPHA_CUTOFF).then(|| (LOGO_RGBA[i], LOGO_RGBA[i + 1], LOGO_RGBA[i + 2]))
+}
+
 /// Render the embedded RGBA image as half-block rows. Each returned string is
 /// exactly `LOGO_W` display cells wide (transparent pixels become spaces), so
 /// callers can append text after it and keep alignment.
-fn logo_rows(depth: ColorDepth) -> Vec<String> {
-    let px = |x: usize, y: usize| -> (u8, u8, u8, u8) {
-        let i = (y * LOGO_W + x) * 4;
-        (
-            LOGO_RGBA[i],
-            LOGO_RGBA[i + 1],
-            LOGO_RGBA[i + 2],
-            LOGO_RGBA[i + 3],
-        )
-    };
+fn logo_rows(depth: ColorDepth, front: f32) -> Vec<String> {
     let mut rows = Vec::with_capacity(LOGO_H / 2);
     let mut y = 0;
     while y < LOGO_H {
         let mut s = String::new();
         for x in 0..LOGO_W {
-            let (tr, tg, tb, ta) = px(x, y);
-            let (br, bgc, bb, ba) = if y + 1 < LOGO_H {
-                px(x, y + 1)
-            } else {
-                (0, 0, 0, 0)
-            };
-            let top = ta >= ALPHA_CUTOFF;
-            let bot = ba >= ALPHA_CUTOFF;
             // `▀` shows the top pixel as foreground, the bottom as background;
             // `▄` is the inverse. When only one half is opaque we reset the
             // other to the terminal's default so transparency reads correctly.
-            match (top, bot) {
-                (true, true) => {
+            let pixel =
+                |row| logo_pixel(x, row).map(|rgb| sweep_color(rgb, (x + row) as f32 - front));
+            match (pixel(y), pixel(y + 1)) {
+                (Some((tr, tg, tb)), Some((br, bgc, bb))) => {
                     s.push_str(&fg(depth, tr, tg, tb));
                     s.push_str(&bg(depth, br, bgc, bb));
                     s.push('▀');
                 }
-                (true, false) => {
+                (Some((tr, tg, tb)), None) => {
                     s.push_str("\x1b[0m");
                     s.push_str(&fg(depth, tr, tg, tb));
                     s.push('▀');
                 }
-                (false, true) => {
+                (None, Some((br, bgc, bb))) => {
                     s.push_str("\x1b[0m");
                     s.push_str(&fg(depth, br, bgc, bb));
                     s.push('▄');
                 }
-                (false, false) => s.push_str("\x1b[0m "),
+                (None, None) => s.push_str("\x1b[0m "),
             }
         }
         s.push_str("\x1b[0m");
@@ -238,9 +277,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sweep_reaches_white_then_restores_the_original_color() {
+        let blue = (70, 167, 240);
+        assert_eq!(sweep_color(blue, 32.0), (13, 30, 43));
+        assert_eq!(sweep_color(blue, 0.0), (255, 255, 255));
+        assert_eq!(
+            sweep_color(blue, (LOGO_W + LOGO_H) as f32 - sweep_front(SWEEP)),
+            blue
+        );
+    }
+
+    #[test]
     fn logo_rows_are_uniform_and_half_height() {
-        assert_eq!(logo_rows(ColorDepth::True).len(), LOGO_H / 2);
-        assert_eq!(logo_rows(ColorDepth::Ansi256).len(), LOGO_H / 2);
+        assert_eq!(logo_rows(ColorDepth::True, 0.0).len(), LOGO_H / 2);
+        assert_eq!(logo_rows(ColorDepth::Ansi256, 0.0).len(), LOGO_H / 2);
     }
 
     #[test]
@@ -257,15 +307,15 @@ mod tests {
     fn print_logo_does_not_panic() {
         // Exercises the format + write path. In `cargo test` stdout is captured
         // (not a TTY), so this prints nothing visible.
-        print_logo();
+        print_logo(false);
     }
 
     #[test]
     fn print_logo_respects_no_color() {
         std::env::set_var("NO_COLOR", "1");
-        print_logo();
+        print_logo(false);
         std::env::remove_var("NO_COLOR");
-        print_logo();
+        print_logo(false);
     }
 
     #[test]

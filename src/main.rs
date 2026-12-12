@@ -302,16 +302,18 @@ fn main() {
         return;
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
-    {
-        use std::io::IsTerminal;
-        let uses_dashboard = with_gui && !(cfg!(target_os = "linux") && with_window);
-        if uses_dashboard && !std::io::stdout().is_terminal() {
-            eprintln!("--gui requires an interactive terminal.");
-            process::exit(1);
-        }
+    let uses_dashboard = cfg!(any(target_os = "linux", target_os = "windows"))
+        && with_gui
+        && !(cfg!(target_os = "linux") && with_window);
+    if uses_dashboard && !banner::ran_from_terminal() {
+        eprintln!("--gui requires an interactive terminal.");
+        process::exit(1);
     }
     require_readable_config();
+    if !uses_dashboard && banner::ran_from_terminal() {
+        banner::print_logo(args.is_empty());
+    }
+
     #[cfg(target_os = "linux")]
     if let Err(problem) = platform::linux::preflight() {
         eprintln!("{problem}");
@@ -320,10 +322,6 @@ fn main() {
     #[cfg(target_os = "macos")]
     if !platform::macos::setup_guidance() {
         return;
-    }
-
-    if banner::ran_from_terminal() {
-        banner::print_logo();
     }
 
     // Before anything is opened or listened on: an old instance still holding
