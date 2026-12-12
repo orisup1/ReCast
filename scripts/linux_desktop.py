@@ -32,6 +32,18 @@ def range_matches(target, start, expected, valid):
     return valid() and target.text(start, start + len(expected)) == expected and valid()
 
 
+def inserted_range_matches(target, start, replacement, original, count, valid, *, allow_typing=False):
+    # If insertion overwrote the original, an identical word just beyond it
+    # can still make the range look correct. Check growth before reading or
+    # deleting that word. Only a rollback during typing allows extra growth.
+    if not valid():
+        return False
+    growth = target.character_count() - count
+    if growth < len(replacement) or (not allow_typing and growth != len(replacement)):
+        return False
+    return range_matches(target, start, replacement + original, valid)
+
+
 def selection_matches(target, expected, valid):
     """Read only the requested range, even when the user selects something else."""
     start, length, text = expected
@@ -47,14 +59,17 @@ def replace_selection(target, expected, replacement, valid):
     # shortcut: AT-SPI edits are not atomic; use a native transaction if one becomes available.
     start, length, original = expected
     end = start + length
-    if not selection_matches(target, expected, valid):
+    if not valid():
+        return False
+    count = target.character_count()
+    if end > count or not selection_matches(target, expected, valid):
         return False
     if not target.insert(start, replacement):
         return False
     inserted = len(replacement)
     # Check the exact affected range before any deletion. A concurrent editor
     # change or failed read stops here, retaining the original text.
-    if not range_matches(target, start, replacement + original, valid):
+    if not inserted_range_matches(target, start, replacement, original, count, valid):
         return False
     # Insertion can leave the selection fixed, shift it with the original,
     # extend it, or collapse it at an edit boundary. Check offsets only:
@@ -65,7 +80,7 @@ def replace_selection(target, expected, replacement, valid):
     if offsets not in ((start, end), (split, shifted_end), (start, shifted_end),
                        (start, split), (start, start), (split, split),
                        (end, end), (shifted_end, shifted_end)):
-        if range_matches(target, start, replacement + original, valid):
+        if inserted_range_matches(target, start, replacement, original, count, valid):
             target.delete(start, split)
         return False
     if not valid():
@@ -76,13 +91,14 @@ def replace_selection(target, expected, replacement, valid):
         # Never reclaim a selection that moved during the edit or rollback.
         finish = start + len(text)
         allowed = (offsets, (start, finish), (start, start), (finish, finish))
-        return (range_matches(target, start, text, valid)
+        return (valid() and target.character_count() == count - length + len(text)
+                and range_matches(target, start, text, valid)
                 and target.selection_offsets() in allowed and valid()
                 and target.select(start, finish) and valid())
 
     if not target.delete(split, shifted_end):
         # Roll back only the verified inserted prefix, never guessed offsets.
-        if (range_matches(target, start, replacement + original, valid)
+        if (inserted_range_matches(target, start, replacement, original, count, valid)
                 and target.delete(start, split)):
             reselect(original)
         return False
@@ -134,22 +150,24 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
     inserted = len(replacement)
     # Providers differ in whether programmatic insertion advances the caret.
     # Accept both unchanged and shifted positions, but never a third position.
-    if (not range_matches(target, start, replacement + expected, valid)
+    if (not inserted_range_matches(target, start, replacement, expected, count, valid)
             or target.has_selection()
             or target.caret() not in (caret, caret + inserted)
             or not valid()):
         # Continued typing can move the caret past the inserted range. Roll
         # back only our still-verifiable prefix, preserving the original and
         # anything the user added. Never delete against a changed focus/range.
-        if range_matches(target, start, replacement + expected, valid):
+        if inserted_range_matches(target, start, replacement, expected, count, valid,
+                                  allow_typing=True):
             target.delete(start, start + inserted)
         return False
     if not target.delete(start + inserted, caret + inserted):
-        if range_matches(target, start, replacement + expected, valid):
+        if inserted_range_matches(target, start, replacement, expected, count, valid):
             target.delete(start, start + inserted)
         return False
     end = start + inserted
-    if not valid() or target.text(start, end) != replacement or target.has_selection():
+    if (not valid() or target.character_count() != count + inserted - len(expected)
+            or not range_matches(target, start, replacement, valid) or target.has_selection()):
         return False
     position = target.caret()
     if position == end:

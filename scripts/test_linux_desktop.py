@@ -13,6 +13,7 @@ class Target:
         self.deleted = []
 
     def selection(self): return self.selected
+    def character_count(self): return len(self.value)
     def selection_offsets(self):
         if self.selected is None:
             return self.position, self.position
@@ -181,7 +182,6 @@ class SuffixTarget(Target):
         self.selected = None
 
     def caret(self): return self.position
-    def character_count(self): return len(self.value)
     def has_selection(self): return self.selected is not None
     def set_caret(self, position):
         self.position = position
@@ -194,6 +194,47 @@ class SuffixTarget(Target):
         if not super().delete(start, end): return False
         self.position -= end - start
         return True
+
+
+class RepeatedTextTests(unittest.TestCase):
+    def editors(self):
+        # The next identical word is outside the edit, even when the provider
+        # silently replaces the original instead of inserting before it.
+        value = 'left akuoakuo right'
+        selection = Target()
+        selection.value = value
+        suffix = SuffixTarget(value)
+        suffix.position = 9
+        return [(selection, replace_selection, selection.selection()),
+                (suffix, replace_suffix, 'akuo')]
+
+    def test_overwrite_does_not_delete_the_next_word(self):
+        for target, replace, expected in self.editors():
+            with self.subTest(edit=replace.__name__):
+                def overwrite(start, text):
+                    target.value = target.value[:start] + text + target.value[start + 4:]
+                    return True
+                target.insert = overwrite
+                self.assertFalse(replace(target, expected, 'שלום', lambda: True))
+                self.assertEqual(target.deleted, [])
+                self.assertEqual(target.value, 'left שלוםakuo right')
+
+    def test_false_failure_after_delete_does_not_erase_the_replacement(self):
+        for target, replace, expected in self.editors():
+            with self.subTest(edit=replace.__name__):
+                delete = target.delete
+                def misreport(start, end):
+                    delete(start, end)
+                    return False
+                target.delete = misreport
+                self.assertFalse(replace(target, expected, 'שלום', lambda: True))
+                self.assertEqual(target.value, 'left שלוםakuo right')
+
+    def test_ignored_delete_never_reports_success(self):
+        for target, replace, expected in self.editors():
+            with self.subTest(edit=replace.__name__):
+                target.delete = Mock(return_value=True)
+                self.assertFalse(replace(target, expected, 'שלום', lambda: True))
 
 
 class SuffixTests(unittest.TestCase):
