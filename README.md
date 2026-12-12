@@ -536,8 +536,12 @@ addr = 1 Main Street, Tel Aviv
 
 Rules expand in the active English or Hebrew layout when you finish the word,
 and take priority over automatic corrections.
-Keys may contain punctuation, such as `c++`. The longest matching rule wins;
-additional sentence punctuation is preserved.
+Use a single word or punctuation sequence as the shortcut. Keys may contain
+punctuation, such as `c++`. Use a tab as the separator if the key contains
+`=`. Expansions must fit on one line and may contain literal tabs. The editor
+flags invalid rules by line number. Reloading a hand-edited file skips invalid
+rules and keeps valid ones. The longest matching rule wins, and additional
+sentence punctuation is preserved.
 Right Shift also offers an expansion. Capitalization follows your input:
 `Btw` becomes `By the way`. No abbreviations ship enabled; `complete = false`
 disables both abbreviations and word completion.

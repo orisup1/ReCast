@@ -1568,23 +1568,34 @@ fn parse_abbreviations(text: &str) -> HashMap<String, String> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let Some((key, value)) = abbreviation_parts(line) else {
-            continue;
-        };
-        let (key, value) = (key.trim(), value.trim());
-        if key.is_empty() || value.is_empty() || line.contains('\0') {
-            continue;
+        if let Ok((key, value)) = abbreviation_parts(line) {
+            table.insert(key.to_lowercase(), value.to_string());
         }
-        table.insert(key.to_lowercase(), value.to_string());
     }
     table
 }
 
-fn abbreviation_parts(line: &str) -> Option<(&str, &str)> {
+fn abbreviation_parts(line: &str) -> Result<(&str, &str), &'static str> {
     // A tab after a single token can delimit keys containing a literal '='.
-    line.split_once('\t')
+    let (key, value) = line
+        .split_once('\t')
         .filter(|(key, _)| !key.trim().contains(char::is_whitespace))
         .or_else(|| line.split_once('='))
+        .ok_or("use shortcut = expansion")?;
+    let (key, value) = (key.trim(), value.trim());
+    if key.is_empty() || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("enter one word without spaces");
+    }
+    // Tabs inside expansions are literal. Other controls and Unicode line
+    // breaks cannot be replayed as one line of text.
+    if value.is_empty()
+        || value
+            .chars()
+            .any(|c| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("enter a single-line expansion");
+    }
+    Ok((key, value))
 }
 
 #[cfg(test)]
@@ -3114,8 +3125,11 @@ mod tests {
     }
 
     #[test]
-    fn abbreviations_reject_nul_without_discarding_other_rules() {
-        let table = parse_abbreviations("bad = before\0after\ngood = שלום🙂\nbad\0key = text\n");
+    fn invalid_abbreviations_do_not_discard_other_rules() {
+        let table = parse_abbreviations(
+            "bad = before\0after\ngood = שלום🙂\nbad\0key = text\n\
+             two words = value\ncr = a\rb\nesc = a\x1bb\nline = a\u{2028}b\npara = a\u{2029}b\n",
+        );
         assert_eq!(table.len(), 1);
         assert_eq!(table.get("good").map(String::as_str), Some("שלום🙂"));
     }
@@ -3548,17 +3562,10 @@ impl RuleEditor {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let word = if self.kind == RuleKind::Abbreviations {
-                let (key, value) = abbreviation_parts(line)
-                    .ok_or_else(|| format!("Line {}: use shortcut = expansion", index + 1))?;
-                if value.trim().is_empty() || value.chars().any(char::is_control) {
-                    return Err(format!("Line {}: enter a single-line expansion", index + 1));
-                }
-                key.trim()
-            } else {
-                line
-            };
-            if word.is_empty() || word.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            if self.kind == RuleKind::Abbreviations {
+                abbreviation_parts(line)
+                    .map_err(|reason| format!("Line {}: {reason}", index + 1))?;
+            } else if line.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(format!("Line {}: enter one word without spaces", index + 1));
             }
         }
@@ -3813,8 +3820,15 @@ mod rule_editor_tests {
         assert!(editor.save().unwrap_err().contains("changed since opening"));
         assert!(std::fs::read(&path).unwrap().is_empty());
         let mut editor = RuleEditor::open(RuleKind::Abbreviations).unwrap();
-        editor.text = "btw = by the way\nshalom = שלום עולם\nsig\tname = title\n".into();
+        editor.text =
+            "btw = by the way\nshalom = שלום עולם\nsig\tname = title\ncode = x\ty\n".into();
         editor.save().unwrap();
+        assert_eq!(abbreviation("code").as_deref(), Some("x\ty"));
+        let saved = editor.text.clone();
+        editor.text.push_str("bad = x\u{2028}y\n");
+        assert!(editor.save().unwrap_err().contains("Line 5"));
+        assert_eq!(read_user_file("abbrev.txt"), saved);
+        editor.text = saved;
         assert_eq!(abbreviation("btw").as_deref(), Some("by the way"));
         assert_eq!(abbreviation("shalom").as_deref(), Some("שלום עולם"));
         assert_eq!(abbreviation("sig").as_deref(), Some("name = title"));
