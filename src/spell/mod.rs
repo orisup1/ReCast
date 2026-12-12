@@ -188,6 +188,8 @@ const MAX_AUTOMATIC_CONTEXT_DISCOUNT: f32 = 8.0;
 /// A wider candidate pool must not make the literal token less plausible solely
 /// because more target words are admitted to the search.
 const KEEP_ORIGINAL_MAX_RANK: u32 = 50_000;
+/// Only the most frequent targets can displace an unranked dictionary word.
+const UNATTESTED_MAX_RANK: u32 = 1_000;
 
 /// Only reviewed three-letter transpositions bypass the default length guard.
 pub(crate) fn is_reviewed_short_transposition(word: &str) -> bool {
@@ -487,16 +489,20 @@ fn keep_original(
             score(COST_DOUBLE, rank, word),
             "the original is frequency-attested",
         )
+    } else if dict.contains(word) {
+        // Treat dictionary membership as evidence for keeping the spelling.
+        // Use the same slip cost as an observed token and compare against
+        // the weakest eligible target, independent of the user's rank limit.
+        (
+            score(COST_DOUBLE, UNATTESTED_MAX_RANK, word),
+            "the original is an unranked dictionary word",
+        )
     } else if let Some(rank) = lexicon::compound_rank(word, dict, freq) {
         (
             score(2 * COST_EDIT, rank, word),
             "both compound components are trusted",
         )
-    } else if word.len() <= 4
-        && word.bytes().any(is_vowel)
-        && !dict.contains(word)
-        && !phrase_evidence
-    {
+    } else if word.len() <= 4 && word.bytes().any(is_vowel) && !phrase_evidence {
         // Short unknown words are also names and handles. A common, cheap slip
         // can beat this score; a merely unique rare suggestion cannot.
         (
@@ -743,7 +749,7 @@ fn assess_with_visible_context(
         }
         lexicon::Trust::Unattested => {
             budget = budget.min(COST_VOWEL);
-            max_rank = max_rank.min(1_000);
+            max_rank = max_rank.min(UNATTESTED_MAX_RANK);
         }
         lexicon::Trust::Unknown => {}
     }
@@ -2595,6 +2601,21 @@ mod tests {
             fix("supino", dict(&["suing"]), freq(&[("suing", 9_986)])),
             None
         );
+    }
+
+    #[test]
+    fn unranked_dictionary_words_compete_with_common_near_matches() {
+        let d = dict(&["stagy", "stay", "kilp", "kill", "tabel", "table"]);
+        let f = freq(&[("stay", 219), ("kill", 243), ("table", 816)]);
+        for (word, candidate) in [("stagy", "stay"), ("kilp", "kill"), ("tabel", "table")] {
+            let result = assess_with(word, d, f, 4, 50_000, 3);
+            assert_eq!(result.correction, None, "{word}: {}", result.details);
+            assert_eq!(result.best.unwrap().text, candidate);
+            assert!(result.details.contains("unranked dictionary word"));
+            assert!(correction_suggestions(word, d, f, None)
+                .iter()
+                .any(|s| s == candidate));
+        }
     }
 
     #[test]

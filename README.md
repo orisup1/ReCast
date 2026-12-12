@@ -34,7 +34,9 @@ editor’s range API. Unverifiable edits are skipped. On macOS, `recast --status
 reports the last word edit’s verification stage without including typed text.
 Windows native Edit/RichEdit controls also decline keyboard fallback after a
 failed native match. Linux honors an explicit password-field refusal from its
-accessibility helper instead of falling through to keyboard injection.
+accessibility helper. For native Linux edits, ReCast checks both the affected
+text and the change in character count before deleting the original. This
+protects adjacent repeated words when an editor overwrites text on insertion.
 Cycling suggestions and undo also match the whole word; undo restores exactly
 what you typed.
 Enter clears typing context. It dismisses a macOS preview or keeps the suggestion
@@ -73,7 +75,9 @@ digits or internal punctuation. It uses word frequency and weighted typo costs;
 the previous finished word can resolve close candidates using bounded phrase
 evidence. Keeping the original token also competes with a replacement: frequency
 evidence, short unknown words, and trusted compound components can prevent an
-otherwise unique suggestion from winning. Reviewed nonword misspellings remain
+otherwise unique suggestion from winning. An unranked dictionary word such as
+`stagy` now needs stronger evidence to change to a common word such as `stay`.
+You can still request spelling alternatives manually. Reviewed nonword misspellings remain
 repairable even when the broad layout dictionary contains them; valid rare words
 and regional variants are not added to that reviewed list. Regular inflections
 reuse those reviewed errors only when the corrected form has dictionary and
@@ -483,9 +487,11 @@ speculative two-edit repairs of long words are limited to rank 15,000. Completio
 defaults to prefixes of at least 2 characters and rank 100,000.
 Short layout switches accept ranks up to 30,000, or 50,000 after at least two
 confirmed words in the target language; `short = false` restricts them
-to ranks up to 500. Homograph overrides accept alternate readings ranked up to
-5,000, requiring a tenfold frequency advantage without language history;
-`freq = false` disables the frequency tie-break between valid readings in both layouts.
+to ranks up to 500. When both layouts produce recognized words, the alternate
+reading must rank within 500 for up to four letters or 5,000 for longer words
+and have a tenfold frequency advantage over a ranked original. After two
+confirmed words in the target language, the limits relax to rank 20,000
+and a twofold advantage. `freq = false` disables this tie-break.
 
 Choose **Balanced**, **Prefer English**, or **Prefer Hebrew** from **Language
 preference** in the tray/menubar, **Settings > General**, or the Linux window.

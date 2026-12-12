@@ -158,13 +158,10 @@ impl History {
 // layouts we normally keep the current layout; we only override that when the
 // OTHER reading is decisively the one the user more likely meant.
 //
-// Two sets of thresholds, because the question is a different one depending on
-// what came before. With no run to go on, the only thing arguing for the other
-// layout is the word itself, and the bar is high enough that it almost never
-// fires. With the run already in the other language, the same evidence arrives
-// on top of a standing reason to believe the user is writing that language, and
-// holding out for a top-2000 word ten times commoner than the alternative would
-// be ignoring most of what we know.
+// At up to four letters, names and abbreviations often collide with valid
+// words in the other layout. With no supporting run, require a very common
+// target even when ordinary short-word switching is enabled.
+const SHORT_HOMOGRAPH_MAX: usize = 4;
 const FREQ_COMMON_MAX: u32 = 5_000; // the "other" reading must rank at least this common
 const FREQ_RARER_FACTOR: u32 = 10; // and be >= this many times more common than current
 
@@ -197,6 +194,8 @@ fn other_decisively_more_common(
     }
     let (common_max, rarer_factor) = if run.favours(other) {
         (FREQ_COMMON_MAX_RUN, FREQ_RARER_FACTOR_RUN)
+    } else if oth_text.chars().count() <= SHORT_HOMOGRAPH_MAX {
+        (SHORT_COMMON_MAX, FREQ_RARER_FACTOR)
     } else {
         (FREQ_COMMON_MAX, FREQ_RARER_FACTOR)
     };
@@ -5435,10 +5434,40 @@ mod tests {
     }
 
     #[test]
+    fn short_homographs_need_a_very_common_target_or_an_established_run() {
+        for (english, hebrew, current) in [
+            ("burt", "נורא", Language::English),
+            ("crts", "בראד", Language::English),
+            ("rh", "רי", Language::English),
+            ("bar", "נשר", Language::Hebrew),
+        ] {
+            let other = current.other();
+            let decide = |len| {
+                decide_known(
+                    english,
+                    hebrew,
+                    current,
+                    Run {
+                        lang: Some(other),
+                        len,
+                    },
+                    en_dict(),
+                    he_dict(),
+                    en_freq(),
+                    he_freq(),
+                )
+            };
+            assert_eq!(decide(0), None, "{english} / {hebrew}");
+            assert_eq!(decide(1), None, "{english} / {hebrew}");
+            assert_eq!(decide(RUN_MIN), Some(other), "{english} / {hebrew}");
+        }
+    }
+
+    #[test]
     fn homograph_switches_to_far_more_common_reading() {
         // Both readings are real words. In Hebrew layout, but the current
         // reading ("עט") is rare/unranked while the English reading ("go") is a
-        // top-2000 word → the frequency tie-break switches to English.
+        // top-500 word, so the frequency tie-break switches to English.
         let en = dict(&["go"]);
         let he = dict(&["עט"]);
         let en_f = freq(&[("go", 30)]); // very common
