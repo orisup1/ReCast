@@ -870,26 +870,64 @@ fn flush_profile() -> std::io::Result<()> {
     write_private(&path, &out)
 }
 
-/// Only the background writer calls this. Clear before snapshotting so changes
-/// arriving during a save remain dirty; failed writes are retried next time.
+/// Clear before snapshotting so changes arriving during a save remain dirty.
+/// Failed writes are retried next time.
 fn flush_if_dirty(dirty: &AtomicBool, flush: impl FnOnce() -> std::io::Result<()>) {
     if dirty.swap(false, Ordering::Relaxed) && flush().is_err() {
         dirty.store(true, Ordering::Relaxed);
     }
 }
 
-/// Periodic flush of all personal data.
+/// Wait for any periodic save before taking the final snapshot. Otherwise an
+/// older snapshot could overwrite the final one, or exit could interrupt it.
+pub(crate) fn flush_pending() {
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = crate::types::lock_forgiving(&WRITER);
+    let config = Config::global();
+    if config.personal_enabled {
+        flush_if_dirty(&FREQ_DIRTY, flush_personal_freq);
+        flush_if_dirty(&CONFUSIONS_DIRTY, flush_confusions);
+        flush_if_dirty(&PROFILE_DIRTY, flush_profile);
+    }
+    if config.rule_stats_enabled {
+        flush_if_dirty(&RULE_STATS_DIRTY, flush_rule_stats);
+        flush_if_dirty(&ABSTAIN_DIRTY, flush_abstain_stats);
+        flush_if_dirty(&USE_DIRTY, flush_usefulness);
+    }
+}
+
+/// The dashboard handles SIGTERM itself so it can restore the terminal first.
+/// Other Unix listeners receive stop requests outside the UI event loop.
+#[cfg(unix)]
+pub(crate) fn flush_on_stop() {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    if !enabled() && !Config::global().rule_stats_enabled {
+        return;
+    }
+    let mut signals = match signal_hook::iterator::Signals::new([SIGTERM, SIGINT]) {
+        Ok(signals) => signals,
+        Err(error) => {
+            eprintln!("Cannot save pending data on a stop signal: {error}");
+            return;
+        }
+    };
+    std::thread::Builder::new()
+        .name("recast-shutdown".into())
+        .spawn(move || {
+            if signals.forever().next().is_some() {
+                flush_pending();
+                std::process::exit(0);
+            }
+        })
+        .expect("start ReCast shutdown worker");
+}
+
 fn spawn_periodic_flusher() {
     std::thread::Builder::new()
         .name("recast-personal-flush".into())
         .spawn(|| loop {
             std::thread::sleep(FLUSH_INTERVAL);
-            flush_if_dirty(&FREQ_DIRTY, flush_personal_freq);
-            flush_if_dirty(&CONFUSIONS_DIRTY, flush_confusions);
-            flush_if_dirty(&PROFILE_DIRTY, flush_profile);
-            flush_if_dirty(&RULE_STATS_DIRTY, flush_rule_stats);
-            flush_if_dirty(&ABSTAIN_DIRTY, flush_abstain_stats);
-            flush_if_dirty(&USE_DIRTY, flush_usefulness);
+            flush_pending();
         })
         .ok();
 }
@@ -1115,6 +1153,106 @@ fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_before_the_first_interval_saves_pending_data() {
+        const CHILD: &str = "RECAST_TEST_EARLY_STOP";
+        if std::env::var_os(CHILD).is_some() {
+            Config::update_live(|cfg| {
+                cfg.personal_enabled = true;
+                cfg.rule_stats_enabled = true;
+            });
+            init();
+            flush_on_stop();
+            record_word("keyboard");
+            record_explicit_confusion("hte", "the");
+            record_key_press("a", SystemTime::now());
+            record_rule("spelling", false);
+            record_abstain(crate::types::Abstain {
+                tag: "english_no_candidate",
+                lead: None,
+            });
+            let root = config_dir().unwrap();
+            println!(
+                "\nTest directory: {}",
+                root.file_name().unwrap().to_str().unwrap()
+            );
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
+            std::thread::sleep(Duration::from_secs(5));
+            panic!("stop request did not exit");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "personal::tests::stopping_before_the_first_interval_saves_pending_data",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let name = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("Test directory: "))
+            .unwrap();
+        assert!(name.starts_with("recast-tests-") && !name.contains('/'));
+        let root = std::env::temp_dir().join(name);
+        let dir = root.join(PERSONAL_DIR);
+        let read = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let freq = read(PERSONAL_FREQ_FILE);
+        let pairs = read(CONFUSIONS_FILE);
+        let profile = read(PROFILE_FILE);
+        let rules = read(RULE_STATS_FILE);
+        let abstains = read(ABSTAIN_FILE);
+        let uses = read(USEFULNESS_FILE);
+        std::fs::remove_dir_all(root).unwrap();
+        assert!(
+            output.status.success(),
+            "{}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(parse_freq_file(&freq).get("keyboard"), Some(&1));
+        assert_eq!(parse_confusions_file(&pairs)["hte"]["the"].count, 3);
+        assert!(profile.contains("total_keys: 1"));
+        assert_eq!(parse_rule_stats(&rules)[2], [1, 0]);
+        assert_eq!(parse_abstain_stats(&abstains)[0], [1, 0]);
+        assert_eq!(parse_usefulness(&uses)[5], 1);
+    }
+
+    #[test]
+    fn final_save_respects_independent_opt_ins() {
+        const CHILD: &str = "RECAST_TEST_FINAL_SAVE";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "personal::tests::final_save_respects_independent_opt_ins",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = data_dir().unwrap();
+        flush_pending();
+        assert!(!dir.exists());
+        Config::update_live(|cfg| cfg.rule_stats_enabled = true);
+        init();
+        record_word("privateword");
+        record_rule("layout", false);
+        flush_pending();
+        assert_eq!(parse_rule_stats(&read_personal(RULE_STATS_FILE))[0], [1, 0]);
+        assert!(!dir.join(PERSONAL_FREQ_FILE).exists());
+        assert!(!dir.join(CONFUSIONS_FILE).exists());
+        assert!(!dir.join(PROFILE_FILE).exists());
+        record_rule("layout", true);
+        flush_pending();
+        assert_eq!(parse_rule_stats(&read_personal(RULE_STATS_FILE))[0], [1, 1]);
+        std::fs::remove_dir_all(config_dir().unwrap()).unwrap();
+    }
 
     #[test]
     fn timing_uses_event_intervals_and_discards_pending_samples_on_reset() {

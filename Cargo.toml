@@ -49,6 +49,7 @@ ratatui = { version = "0.26", features = ["crossterm"] }
 # `inotify` powers the list watcher on Linux (complete::watch_forever) and
 # `signal` lets --stop send SIGTERM directly instead of forking /bin/kill.
 nix = { version = "0.27", features = ["process", "fs", "inotify", "signal"] }
+signal-hook = "0.3" # Notify the shutdown worker without doing file I/O in a signal handler.
 
 [target.'cfg(target_os = "macos")'.dependencies]
 dispatch = "0.2" # already in the dependency graph; Carbon input sources require the main queue

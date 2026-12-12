@@ -127,6 +127,10 @@ pub fn run(control: Arc<AppControl>) {
     let mut balloon_until: Option<Instant> = None;
 
     event_loop.run(move |event, target, control_flow| {
+        if matches!(event, Event::LoopDestroyed) {
+            crate::personal::flush_pending();
+            return;
+        }
         *control_flow = ControlFlow::WaitUntil(Instant::now() + STATUS_REFRESH);
         if let Some(app) = super::active_application() {
             last_app = Some(app);
@@ -478,6 +482,8 @@ pub fn run(control: Arc<AppControl>) {
             } else if event.id == *about_item.id() {
                 show_about();
             } else if event.id == *quit_item.id() {
+                // Booting out a managed LaunchAgent can terminate us immediately.
+                crate::personal::flush_pending();
                 #[cfg(target_os = "macos")]
                 if let Err(error) = crate::daemon::stop_launch_agent(process::id()) {
                     crate::notify::notify("Could not quit ReCast", &error.to_string());

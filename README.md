@@ -715,6 +715,11 @@ These counters contain no words or application IDs, flush about every 30 seconds
 and appear in `recast --status`. The counts support acceptance and undo ratios;
 they do not automatically retune ranking. `--clear-personal-data` removes them.
 
+ReCast also saves pending changes to enabled statistics and personalization
+files when you quit from the tray, close the Linux control window, exit the
+terminal dashboard, or use `recast --stop` on Linux or macOS. A forced shutdown
+can still lose changes since the last save.
+
 `RECAST_PERSONAL=1` saves word/correction data and aggregate key timings under
 `personal/`. On Linux and in Windows controls without supported password-field
 detection, the word data can include sensitive text. Personal files are user-only

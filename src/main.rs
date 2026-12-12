@@ -381,6 +381,9 @@ fn main() {
 
     #[cfg(target_os = "windows")]
     platform::windows::start(en, he, control, with_gui);
+
+    // The terminal dashboard and Linux control window return here on close.
+    personal::flush_pending();
 }
 
 /// Make sure this is the only ReCast running, and say what that took.

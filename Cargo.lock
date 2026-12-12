@@ -2998,6 +2998,7 @@ dependencies = [
  "ratatui",
  "rdev",
  "serde_json",
+ "signal-hook",
  "tao",
  "tray-icon",
  "wayland-client",

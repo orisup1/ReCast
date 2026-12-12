@@ -1027,6 +1027,7 @@ pub fn start(en: Dict, he: Dict, control: Arc<AppControl>, with_gui: bool) {
         eprintln!("Failed to write pidfile: {error}");
     }
     super::start_background_tasks(&control);
+    crate::personal::flush_on_stop();
     crate::platform::tray::run(control);
     candidate_strip::shutdown();
 }

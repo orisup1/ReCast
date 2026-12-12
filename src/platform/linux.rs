@@ -555,6 +555,9 @@ pub fn start(
         }
     }
     super::start_background_tasks(&control);
+    if !with_gui || with_window {
+        crate::personal::flush_on_stop();
+    }
 
     if !with_window && !with_gui {
         run(en, he, control, injector);
