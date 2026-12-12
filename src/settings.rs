@@ -25,10 +25,8 @@
 //! and the two spellings of a setting can never drift apart — [`file_key`] is
 //! the only place the mapping exists.
 //!
-//! Read once, at startup, into a `OnceLock`: the callers ([`crate::config`] and
-//! [`crate::timing`]) both cache what they build from it, and one of them is
-//! consulted inside the loop that paces individual keystrokes. Editing the file
-//! takes a restart — unlike `abbrev.txt`/`ignore.txt`, which are watched.
+//! Read once at startup. Live settings saves update the cached keys used by
+//! diagnostics. External edits take effect on restart.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -179,7 +177,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
             }
         }
     }
-    save_values(&path, previous.as_deref(), &[(key, value)])
+    save_live_values(&path, previous.as_deref(), &[(key, value)])
         .map_err(|e| format!("Could not save settings: {e}"))?;
     crate::config::Config::update_live(|cfg| *cfg = candidate);
     if key == "exclude_apps" {
@@ -201,6 +199,21 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
 fn save_value(path: &std::path::Path, key: &str, value: &str) -> std::io::Result<()> {
     let previous = read_optional_user_text(path)?;
     save_values(path, previous.as_deref(), &[(key, value)])
+}
+
+fn save_live_values(
+    path: &std::path::Path,
+    previous: Option<&str>,
+    values: &[(&str, &str)],
+) -> std::io::Result<()> {
+    save_values(path, previous, values)?;
+    // Only these keys were applied to the running instance. Other settings
+    // may have changed on disk since startup.
+    let mut cache = parsed();
+    for &(key, value) in values {
+        cache.settings.insert(key.to_owned(), value.to_owned());
+    }
+    Ok(())
 }
 
 fn save_values(
@@ -387,7 +400,7 @@ pub fn set_app_mode(
         AppMode::ManualOnly => manual.push(id),
         AppMode::Full => {}
     }
-    save_values(
+    save_live_values(
         &path,
         previous.as_deref(),
         &[
@@ -426,9 +439,11 @@ fn file_key(env_key: &str) -> String {
 ///
 /// A missing file is optional. Read errors must stop startup because falling
 /// back could silently discard application exclusions.
-fn parsed() -> &'static Parsed {
-    static PARSED: OnceLock<Parsed> = OnceLock::new();
-    PARSED.get_or_init(|| file_path().map_or_else(Parsed::default, |path| load_file(&path)))
+fn parsed() -> std::sync::MutexGuard<'static, Parsed> {
+    static PARSED: OnceLock<Mutex<Parsed>> = OnceLock::new();
+    crate::types::lock_forgiving(PARSED.get_or_init(|| {
+        Mutex::new(file_path().map_or_else(Parsed::default, |path| load_file(&path)))
+    }))
 }
 
 fn load_file(path: &std::path::Path) -> Parsed {
@@ -442,12 +457,8 @@ fn load_file(path: &std::path::Path) -> Parsed {
 }
 
 /// Check the same cached read used by every setting, before stopping peers.
-pub fn check_readable() -> Result<(), &'static str> {
-    parsed().read_error.as_deref().map_or(Ok(()), Err)
-}
-
-fn table() -> &'static HashMap<String, String> {
-    &parsed().settings
+pub fn check_readable() -> Result<(), String> {
+    parsed().read_error.clone().map_or(Ok(()), Err)
 }
 
 /// What one config file amounts to: the settings in it, and the lines that
@@ -539,7 +550,8 @@ pub fn lookup(env_key: &str) -> Option<(String, Source)> {
     if let Ok(value) = std::env::var(env_key) {
         return Some((value, Source::Env));
     }
-    table()
+    parsed()
+        .settings
         .get(&file_key(env_key))
         .map(|v| (v.clone(), Source::File))
 }
@@ -665,13 +677,18 @@ pub fn complaints(numeric_keys: &[&str], boolean_keys: &[&str], all_keys: &[&str
     // file parses, the daemon starts, and the setting the user came to change
     // is exactly as it was.
     let known: Vec<String> = all_keys.iter().map(|k| file_key(k)).collect();
-    let mut unknown: Vec<&String> = table().keys().filter(|k| !known.contains(k)).collect();
+    let cache = parsed();
+    let mut unknown: Vec<&String> = cache
+        .settings
+        .keys()
+        .filter(|k| !known.contains(k))
+        .collect();
     unknown.sort();
     for key in unknown {
         out.push(format!("{key} in config.toml is not a ReCast setting."));
     }
 
-    for line in &parsed().malformed {
+    for line in &cache.malformed {
         out.push(format!(
             "config.toml line {line} has no `=` on it — skipped."
         ));

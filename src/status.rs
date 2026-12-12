@@ -657,6 +657,8 @@ mod tests {
                 ])
                 .env(CHILD, "1")
                 .env("RECAST_LAYOUT_BACKEND", "none")
+                .env_remove("RECAST_PREFER")
+                .env_remove("RECAST_SPELL_DIST")
                 .output()
                 .unwrap();
             assert!(
@@ -667,7 +669,10 @@ mod tests {
             );
             return;
         }
-        let control = AppControl::new_for_test();
+        let settings_path = settings::file_path().unwrap();
+        std::fs::create_dir_all(settings_path.parent().unwrap()).unwrap();
+        std::fs::write(&settings_path, "prefer = typo\n").unwrap();
+        let control = AppControl::new_with_config(config::Config::from_env());
         config::Config::update_live(|cfg| cfg.spell_enabled = false);
         control
             .layout_only_apps
@@ -686,6 +691,14 @@ mod tests {
                 report(&control, "Paused", Some("editor.exe"))
             })
             .unwrap();
+            // A live save must resolve its own warning without loading unrelated disk edits.
+            std::fs::write(
+                settings::file_path().unwrap(),
+                "prefer = typo\nspell_dist = 1\n",
+            )
+            .unwrap();
+            settings::set_live(&control, "prefer", "hebrew").unwrap();
+            assert_eq!(settings::get("RECAST_SPELL_DIST"), None);
             control.set_enabled(false).unwrap();
             control.listener_ready.store(false, Ordering::Relaxed);
             let (stream, _) = listener.accept().unwrap();
@@ -713,6 +726,7 @@ mod tests {
             "seconds remaining",
             "paused in:      editor.exe",
             "spelling             off",
+            "prefer in config.toml",
             "memory:",
         ] {
             assert!(text.contains(expected), "{text}");
@@ -722,14 +736,17 @@ mod tests {
             "status:         Disabled",
             "correction:     disabled",
             "listener:       unavailable",
+            "language preference  Prefer Hebrew",
         ] {
             assert!(text.contains(expected), "{text}");
         }
         assert!(!text.contains("seconds remaining"));
+        assert!(!text.contains("prefer in config.toml"), "{text}");
         let text = query(&path, pid).unwrap();
         assert!(text.contains("status:         Disabled"), "{text}");
         assert!(text.ends_with("[Live status truncated]\n"));
         server.join().unwrap();
+        std::fs::remove_file(settings_path).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
