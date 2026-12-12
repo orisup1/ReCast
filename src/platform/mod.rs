@@ -241,11 +241,8 @@ fn status_summary<P: engine::Platform>(
     if control.word_rules_open() {
         return "Paused while editing word rules — save or cancel the editor to resume.".into();
     }
-    if let Some(left) = control.pause_remaining() {
-        return format!(
-            "Paused · {} min remaining — choose Resume to continue now.",
-            left.as_secs() / 60 + 1
-        );
+    if let crate::types::PauseAction::Resume { minutes } = control.pause_action() {
+        return format!("Paused · {minutes} min remaining — choose Resume to continue now.");
     }
     if !control
         .listener_ready

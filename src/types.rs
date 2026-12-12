@@ -446,6 +446,53 @@ impl LiveLog {
     }
 }
 
+/// Capture the action when drawing the control. A queued Resume click can
+/// arrive after the timer expires and must never start another pause.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseAction {
+    Pause,
+    Resume { minutes: u64 },
+}
+
+impl PauseAction {
+    const MINUTES: u64 = 30;
+
+    fn from_remaining(left: Option<Duration>) -> Self {
+        match left {
+            Some(left) => Self::Resume {
+                minutes: remaining_seconds(left).div_ceil(60),
+            },
+            None => Self::Pause,
+        }
+    }
+
+    pub fn resumes(self) -> bool {
+        matches!(self, Self::Resume { .. })
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Pause => format!("Pause for {} minutes", Self::MINUTES),
+            Self::Resume { minutes } => format!("Resume (paused, {minutes} min left)"),
+        }
+    }
+
+    pub fn apply(self, control: &AppControl) {
+        match self {
+            Self::Pause if control.is_enabled() => {
+                control.pause_for(Duration::from_secs(Self::MINUTES * 60))
+            }
+            Self::Pause => (),
+            Self::Resume { .. } => control.resume(),
+        }
+    }
+}
+
+pub fn remaining_seconds(left: Duration) -> u64 {
+    left.as_secs()
+        .saturating_add(u64::from(left.subsec_nanos() != 0))
+}
+
 /// Shared runtime state between the keyboard listener and the optional GUI.
 pub struct AppControl {
     pub excluded_apps: Mutex<Vec<String>>,
@@ -646,6 +693,10 @@ impl AppControl {
         if let Ok(mut until) = self.paused_until.lock() {
             *until = None;
         }
+    }
+
+    pub fn pause_action(&self) -> PauseAction {
+        PauseAction::from_remaining(self.pause_remaining())
     }
 
     /// How much of a pause is left, or `None` if none is running. Clears the
@@ -1049,6 +1100,39 @@ mod tests {
         assert!(c.tighten_hint().is_some(), "five of fifteen");
         c.record_fix("x", "y", FixKind::Spelling);
         assert!(c.tighten_hint().is_none(), "five of sixteen");
+    }
+
+    #[test]
+    fn pause_controls_keep_the_displayed_action_after_expiry() {
+        let c = control();
+        let pause = c.pause_action();
+        pause.apply(&c);
+        let resume = c.pause_action();
+        assert_eq!(resume, PauseAction::Resume { minutes: 30 });
+        let deadline = *c.paused_until.lock().unwrap();
+        pause.apply(&c);
+        assert_eq!(*c.paused_until.lock().unwrap(), deadline);
+        *c.paused_until.lock().unwrap() = Some(Instant::now());
+        assert!(c.is_enabled());
+        resume.apply(&c);
+        assert!(c.is_enabled());
+    }
+
+    #[test]
+    fn pause_countdowns_round_up_only_partial_units() {
+        for (left, minutes) in [
+            (Duration::from_nanos(1), 1),
+            (Duration::from_secs(60), 1),
+            (Duration::from_millis(60_001), 2),
+            (Duration::from_secs(1800), 30),
+        ] {
+            assert_eq!(
+                PauseAction::from_remaining(Some(left)),
+                PauseAction::Resume { minutes }
+            );
+        }
+        assert_eq!(remaining_seconds(Duration::from_millis(1)), 1);
+        assert_eq!(remaining_seconds(Duration::from_secs(60)), 60);
     }
 
     #[test]

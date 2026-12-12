@@ -183,13 +183,13 @@ impl eframe::App for App {
                 ui.group(|ui| {
                 ui.label("Pause correction");
                 ui.add_enabled_ui(enabled, |ui| {
-                if let Some(left) = self.control.pause_remaining() {
-                    if ui.button(format!("Resume (paused, {} min left)", left.as_secs() / 60 + 1)).clicked() {
-                        self.control.resume();
+                let pause = self.control.pause_action();
+                // Expiry between pointer down and up changes the action.
+                ui.push_id(("timed-pause", pause.resumes()), |ui| {
+                    if ui.button(pause.label()).clicked() {
+                        pause.apply(&self.control);
                     }
-                } else if ui.button("Pause for 30 minutes").clicked() {
-                    self.control.pause_for(Duration::from_secs(30 * 60));
-                }
+                });
 
                 if let Some(id) = self.control.paused_app() {
                     if ui.button(format!("Resume in {id}")).clicked() {

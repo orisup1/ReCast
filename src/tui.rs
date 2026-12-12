@@ -7,7 +7,7 @@
 
 mod startup;
 
-use crate::types::{AppControl, Correction};
+use crate::types::{AppControl, Correction, PauseAction};
 use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,10 +26,6 @@ use ratatui::{
     widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Tabs, Wrap},
     Frame, Terminal,
 };
-
-/// How long a pause started from the TUI lasts — the same half hour the tray
-/// offers, so the two UIs mean the same thing by the word.
-const PAUSE_LENGTH: Duration = Duration::from_secs(30 * 60);
 
 #[cfg(target_os = "linux")]
 static STOP_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -84,6 +80,7 @@ pub fn run_tui(control: Arc<AppControl>) -> std::io::Result<()> {
         let backend = CrosstermBackend::new(&mut stdout);
         let mut terminal = Terminal::new(backend)?;
         let app = App {
+            pause: control.pause_action(),
             control,
             start: Instant::now(),
             tab: 0,
@@ -106,6 +103,7 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
         if STOP_REQUESTED.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
+        app.pause = app.control.pause_action();
         terminal.draw(|f| {
             intro = intro && startup::draw(f, app.start.elapsed(), depth);
             if !intro {
@@ -135,13 +133,7 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
                         app.settings_error = app.control.set_enabled(enabled).err();
                     }
                     // Pause for a while, or end a pause already running.
-                    KeyCode::Char('p') if app.control.is_switched_on() => {
-                        if app.control.pause_remaining().is_some() {
-                            app.control.resume();
-                        } else {
-                            app.control.pause_for(PAUSE_LENGTH);
-                        }
-                    }
+                    KeyCode::Char('p') => app.pause.apply(&app.control),
                     // Re-read abbrev.txt / ignore.txt now rather than waiting
                     // for the watcher's next pass.
                     KeyCode::Char('r') => crate::complete::reload_user_files(),
@@ -181,7 +173,7 @@ fn command_key(event: Event) -> Option<KeyCode> {
 }
 
 fn ui(f: &mut Frame, app: &App) {
-    let enabled = app.control.is_enabled();
+    let enabled = app.control.is_switched_on() && !app.pause.resumes();
     let uptime = app.start.elapsed().as_secs();
     let history = app.control.history();
 
@@ -344,12 +336,11 @@ fn render_info(
                 .add_modifier(Modifier::BOLD),
         ))
         .title_alignment(Alignment::Center);
-    let enabled = app.control.is_enabled();
-    let paused = app.control.pause_remaining();
-    let state = match paused {
-        Some(left) => format!("[PAUSED {} min]", left.as_secs() / 60 + 1),
-        None if enabled => "[ON]".to_string(),
-        None => "[OFF]".to_string(),
+    let enabled = app.control.is_switched_on() && !app.pause.resumes();
+    let state = match app.pause {
+        PauseAction::Resume { minutes } => format!("[PAUSED {minutes} min]"),
+        PauseAction::Pause if enabled => "[ON]".to_string(),
+        PauseAction::Pause => "[OFF]".to_string(),
     };
     let mut text = vec![
         Line::from(vec![
@@ -485,6 +476,7 @@ fn render_help(f: &mut Frame, area: ratatui::layout::Rect, normal: &Style) {
 
 struct App {
     control: Arc<AppControl>,
+    pause: PauseAction,
     start: Instant,
     tab: usize,
     settings_error: Option<String>,

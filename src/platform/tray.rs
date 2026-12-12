@@ -12,12 +12,6 @@ use crate::types::AppControl;
 /// How often the menu's counters are refreshed while idle.
 const STATUS_REFRESH: Duration = Duration::from_millis(750);
 
-/// How long "Pause" pauses for. Long enough to get through the thing that
-/// prompted it (a terminal session, a password-heavy form, dictating a name),
-/// short enough that forgetting to switch it back on isn't a silent week
-/// without corrections — which is the failure mode of a plain Disable.
-const PAUSE_LENGTH: Duration = Duration::from_secs(30 * 60);
-
 /// Run the native menu and its modeless windows on the main thread.
 pub fn run(control: Arc<AppControl>) {
     let mut builder = EventLoopBuilder::new();
@@ -51,9 +45,11 @@ pub fn run(control: Arc<AppControl>) {
         (mode, item)
     });
     let pause_menu = Submenu::new("Pause correction", true);
-    let pause_item = MenuItem::new(pause_label(None), true, None);
+    let mut menu_enabled = control.is_switched_on();
+    let mut pause_action = control.pause_action();
+    let pause_item = MenuItem::new(pause_action.label(), menu_enabled, None);
     let app_pause_item = MenuItem::new("Pause in application (waiting for focus)", false, None);
-    let toggle_item = MenuItem::new(toggle_label(control.is_switched_on()), true, None);
+    let toggle_item = MenuItem::new(toggle_label(menu_enabled), true, None);
     pause_menu.append(&pause_item).expect("append timed pause");
 
     pause_menu
@@ -194,9 +190,14 @@ pub fn run(control: Arc<AppControl>) {
                     item.set_checked(mode == Some(*value));
                 }
             }
-            recovery_item.set_text(if !control.is_switched_on() {
+            menu_enabled = control.is_switched_on();
+            pause_action = control.pause_action();
+            let paused_app = control.paused_app();
+            menu_resumes_app = paused_app.is_some();
+            let paused = pause_action.resumes() || menu_resumes_app;
+            recovery_item.set_text(if !menu_enabled {
                 "Enable correction"
-            } else if control.pause_remaining().is_some() || control.paused_app().is_some() {
+            } else if paused {
                 "Resume correction"
             } else if super::tray_icon::state(&health) == super::tray_icon::State::Attention {
                 if cfg!(target_os = "macos") {
@@ -212,24 +213,20 @@ pub fn run(control: Arc<AppControl>) {
                 item.set_checked(*value == preference);
             }
             conservative_item.set_enabled(control.tighten_hint().is_some());
-            pause_menu.set_text(
-                if control.pause_remaining().is_some() || control.paused_app().is_some() {
-                    "Resume / pause correction"
-                } else {
-                    "Pause correction"
-                },
-            );
-            pause_item.set_text(pause_label(control.pause_remaining()));
-            toggle_item.set_text(toggle_label(control.is_switched_on()));
-            pause_item.set_enabled(control.is_switched_on());
-            let paused_app = control.paused_app();
-            menu_resumes_app = paused_app.is_some();
+            pause_menu.set_text(if paused {
+                "Resume / pause correction"
+            } else {
+                "Pause correction"
+            });
+            pause_item.set_text(pause_action.label());
+            toggle_item.set_text(toggle_label(menu_enabled));
+            pause_item.set_enabled(menu_enabled);
             if let Some(id) = paused_app {
                 app_pause_item.set_text(format!("Resume in {id}"));
                 app_pause_item.set_enabled(true);
             } else if let Some((name, _)) = &menu_app {
                 app_pause_item.set_text(format!("Pause in {name} until I switch away"));
-                app_pause_item.set_enabled(control.is_switched_on());
+                app_pause_item.set_enabled(menu_enabled);
             }
             if let Some(tray) = &tray {
                 let _ = tray.set_tooltip(Some(format!("ReCast — {health}")));
@@ -369,7 +366,7 @@ pub fn run(control: Arc<AppControl>) {
                     crate::notify::notify("Settings unchanged", &error);
                 }
             } else if event.id == *toggle_item.id() {
-                if let Err(error) = control.set_enabled(!control.is_switched_on()) {
+                if let Err(error) = control.set_enabled(!menu_enabled) {
                     crate::notify::notify("Correction switch not saved", &error);
                 }
             } else if event.id == *app_pause_item.id() {
@@ -379,20 +376,20 @@ pub fn run(control: Arc<AppControl>) {
                     control.pause_in_app(id);
                 }
             } else if event.id == *pause_item.id() {
-                if control.pause_remaining().is_some() {
-                    control.resume();
-                } else {
-                    control.pause_for(PAUSE_LENGTH);
-                }
-            } else if event.id == *recovery_item.id() && !control.is_switched_on() {
+                pause_action.apply(&control);
+            } else if event.id == *recovery_item.id() && !menu_enabled {
                 if let Err(error) = control.set_enabled(true) {
                     crate::notify::notify("Correction switch not saved", &error);
                 }
             } else if event.id == *recovery_item.id()
-                && (control.pause_remaining().is_some() || control.paused_app().is_some())
+                && (pause_action.resumes() || menu_resumes_app)
             {
-                control.resume();
-                control.resume_app();
+                if pause_action.resumes() {
+                    control.resume();
+                }
+                if menu_resumes_app {
+                    control.resume_app();
+                }
             } else if event.id == *recovery_item.id()
                 && super::tray_icon::state(&health) == super::tray_icon::State::Attention
             {
@@ -651,15 +648,6 @@ fn status_label(control: &AppControl) -> String {
         label.push_str(" · consider conservative spelling");
     }
     label
-}
-
-fn pause_label(remaining: Option<Duration>) -> String {
-    match remaining {
-        // Rounded up: a pause with "0 min left" showing for a whole minute
-        // reads as broken.
-        Some(left) => format!("Resume (paused, {} min left)", left.as_secs() / 60 + 1),
-        None => format!("Pause for {} minutes", PAUSE_LENGTH.as_secs() / 60),
-    }
 }
 
 fn open_config() -> Result<(), String> {

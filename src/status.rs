@@ -324,7 +324,7 @@ fn report(control: &AppControl, summary: &str, app: Option<&str>) -> String {
         writeln!(
             text,
             "  pause:          {} seconds remaining",
-            left.as_secs()
+            crate::types::remaining_seconds(left)
         )
         .unwrap();
     }
