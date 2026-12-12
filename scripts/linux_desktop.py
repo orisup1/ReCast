@@ -32,11 +32,22 @@ def range_matches(target, start, expected, valid):
     return valid() and target.text(start, start + len(expected)) == expected and valid()
 
 
+def selection_matches(target, expected, valid):
+    """Read only the requested range, even when the user selects something else."""
+    start, length, text = expected
+    offsets = start, start + length
+    return (start >= 0 and 0 < length == len(text) <= MAX_TEXT
+            and valid() and target.selection_offsets() == offsets
+            and range_matches(target, start, text, valid)
+            and target.selection_offsets() == offsets and valid())
+
+
 def replace_selection(target, expected, replacement, valid):
     """Insert before deleting: failed insertion can never erase the original."""
     # shortcut: AT-SPI edits are not atomic; use a native transaction if one becomes available.
     start, length, original = expected
-    if not valid() or target.selection() != expected or not valid():
+    end = start + length
+    if not selection_matches(target, expected, valid):
         return False
     if not target.insert(start, replacement):
         return False
@@ -45,17 +56,37 @@ def replace_selection(target, expected, replacement, valid):
     # change or failed read stops here, retaining the original text.
     if not range_matches(target, start, replacement + original, valid):
         return False
-    if not target.delete(start + inserted, start + inserted + length):
-        # Roll back only the verified inserted prefix, never guessed offsets.
+    # Insertion can leave the selection fixed, shift it with the original,
+    # extend it, or collapse it at an edit boundary. Check offsets only:
+    # another selection may contain unrelated text.
+    split = start + inserted
+    shifted_end = end + inserted
+    offsets = target.selection_offsets()
+    if offsets not in ((start, end), (split, shifted_end), (start, shifted_end),
+                       (start, split), (start, start), (split, split),
+                       (end, end), (shifted_end, shifted_end)):
         if range_matches(target, start, replacement + original, valid):
-            if (target.delete(start, start + inserted)
-                    and range_matches(target, start, original, valid)):
-                target.select(start, start + length)
+            target.delete(start, split)
         return False
-    # Deletion can dispatch another edit before the provider returns. Never
-    # select an unrelated range or read its contents back as the new selection.
-    return (range_matches(target, start, replacement, valid)
-            and target.select(start, start + inserted) and valid())
+    if not valid():
+        return False
+
+    def reselect(text):
+        # Deletion can dispatch another edit before the provider returns.
+        # Never reclaim a selection that moved during the edit or rollback.
+        finish = start + len(text)
+        allowed = (offsets, (start, finish), (start, start), (finish, finish))
+        return (range_matches(target, start, text, valid)
+                and target.selection_offsets() in allowed and valid()
+                and target.select(start, finish) and valid())
+
+    if not target.delete(split, shifted_end):
+        # Roll back only the verified inserted prefix, never guessed offsets.
+        if (range_matches(target, start, replacement + original, valid)
+                and target.delete(start, split)):
+            reselect(original)
+        return False
+    return reselect(replacement)
 
 
 def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
@@ -218,15 +249,26 @@ def main():
             if self.reader is None or self.writer is None:
                 raise ValueError('Editable text unavailable')
 
-        def selection(self):
-            if self.reader.get_n_selections() != 1:
+        def selection_offsets(self):
+            count = self.reader.get_n_selections()
+            if count == 0:
+                caret = self.caret()
+                return caret, caret
+            if count != 1:
                 return None
             selected = self.reader.get_selection(0)
-            start, end = selected.start_offset, selected.end_offset
+            return selected.start_offset, selected.end_offset
+
+        def selection(self):
+            offsets = self.selection_offsets()
+            if offsets is None:
+                return None
+            start, end = offsets
             if start < 0 or not 0 < end - start <= MAX_TEXT:
                 return None
             text = self.text(start, end)
-            if len(text.encode('utf-8')) > MAX_TEXT or len(text) != end - start:
+            if (len(text.encode('utf-8')) > MAX_TEXT or len(text) != end - start
+                    or self.selection_offsets() != offsets):
                 return None
             return start, end - start, text
 
@@ -296,21 +338,21 @@ def main():
             return {'status': 'applied' if applied else ('rejected' if started else 'unchanged')}
         if action == 'empty':
             return target.reader.get_character_count() == 0
-        selected = target.selection()
+        valid = lambda: snapshot() == before and time.time() < deadline
         if action == 'selection':
-            return dict(zip(('start', 'length', 'text'), selected)) if selected else None
-        if action != 'replace' or selected is None:
+            selected = target.selection()
+            return dict(zip(('start', 'length', 'text'), selected)) if selected and valid() else None
+        if action != 'replace':
             return None
         expected = request['expected']
         expected = (expected['start'], expected['length'], expected['text'])
         replacement = request['text']
         if not replacement or len(replacement.encode('utf-8')) > MAX_TEXT or '\x00' in replacement:
             return None
-        valid = lambda: snapshot() == before and time.time() < deadline
         if not replace_selection(target, expected, replacement, valid):
             return None
-        selected = target.selection()
-        if selected != (expected[0], len(replacement), replacement):
+        selected = expected[0], len(replacement), replacement
+        if not selection_matches(target, selected, valid):
             return None
         return dict(zip(('start', 'length', 'text'), selected))
 

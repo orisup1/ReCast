@@ -71,6 +71,10 @@ Check that the dashboard restores normal terminal input and display.
 With ReCast already running on Linux or Windows, run `recast --gui` with output
 redirected to a file. Verify that it reports the terminal requirement and that
 the original listener keeps running.
+On Linux, repeat startup with a test environment that allows opening
+`/dev/uinput` but refuses virtual device creation. Check the default launch,
+`--foreground`, `--gui`, and `--window` separately. Each must report the
+device error, exit with code 1, and leave the existing listener running.
 
 ## Editing and replay acceptance
 
@@ -108,7 +112,9 @@ For each supported combination:
    and intentional slang. Manual only must preserve exact text until a gesture.
 4. Select `akuo` within `left akuo שלום🙂 right`. Double-Ctrl must change only
    the selection to `שלום`; repeat to restore exact original text. Change the
-   selection or focus before completion: no stale replacement may land. Test
+   selection or focus before completion. Try moving to another four-character
+   selection in the same field during the read, then again during the write.
+   ReCast must leave the new selection intact and never replace its text. Test
    readonly/password controls, an empty selection, and a selection over 64 KiB:
    all must be declined. The clipboard must remain unchanged.
 5. Test Dvorak, Colemak, a dead-key layout, standard US and Hebrew. macOS/Linux

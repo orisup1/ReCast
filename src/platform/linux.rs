@@ -491,22 +491,19 @@ fn mouse_buttons_including_navigation_reset_the_typing_context() {
     }
 }
 
-/// Check device access before replacing another copy or detaching from the terminal.
-pub fn preflight() -> Result<(), String> {
-    // Injection. `builder()` is what opens `/dev/uinput`, so calling it is the
-    // permission check; it is dropped again without `build()`, which means no
-    // virtual device is registered — and no device-added event is sent to the
-    // compositor — by the check itself.
-    if let Err(e) = VirtualDevice::builder() {
-        return Err(format!(
+/// Prepare the actual injector before replacing another copy or detaching.
+/// Opening /dev/uinput alone does not guarantee that device setup will work.
+pub fn preflight() -> Result<VirtualDevice, String> {
+    let builder = VirtualDevice::builder().map_err(|e| {
+        format!(
             "Cannot open /dev/uinput ({e}) — ReCast needs it to type corrections back.\n\
              Hint: load the module and give yourself access:\n\
              \x20 sudo modprobe uinput\n\
              \x20 echo 'KERNEL==\"uinput\", GROUP=\"input\", MODE=\"0660\"' \
              | sudo tee /etc/udev/rules.d/99-recast.rules\n\
              \x20 sudo udevadm control --reload-rules && sudo udevadm trigger"
-        ));
-    }
+        )
+    })?;
 
     // Capture.
     if !input_devices().any(|(_, dev)| is_keyboard(&dev)) {
@@ -518,7 +515,16 @@ pub fn preflight() -> Result<(), String> {
         );
     }
 
-    Ok(())
+    let mut all_keys = AttributeSet::<KeyCode>::new();
+    for code in 0u16..=249 {
+        all_keys.insert(KeyCode::new(code));
+    }
+    builder
+        .name("recast-injector")
+        .with_keys(&all_keys)
+        .map_err(|e| format!("Failed to configure injector device: {e}"))?
+        .build()
+        .map_err(|e| format!("Failed to build injector device: {e}"))
 }
 
 /// Full Linux startup. Owns everything that used to live in `main`'s Linux
@@ -532,6 +538,7 @@ pub fn start(
     with_gui: bool,
     with_window: bool,
     with_foreground: bool,
+    injector: VirtualDevice,
 ) {
     // Under systemd (Type=simple), keep the PID the service manager tracks.
     // Fork before starting workers; otherwise their threads disappear and
@@ -549,69 +556,23 @@ pub fn start(
     }
     super::start_background_tasks(&control);
 
+    if !with_window && !with_gui {
+        run(en, he, control, injector);
+    }
+    let listener_control = Arc::clone(&control);
+    thread::spawn(move || run(en, he, listener_control, injector));
     if with_window {
-        // Control window: eframe owns the main thread, listener runs in the
-        // background.
-        let listener_control = Arc::clone(&control);
-        thread::spawn(move || {
-            run(en, he, listener_control);
-        });
         if let Err(e) = crate::gui::run(control) {
             eprintln!("GUI error: {e}");
             std::process::exit(1);
         }
-        return;
+    } else if let Err(e) = crate::tui::run_tui(control) {
+        eprintln!("TUI error: {e}");
+        std::process::exit(1);
     }
-    if with_gui {
-        let listener_control = Arc::clone(&control);
-        thread::spawn(move || {
-            run(en, he, listener_control);
-        });
-        if let Err(e) = crate::tui::run_tui(control) {
-            eprintln!("TUI error: {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
-    run(en, he, control);
-
-    // `run` keeps waiting even when all keyboards are disconnected. Returning
-    // means injector setup failed. Exiting 0 there told systemd the service had
-    // finished its work, and `Restart=on-failure` (Makefile) left the unit
-    // stopped instead of bringing it back.
-    std::process::exit(1);
 }
 
-pub fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>) {
-    // Persistent virtual device strictly for injecting backspaces and
-    // corrected words.  Created once so Wayland has time to recognise it.
-    let mut all_keys = AttributeSet::<KeyCode>::new();
-    for code in 0u16..=249 {
-        all_keys.insert(KeyCode::new(code));
-    }
-
-    let builder = match VirtualDevice::builder() {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("Failed to create injector builder: {}", e);
-            return;
-        }
-    };
-
-    let injector = match builder.name("recast-injector").with_keys(&all_keys) {
-        Ok(b) => match b.build() {
-            Ok(d) => d,
-            Err(e) => {
-                eprintln!("Failed to build injector device: {}", e);
-                return;
-            }
-        },
-        Err(e) => {
-            eprintln!("Failed to configure injector device: {}", e);
-            return;
-        }
-    };
-
+fn run(en_dict: Dict, he_dict: Dict, control: Arc<AppControl>, injector: VirtualDevice) -> ! {
     // Discover optional compositor input while uinput settles, off capture.
     let _ = super::wayland_input::available();
     // Allow time for the OS/compositor to detect the new injection device.

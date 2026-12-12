@@ -291,7 +291,7 @@ pub(super) fn replace(
     generation: u64,
 ) -> Option<Selection> {
     replace_verified(focus, expected, text, || {
-        engine.replacement_valid(generation)
+        engine.replacement_valid_for(generation, &focus)
     })
 }
 
@@ -305,15 +305,31 @@ fn replace_verified(
         || text.len() > MAX_SELECTION_BYTES
         || text.contains('\0')
         || selection(focus).as_ref() != Some(expected)
-        || !valid()
     {
         return None;
     }
     let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     let end = expected.start.checked_add(wide.len() as isize - 1)?;
+    // Focus validation can block while the selection moves inside the same control.
+    if !valid()
+        || !writable(focus)
+        || range(focus)?
+            != (
+                expected.start as u32,
+                (expected.start + expected.length) as u32,
+            )
+    {
+        return None;
+    }
     // These system messages are marshalled across processes; custom WM_USER messages are not.
     message(focus, EM_REPLACESEL as u32, 1, wide.as_ptr() as isize)?;
-    if Windows::focus() != Some(focus) || !valid() {
+    // EM_REPLACESEL collapses the selection at the end of the inserted text.
+    // Never take a different caret or selection back from the user.
+    if Windows::focus() != Some(focus)
+        || !valid()
+        || !writable(focus)
+        || selection_offsets(focus)? != (end as u32, end as u32)
+    {
         return None;
     }
     message(focus, EM_SETSEL as u32, expected.start as usize, end)?;
@@ -506,6 +522,27 @@ mod tests {
         assert_eq!(before.text, "akuo");
         assert!(replace_verified(focus, &before, "שלום", || false).is_none());
         assert_eq!(selection(focus).as_ref(), Some(&before));
+        for move_after_write in [false, true] {
+            let validated = std::cell::Cell::new(false);
+            assert!(replace_verified(focus, &before, "שלום", || {
+                if validated.replace(true) == move_after_write {
+                    message(focus, EM_SETSEL as u32, 0, 4).unwrap();
+                }
+                true
+            })
+            .is_none());
+            assert_eq!(selection_offsets(focus), Some((0, 4)));
+            assert_eq!(
+                String::from_utf16(&edit_text(focus).unwrap()).unwrap(),
+                if move_after_write {
+                    "left שלום right"
+                } else {
+                    "left akuo right"
+                }
+            );
+            set_text("left akuo right");
+            message(focus, EM_SETSEL as u32, 5, 9).unwrap();
+        }
         let after = replace_verified(focus, &before, "שלום", || true).expect("native replacement");
         assert!(replace_verified(focus, &before, "stale", || true).is_none());
         assert_eq!(

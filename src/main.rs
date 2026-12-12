@@ -315,16 +315,16 @@ fn main() {
     }
 
     #[cfg(target_os = "linux")]
-    if let Err(problem) = platform::linux::preflight() {
+    let injector = platform::linux::preflight().unwrap_or_else(|problem| {
         eprintln!("{problem}");
         process::exit(1);
-    }
+    });
     #[cfg(target_os = "macos")]
     if !platform::macos::setup_guidance() {
         return;
     }
 
-    // Before anything is opened or listened on: an old instance still holding
+    // Before capture starts: an old instance still holding
     // its injector and its device threads would correct every word alongside
     // this one. `--keep-others` is for the rare deliberate second copy.
     if !keep_others {
@@ -366,7 +366,15 @@ fn main() {
     // parses arguments and dispatches; the per-OS `start` functions live in
     // `platform/{linux,macos,windows}.rs`.
     #[cfg(target_os = "linux")]
-    platform::linux::start(en, he, control, with_gui, with_window, with_foreground);
+    platform::linux::start(
+        en,
+        he,
+        control,
+        with_gui,
+        with_window,
+        with_foreground,
+        injector,
+    );
 
     #[cfg(target_os = "macos")]
     platform::macos::start(en, he, control, with_gui);

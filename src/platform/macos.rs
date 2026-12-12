@@ -1500,40 +1500,72 @@ fn read_ax_attribute(focus: &Focus, name: &str) -> Result<core_foundation::base:
 }
 
 fn selected_text(focus: &Focus) -> Option<engine::Selection> {
-    use core_foundation::{base::TCFType, string::CFString};
-    use core_foundation_sys::base::{CFGetTypeID, CFRange};
-    let value = ax_attribute(focus, "AXSelectedText")?;
-    let string = value.downcast::<CFString>()?;
-    if string.char_len() > engine::MAX_SELECTION_BYTES as isize {
+    use core_foundation::string::CFString;
+    read_selection(
+        || selected_range(focus),
+        || {
+            let string = ax_attribute(focus, "AXSelectedText")?.downcast::<CFString>()?;
+            (string.char_len() <= engine::MAX_SELECTION_BYTES as isize).then(|| string.to_string())
+        },
+    )
+}
+
+/// AX exposes the range and its text separately. A same-length selection
+/// elsewhere must not inherit text read from the previous selection.
+fn read_selection(
+    mut range: impl FnMut() -> Option<core_foundation_sys::base::CFRange>,
+    text: impl FnOnce() -> Option<String>,
+) -> Option<engine::Selection> {
+    let before = range()?;
+    if !(1..=engine::MAX_SELECTION_BYTES as isize).contains(&before.length) {
         return None;
     }
-    let text = string.to_string();
-    if text.is_empty() || text.len() > engine::MAX_SELECTION_BYTES {
-        return None;
-    }
-    let value = ax_attribute(focus, "AXSelectedTextRange")?;
-    let mut range = CFRange {
-        location: 0,
-        length: 0,
-    };
-    unsafe {
-        if CFGetTypeID(value.as_CFTypeRef()) != AXValueGetTypeID()
-            || AXValueGetValue(value.as_CFTypeRef(), 4, (&mut range as *mut CFRange).cast()) == 0
-        {
-            return None;
-        }
-    }
-    if range.location < 0
-        || range.length <= 0
-        || range.length as usize != text.encode_utf16().count()
+    let text = text()?;
+    let after = range()?;
+    if text.len() > engine::MAX_SELECTION_BYTES
+        || before.location != after.location
+        || before.length != after.length
+        || before.length as usize != text.encode_utf16().count()
     {
         return None;
     }
     Some(engine::Selection {
-        start: range.location,
-        length: range.length,
+        start: before.location,
+        length: before.length,
         text,
     })
+}
+
+#[test]
+fn selection_reads_require_stable_utf16_offsets() {
+    use core_foundation_sys::base::CFRange;
+    let original = CFRange {
+        location: 5,
+        length: 6,
+    };
+    let text = || Some("שלום🙂".to_owned());
+    assert_eq!(read_selection(|| Some(original), text).unwrap().start, 5);
+    for changed in [
+        None,
+        Some(CFRange {
+            location: 6,
+            ..original
+        }),
+        Some(CFRange {
+            length: 5,
+            ..original
+        }),
+    ] {
+        let mut ranges = [Some(original), changed].into_iter();
+        assert!(read_selection(|| ranges.next().unwrap(), text).is_none());
+    }
+    for length in [0, engine::MAX_SELECTION_BYTES as isize + 1] {
+        assert!(read_selection(
+            || Some(CFRange { length, ..original }),
+            || panic!("unexpected text read")
+        )
+        .is_none());
+    }
 }
 
 fn replace_selected_text(
@@ -1574,7 +1606,12 @@ fn replace_selected_text(
         }
         let value = CFType::wrap_under_create_rule(value);
         let replacement = CFString::new(text);
-        if Mac::selection(focus).as_ref() != Some(expected) || !engine.replacement_valid(generation)
+        let end = range.location.checked_add(range.length)?;
+        if Mac::selection(focus).as_ref() != Some(expected)
+            || !engine.replacement_valid_for(generation, focus)
+            || selected_range(focus).is_none_or(|current| {
+                current.location != expected.start || current.length != expected.length
+            })
         {
             return None;
         }
@@ -1589,15 +1626,22 @@ fn replace_selected_text(
         {
             return None;
         }
-        if !engine.replacement_valid(generation) {
+        if !engine.replacement_valid_for(generation, focus) {
             return None;
         }
-        if AXUIElementSetAttributeValue(
-            focus.0,
-            range_attribute.as_concrete_TypeRef(),
-            value.as_CFTypeRef(),
-        ) != 0
-        {
+        // Preserve a selection or caret moved by the user during the write.
+        let current = selected_range(focus)?;
+        if current.length == 0 {
+            if current.location != end
+                || AXUIElementSetAttributeValue(
+                    focus.0,
+                    range_attribute.as_concrete_TypeRef(),
+                    value.as_CFTypeRef(),
+                ) != 0
+            {
+                return None;
+            }
+        } else if current.location != range.location || current.length != range.length {
             return None;
         }
         let after = engine::Selection {

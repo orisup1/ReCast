@@ -13,6 +13,11 @@ class Target:
         self.deleted = []
 
     def selection(self): return self.selected
+    def selection_offsets(self):
+        if self.selected is None:
+            return self.position, self.position
+        start, length, _ = self.selected
+        return start, start + length
     def text(self, start, end): return self.value[start:end]
     def insert(self, start, text):
         if self.fail_insert: return False
@@ -56,6 +61,65 @@ class FocusScanTests(unittest.TestCase):
 
 
 class SelectionTests(unittest.TestCase):
+    def test_moved_selection_during_read_or_edit_is_not_taken_back(self):
+        for operation in ['text', 'insert', 'delete']:
+            with self.subTest(operation=operation):
+                target = Target()
+                expected = target.selection()
+                original = getattr(target, operation)
+
+                def move(*args):
+                    result = original(*args)
+                    target.select(0, 4)
+                    return result
+
+                setattr(target, operation, move)
+                self.assertFalse(replace_selection(target, expected, 'שלום', lambda: True))
+                self.assertEqual(target.selected, (0, 4, 'left'))
+                if operation != 'delete':
+                    self.assertEqual(target.value, 'left akuo right')
+
+    def test_moved_selection_is_not_read_and_rollback_does_not_reselect(self):
+        target = Target()
+        expected = target.selection()
+        target.select(0, 4)
+        target.text = Mock(side_effect=AssertionError("unexpected text read"))
+        self.assertFalse(replace_selection(target, expected, 'שלום', lambda: True))
+        target.text.assert_not_called()
+
+        target = Target()
+        target.fail_delete = True
+        delete = target.delete
+
+        def move_during_rollback(start, end):
+            if not delete(start, end):
+                return False
+            target.select(0, 4)
+            return True
+
+        target.delete = move_during_rollback
+        self.assertFalse(replace_selection(target, expected, 'שלום', lambda: True))
+        self.assertEqual(target.value, 'left akuo right')
+        self.assertEqual(target.selected, (0, 4, 'left'))
+
+    def test_shifted_selection_and_collapsed_caret_are_valid_provider_updates(self):
+        for collapse in [False, True]:
+            target = Target()
+            insert = target.insert
+
+            def shift(start, text):
+                insert(start, text)
+                target.position = start + len(text)
+                if collapse:
+                    target.selected = None
+                else:
+                    target.select(target.position, target.position + 4)
+                return True
+
+            target.insert = shift
+            self.assertTrue(replace_selection(target, target.selection(), 'שלום🙂', lambda: True))
+            self.assertEqual(target.selection(), (5, 5, 'שלום🙂'))
+
     def test_round_trip_preserves_surroundings(self):
         target = Target()
         before = target.value
