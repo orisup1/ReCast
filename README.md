@@ -453,8 +453,9 @@ copy is running, it prints clearly labeled offline configuration diagnostics.
 | Windows | `%APPDATA%\recast\` |
 
 Live UI settings save to `config.toml` and apply immediately. Manual edits to that
-file require a restart. Environment variables override the file; the UI explains
-when an override prevents a change. Run `recast --write-config` for every supported
+file require a restart. If a pending edit conflicts with a change in the UI,
+ReCast keeps the file intact and asks you to restart. Environment variables
+override the file. Run `recast --write-config` for every supported
 setting, including layout backends and injection timings.
 
 The file accepts flat `key = value` lines and `#` comments, without tables or arrays.

@@ -95,6 +95,28 @@ pub(crate) fn read_optional_user_text(path: &std::path::Path) -> std::io::Result
     }
 }
 
+/// A manual edit may spell the same setting differently or make its default explicit.
+fn same_live_setting(key: &str, left: Option<&str>, right: Option<&str>) -> bool {
+    if left == right {
+        return true;
+    }
+    match key {
+        "spell" | "complete" => parse_flag(left.unwrap_or("true"))
+            .is_some_and(|flag| parse_flag(right.unwrap_or("true")) == Some(flag)),
+        "spell_dist" => {
+            let distance = |value: Option<&str>| {
+                value.map_or(
+                    Some(u64::from(crate::config::DEFAULT_SPELL_MAX_DIST)),
+                    |s| parse_number("RECAST_SPELL_DIST", s).ok(),
+                )
+            };
+            distance(left).is_some_and(|n| distance(right) == Some(n))
+        }
+        "prefer" => left.unwrap_or("balanced") == right.unwrap_or("balanced"),
+        _ => false,
+    }
+}
+
 /// Save a menu setting before applying it, so a failed save cannot look successful.
 pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> Result<(), String> {
     let env_key = format!("RECAST_{}", key.to_uppercase());
@@ -136,8 +158,8 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
     let path = file_path().ok_or("No config directory available")?;
     let previous =
         read_optional_user_text(&path).map_err(|e| format!("Could not read settings: {e}"))?;
+    let saved = parse(previous.as_deref().unwrap_or_default());
     if key.ends_with("_shortcut") {
-        let saved = parse(previous.as_deref().unwrap_or_default());
         let get = |name: &str| {
             std::env::var(name)
                 .ok()
@@ -175,6 +197,15 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
             if conflict {
                 return Err("Completion and correction must use different keys from each other, double-tap actions, and extra undo. Disable or move the conflicting shortcut first.".into());
             }
+        }
+    } else {
+        // The disk snapshot protects against edits during the write. Also
+        // protect changes made since startup or the last successful live save.
+        let cache = parsed();
+        let disk = saved.settings.get(key).map(String::as_str);
+        let applied = cache.settings.get(key).map(String::as_str);
+        if !same_live_setting(key, disk, applied) && !same_live_setting(key, disk, Some(value)) {
+            return Err(format!("{key} changed in config.toml. Relaunch ReCast to load that change before saving here."));
         }
     }
     save_live_values(&path, previous.as_deref(), &[(key, value)])
@@ -892,6 +923,62 @@ mod tests {
             "right_shift"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn live_changes_preserve_pending_edits_to_the_same_setting() {
+        const CHILD: &str = "RECAST_LIVE_EXTERNAL_EDITS_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "settings::tests::live_changes_preserve_pending_edits_to_the_same_setting",
+                ])
+                .env(CHILD, "1")
+                .env_remove("RECAST_PREFER")
+                .env_remove("RECAST_SPELL_DIST")
+                .env_remove("RECAST_COMPLETE")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        use crate::config::{Config, LanguagePreference};
+        let path = file_path().unwrap();
+        save_value(&path, "prefer", "english").unwrap();
+        let control = crate::types::AppControl::new_with_config(Config::from_env());
+        let external = "prefer = hebrew\nspell_dist = 1\ncomplete = 1\n";
+        std::fs::write(&path, external).unwrap();
+        for (key, value) in [("prefer", "balanced"), ("spell_dist", "2")] {
+            let error = set_live(&control, key, value).unwrap_err();
+            assert!(error.contains(key) && error.contains("config.toml"));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+        }
+        assert_eq!(
+            Config::global().language_preference,
+            LanguagePreference::English
+        );
+        assert_eq!(get("RECAST_PREFER").as_deref(), Some("english"));
+        assert_eq!(get("RECAST_SPELL_DIST"), None);
+
+        // Equivalent defaults and matching edits are safe. Editing another
+        // key must not silently acknowledge the pending preference.
+        set_live(&control, "complete", "false").unwrap();
+        set_live(&control, "spell_dist", "1").unwrap();
+        assert_eq!(Config::global().spell_max_dist, 1);
+        assert!(set_live(&control, "prefer", "balanced").is_err());
+        set_live(&control, "prefer", "hebrew").unwrap();
+        set_live(&control, "prefer", "balanced").unwrap();
+        save_value(&path, "spell_dist", "01").unwrap();
+        set_live(&control, "spell_dist", "2").unwrap();
+        std::fs::write(&path, "prefer = balanced\n").unwrap();
+        assert!(set_live(&control, "spell_dist", "1").is_err());
+        assert_eq!(Config::global().spell_max_dist, 2);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
