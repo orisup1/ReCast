@@ -2350,10 +2350,3 @@ mod setup_tests {
 mod candidate_strip;
 mod spotlight;
 use spotlight::{replace_expected_suffix, replace_spotlight_query, selected_range};
-
-pub(crate) fn dismiss_candidates() {
-    if let Some(engine) = CTX.get() {
-        engine.forget_everything();
-    }
-    candidate_strip::hide();
-}

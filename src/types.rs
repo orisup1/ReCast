@@ -453,7 +453,8 @@ pub struct AppControl {
     pub manual_only_apps: Mutex<Vec<String>>,
     pub listener_ready: AtomicBool,
     pub practice_open: AtomicBool,
-    pub word_rules_open: AtomicBool,
+    word_rules_open: AtomicBool,
+    on_pause: OnceLock<Box<dyn Fn() + Send + Sync>>,
     pub practice_stage: std::sync::atomic::AtomicU8,
     enabled: AtomicBool,
     fixed_count: AtomicU64,
@@ -485,6 +486,7 @@ impl AppControl {
             listener_ready: AtomicBool::new(false),
             practice_open: AtomicBool::new(false),
             word_rules_open: AtomicBool::new(false),
+            on_pause: OnceLock::new(),
             practice_stage: std::sync::atomic::AtomicU8::new(0),
             enabled: AtomicBool::new(true),
             fixed_count: AtomicU64::new(0),
@@ -521,6 +523,29 @@ impl AppControl {
         self.enabled.load(Ordering::Relaxed) && self.pause_remaining().is_none()
     }
 
+    /// The listener must drop queued edits even if correction resumes before
+    /// the next key or the next worker check.
+    pub(crate) fn on_pause(&self, cancel: impl Fn() + Send + Sync + 'static) {
+        self.on_pause.get_or_init(|| Box::new(cancel));
+    }
+
+    fn cancel_capture(&self) {
+        if let Some(cancel) = self.on_pause.get() {
+            cancel();
+        }
+    }
+
+    pub fn word_rules_open(&self) -> bool {
+        self.word_rules_open.load(Ordering::Relaxed)
+    }
+
+    pub fn set_word_rules_open(&self, open: bool) {
+        self.word_rules_open.store(open, Ordering::Relaxed);
+        if open {
+            self.cancel_capture();
+        }
+    }
+
     pub fn has_app_rules(&self) -> bool {
         let excluded = lock_forgiving(&self.excluded_apps);
         let layout = lock_forgiving(&self.layout_only_apps);
@@ -535,11 +560,9 @@ impl AppControl {
     }
 
     pub fn pause_in_app(&self, app: &str) {
-        #[cfg(target_os = "macos")]
-        crate::platform::macos::dismiss_candidates();
         if !app.trim().is_empty() {
             *lock_forgiving(&self.paused_app) = Some(app.to_lowercase());
-            crate::personal::reset_key_timing();
+            self.cancel_capture();
         }
     }
 
@@ -554,7 +577,7 @@ impl AppControl {
         app: Option<&str>,
         own_focus: bool,
     ) -> Option<crate::config::AppMode> {
-        if self.word_rules_open.load(Ordering::Relaxed) {
+        if self.word_rules_open() {
             return None;
         }
         {
@@ -600,10 +623,10 @@ impl AppControl {
     /// Flip the switch, and remember it: an app that forgets it was turned off
     /// every time the machine reboots is one the user has to turn off twice.
     pub fn set_enabled(&self, value: bool) -> Result<(), String> {
-        #[cfg(target_os = "macos")]
-        crate::platform::macos::dismiss_candidates();
         self.enabled.store(value, Ordering::Relaxed);
-        crate::personal::reset_key_timing();
+        if !value {
+            self.cancel_capture();
+        }
         self.resume();
         crate::prefs::save_enabled(value).map_err(|error| {
             format!("Could not save the correction switch. This change applies only to this session. {error}")
@@ -612,12 +635,10 @@ impl AppControl {
 
     /// Stop correcting for `how_long`, then carry on by itself.
     pub fn pause_for(&self, how_long: Duration) {
-        #[cfg(target_os = "macos")]
-        crate::platform::macos::dismiss_candidates();
         if let Ok(mut until) = self.paused_until.lock() {
             *until = Some(Instant::now() + how_long);
         }
-        crate::personal::reset_key_timing();
+        self.cancel_capture();
     }
 
     /// End a running pause early.

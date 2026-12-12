@@ -51,11 +51,7 @@ impl<P: Platform> Engine<P> {
         }
         let mode = mode.unwrap();
         if st.mode != mode {
-            // A policy change cancels old work, but does not introduce an
-            // unknown prefix when capture was already at a word boundary.
-            let at_boundary = !st.no_fix && st.keys.is_empty() && !st.captures_replacement();
-            st.invalidate_text();
-            st.no_fix = !at_boundary;
+            st.interrupt_capture();
         }
         if st.focus != focus {
             // Foreground targets can have different layouts without a hotkey.
@@ -213,10 +209,7 @@ impl<P: Platform> Engine<P> {
             st.revision = st.revision.wrapping_add(1);
             st.press_revision = st.press_revision.wrapping_add(1);
         }
-        let rules_open = self
-            .control
-            .word_rules_open
-            .load(std::sync::atomic::Ordering::Relaxed);
+        let rules_open = self.control.word_rules_open();
         if P::is_mouse_button(key) {
             if rules_open {
                 st.invalidate_text();
@@ -659,11 +652,7 @@ impl<P: Platform> Engine<P> {
             st.retype = None;
             crate::layout::invalidate();
         }
-        if self
-            .control
-            .word_rules_open
-            .load(std::sync::atomic::Ordering::Relaxed)
-        {
+        if self.control.word_rules_open() {
             st.invalidate_text();
             st.action_down = None;
             st.completion_down = None;

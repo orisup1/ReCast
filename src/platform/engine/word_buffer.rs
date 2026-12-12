@@ -553,6 +553,13 @@ impl<P: Platform> AppState<P> {
         self.no_fix = true;
     }
 
+    /// Preserve held keys and known word boundaries across a pause or mode change.
+    pub(super) fn interrupt_capture(&mut self) {
+        let at_boundary = !self.no_fix && self.keys.is_empty() && !self.captures_replacement();
+        self.start_new_context();
+        self.no_fix = !at_boundary;
+    }
+
     /// Cancel everything tied to the old cursor while accepting newly typed
     /// text immediately. No pre-existing text is included in the new buffer.
     pub(super) fn start_new_context(&mut self) {

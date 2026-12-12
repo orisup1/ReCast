@@ -724,6 +724,8 @@ can still lose changes since the last save.
 `personal/`. On Linux and in Windows controls without supported password-field
 detection, the word data can include sensitive text. Personal files are user-only
 on Unix. Pausing or disabling correction stops tracking words and timing samples.
+It also cancels queued corrections and discards pending learning, even if you
+resume before pressing another key.
 Automatic corrections train word frequency and replacement
 pairs only after subsequent typing retains the result; undo, deletion, and detected
 focus changes cancel pending learning. Completion offers do not train replacement

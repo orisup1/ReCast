@@ -10,15 +10,11 @@ pub fn edit(kind: RuleKind, control: &crate::types::AppControl) {
             return;
         }
     };
-    control
-        .word_rules_open
-        .store(true, std::sync::atomic::Ordering::Relaxed);
+    control.set_word_rules_open(true);
     if let Err(error) = show(editor) {
         crate::notify::notify("Could not open word rules", &error);
     }
-    control
-        .word_rules_open
-        .store(false, std::sync::atomic::Ordering::Relaxed);
+    control.set_word_rules_open(false);
 }
 
 #[cfg(target_os = "macos")]

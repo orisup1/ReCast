@@ -238,10 +238,7 @@ fn status_summary<P: engine::Platform>(
     if !control.is_switched_on() {
         return "Disabled until you enable it — choose Enable correction in Settings or the tray. This setting survives restarts.".into();
     }
-    if control
-        .word_rules_open
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
+    if control.word_rules_open() {
         return "Paused while editing word rules — save or cancel the editor to resume.".into();
     }
     if let Some(left) = control.pause_remaining() {

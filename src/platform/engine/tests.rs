@@ -2896,10 +2896,7 @@ fn layout_queries_leave_the_engine_available_for_input_cancellation() {
 #[test]
 fn word_rule_editor_preserves_physical_modifiers_without_arming_gestures() {
     let s = Session::new();
-    s.engine
-        .control
-        .word_rules_open
-        .store(true, Ordering::Relaxed);
+    s.engine.control.set_word_rules_open(true);
     s.engine.key_press(Simulated::CAPS_LOCK);
     s.engine.key_release(Simulated::CAPS_LOCK);
     s.engine.key_press(Simulated::CTRL_LEFT);
@@ -2910,10 +2907,7 @@ fn word_rule_editor_preserves_physical_modifiers_without_arming_gestures() {
         assert!(st.action_down.is_none());
         assert!(st.completion_down.is_none());
     }
-    s.engine
-        .control
-        .word_rules_open
-        .store(false, Ordering::Relaxed);
+    s.engine.control.set_word_rules_open(false);
     s.engine.key_press('a');
     s.engine.key_release('a');
     s.engine.key_release(Simulated::CTRL_LEFT);
@@ -3867,6 +3861,15 @@ fn explicit_feedback_requires_acceptance_and_trusted_focus() {
         assert!(session.engine.lock().pending_learning.is_none());
         FOCUS.store(1, Ordering::SeqCst);
     }
+
+    // Resuming in the same field cannot confirm an offer from before the pause.
+    let session = offer("hte", "the");
+    session.engine.control.pause_for(Duration::from_secs(60));
+    assert!(session.engine.lock().pending_learning.is_none());
+    session.engine.control.resume();
+    session.type_text(" ");
+    assert_eq!(crate::personal::personal_correction("hte"), None);
+    assert_eq!(crate::personal::personal_count("the"), None);
 
     let session = offer("hte", "the");
     session.undo();
@@ -6157,20 +6160,14 @@ fn typing_correction_undo_and_interrupted_replacements() {
     let s = Session::new();
     s.type_text("recieve ");
     s.pending();
-    s.engine
-        .control
-        .word_rules_open
-        .store(true, Ordering::Relaxed);
+    s.engine.control.set_word_rules_open(true);
     s.finish();
     assert_eq!(s.text(), "recieve ");
     s.type_text("keyboad ");
     assert!(s.engine.lock().keys.is_empty());
     assert!(!s.engine.lock().is_replacing);
     assert_eq!(s.engine.control.fixed_count(), 0);
-    s.engine
-        .control
-        .word_rules_open
-        .store(false, Ordering::Relaxed);
+    s.engine.control.set_word_rules_open(false);
     s.type_text(" recieve ");
     s.pending();
     s.finish();
@@ -6563,6 +6560,46 @@ fn typing_correction_undo_and_interrupted_replacements() {
         assert_eq!(s.engine.control.fixed_count(), 0);
         assert!(s.engine.lock().last_action.is_none());
     }
+
+    // Closing the pause before the worker wakes must not revive a stale edit.
+    for interruption in ["pause", "disable", "application", "rules"] {
+        let s = Session::new();
+        s.type_text("recieve ");
+        s.pending();
+        let control = &s.engine.control;
+        match interruption {
+            "pause" => {
+                control.pause_for(Duration::from_secs(60));
+                control.resume();
+            }
+            "disable" => {
+                control.set_enabled(false).unwrap();
+                control.set_enabled(true).unwrap();
+            }
+            "application" => {
+                control.pause_in_app("editor");
+                control.resume_app();
+            }
+            _ => {
+                control.set_word_rules_open(true);
+                control.set_word_rules_open(false);
+            }
+        }
+        s.finish();
+        assert_eq!(s.text(), "recieve ", "{interruption}");
+        assert_eq!(control.fixed_count(), 0);
+        assert!(s.engine.lock().last_action.is_none());
+    }
+
+    // Resuming at a known boundary keeps the first fresh word eligible.
+    let s = Session::new();
+    s.type_text("hello ");
+    s.engine.control.pause_for(Duration::from_secs(60));
+    s.engine.control.resume();
+    s.type_text("recieve ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "hello receive ");
 
     // Pausing mid-word clears capture but preserves physical key releases.
     let s = Session::new();

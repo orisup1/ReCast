@@ -52,13 +52,20 @@ impl<P: Platform> Engine<P> {
         control: Arc<AppControl>,
         injector: P::Injector,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let engine = Arc::new(Self {
             state: Mutex::new(AppState::new()),
             control,
             en_dict,
             he_dict,
             injector,
-        })
+        });
+        let listener = Arc::downgrade(&engine);
+        engine.control.on_pause(move || {
+            if let Some(engine) = listener.upgrade() {
+                engine.lock().interrupt_capture();
+            }
+        });
+        engine
     }
 
     #[cfg(any(target_os = "macos", test))]

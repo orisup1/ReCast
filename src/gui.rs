@@ -132,9 +132,7 @@ impl eframe::App for App {
             if done || !open {
                 self.rule_editor = None;
                 self.error = None;
-                self.control
-                    .word_rules_open
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
+                self.control.set_word_rules_open(false);
             }
         }
 
@@ -275,7 +273,7 @@ impl eframe::App for App {
                                 Ok(editor) => {
                                     self.rule_editor = Some(editor);
                                     self.error = None;
-                                    self.control.word_rules_open.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    self.control.set_word_rules_open(true);
                                 }
                                 Err(error) => self.error = Some(error),
                             }
