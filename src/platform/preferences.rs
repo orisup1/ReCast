@@ -215,14 +215,14 @@ impl Window {
                     ));
                     Ok(())
                 }
-                404 => {
-                    crate::complete::reload_user_files();
-                    Ok(())
-                }
+                404 => crate::complete::try_reload_user_files(),
                 _ => Ok(()),
             };
-            self.message =
-                result.map_or_else(|error| error, |_| "Saved. Changes are active now.".into());
+            self.message = match result {
+                Err(error) => error,
+                Ok(()) if action == 404 => "Word lists reloaded.".into(),
+                Ok(()) => "Saved. Changes are active now.".into(),
+            };
         }
         self.render(control)?;
         Ok(commands)

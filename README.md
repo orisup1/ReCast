@@ -537,7 +537,9 @@ an unreadable config stops startup so exclusions are not silently discarded.
 **Settings > General > Advanced settings** opens the config file in your editor,
 creating it if needed without overwriting existing content. **Settings > Word
 rules** opens the native editors for ignored words, learned exceptions, and
-abbreviations. **Reload lists** is available in that section.
+abbreviations. **Reload lists** reports any files ReCast couldn't read. Those
+lists keep their last loaded rules. Other lists still update, and deleting a file
+clears its rules.
 
 For abbreviations, add rules to `abbrev.txt`:
 
