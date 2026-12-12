@@ -506,6 +506,9 @@ impl<P: Platform> Engine<P> {
                     .last()
                     .is_some_and(|typed| !P::is_terminator(typed.key))
                 {
+                    // The reopened word may already have contributed to the
+                    // language run. Its next Space must not count it twice.
+                    st.history.clear();
                     let start = tail
                         .iter()
                         .rposition(|typed| P::is_terminator(typed.key))

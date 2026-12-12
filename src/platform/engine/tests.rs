@@ -2954,6 +2954,79 @@ fn layout_chord_discards_words_split_across_layouts() {
 }
 
 #[test]
+fn revised_words_do_not_establish_a_language_run() {
+    const CHILD: &str = "RECAST_REVISED_HISTORY_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::engine::tests::revised_words_do_not_establish_a_language_run",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    ALLOW_LAYOUT_SWITCH.store(true, Ordering::SeqCst);
+    for operation in ["reopen", "refused", "two words", "corrected", "undo"] {
+        let s = Session::new();
+        SIMULATED_LAYOUT.store(
+            usize::from(matches!(operation, "reopen" | "two words")),
+            Ordering::SeqCst,
+        );
+        PREPARE_ALLOWED.store(operation != "refused", Ordering::SeqCst);
+        s.type_text("akuo ");
+        match operation {
+            "reopen" => {
+                s.backspace();
+                s.type_text(" ");
+            }
+            "refused" => {
+                s.idle();
+                assert_eq!(s.text(), "akuo ");
+                PREPARE_ALLOWED.store(true, Ordering::SeqCst);
+                SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+                s.type_text("guko ");
+            }
+            "undo" => {
+                s.pending();
+                s.finish();
+                s.undo();
+                s.pending();
+                s.finish();
+                assert_eq!(s.text(), "akuo ");
+                SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+                s.type_text("guko ");
+            }
+            "corrected" => {
+                s.pending();
+                s.finish();
+                s.type_text("guko ");
+            }
+            _ => s.type_text("guko "),
+        }
+        let before = s.text();
+        SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+        s.type_text("burt ");
+        if s.engine.lock().is_replacing {
+            s.pending();
+            s.finish();
+        }
+        let expected = if matches!(operation, "two words" | "corrected") {
+            "נורא"
+        } else {
+            "burt"
+        };
+        assert_eq!(s.text(), format!("{before}{expected} "), "{operation}");
+    }
+}
+
+#[test]
 fn backspacing_next_word_recovers_the_previous_tracked_word() {
     const CHILD: &str = "RECAST_BACKTRACK_WORD_TEST";
     if std::env::var_os(CHILD).is_none() {

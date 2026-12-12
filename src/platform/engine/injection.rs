@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 pub(super) struct RetryContext<P: Platform> {
     pub(super) layout: Option<Language>,
     pub(super) finish_completion_on_commit: bool,
-    pub(super) clear_phrase_on_commit: bool,
+    pub(super) clear_context_on_commit: bool,
     pub(super) keys: Vec<Typed<P::Key>>,
     pub(super) deletion_tail: Option<Vec<Typed<P::Key>>>,
     pub(super) no_fix: bool,
@@ -53,7 +53,7 @@ impl<P: Platform> RetryContext<P> {
         Self {
             layout,
             finish_completion_on_commit: false,
-            clear_phrase_on_commit: false,
+            clear_context_on_commit: false,
             keys: st.keys.to_vec(),
             deletion_tail: st.deletion_tail.clone(),
             no_fix: st.no_fix,
@@ -82,6 +82,7 @@ pub(super) enum Commit {
         to: String,
         kind: FixKind,
         rule: Option<&'static str>,
+        observed_language: Option<Language>,
         details: String,
         deferred_layout: Option<Language>,
     },
@@ -148,10 +149,6 @@ impl<P: Platform> AppState<P> {
             return false;
         };
         let finished = !cycle.trailing_spaces.is_empty();
-        if finished {
-            // The last recorded language described the word we just replaced.
-            self.history.clear();
-        }
         let candidate = cycle.candidates.get(cycle.index);
         if !self.practice && crate::config::Config::global().rule_stats_enabled {
             use crate::personal::{record_use, UseEvent};
@@ -639,15 +636,23 @@ impl<P: Platform> Engine<P> {
             // The editor has confirmed delivery. Keep accounting for physical
             // typing while history and learning records are still being written.
             st.capture_after_verified_write = may_extend;
-            if st.generation == generation {
-                if let Some(retry) = &retry {
-                    if retry.finish_completion_on_commit {
-                        st.finish_completion_use(false);
-                    }
-                    if retry.clear_phrase_on_commit {
-                        st.phrase.clear();
-                    }
+            if let Some(retry) = &retry {
+                if retry.finish_completion_on_commit {
+                    st.finish_completion_use(false);
                 }
+                if retry.clear_context_on_commit {
+                    // Undo, conversion, and edits to a finished word invalidate
+                    // the language evidence for the text that was replaced.
+                    st.phrase.clear();
+                    st.history.clear();
+                }
+            }
+            if let Some(Commit::Fix {
+                observed_language: Some(lang),
+                ..
+            }) = &commit
+            {
+                st.history.push(*lang);
             }
             (st.practice, st.mode)
         };
@@ -1046,7 +1051,7 @@ impl<P: Platform> Engine<P> {
         }
         if let Some(retry) = retry.filter(|retry| {
             (if st.buffered_keys.is_empty() {
-                layout.is_none() || retry.clear_phrase_on_commit || retry.layout == layout
+                layout.is_none() || retry.clear_context_on_commit || retry.layout == layout
             } else {
                 layout_stayed && layout.is_some() && retry.layout == layout
             }) && st.focus == focus

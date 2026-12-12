@@ -589,12 +589,10 @@ impl<P: Platform> Engine<P> {
             return;
         }
 
-        // Record what this word turned out to be before anything else happens
-        // to it: the next word is decided with this one behind it. A word whose
-        // language could not be told is not recorded at all — see
-        // `dictionary::observed`.
-        if let Some(lang) = outcome.lang {
-            st.history.push(lang);
+        // A proposed replacement only supplies evidence after delivery. An
+        // unsupported retype cannot establish a run or teach the proposed word.
+        if note.is_some() && rep.is_none() {
+            return;
         }
         let details = format!("Reason: {}\n{}", outcome.reason, outcome.details);
         let rule = outcome.rule;
@@ -669,6 +667,7 @@ impl<P: Platform> Engine<P> {
                 note.map(|(from, to, kind)| Commit::Fix {
                     from,
                     to,
+                    observed_language: outcome.lang,
                     kind: if rule == Some("abbreviation") {
                         FixKind::Abbreviation
                     } else {
@@ -683,6 +682,9 @@ impl<P: Platform> Engine<P> {
             return;
         }
 
+        if let Some(lang) = outcome.lang {
+            st.history.push(lang);
+        }
         if !st.practice && st.mode == crate::config::AppMode::Full {
             if let Some(abstain) = abstain {
                 crate::personal::record_abstain(abstain);
@@ -1231,6 +1233,7 @@ impl<P: Platform> Engine<P> {
             Some(Commit::Fix {
                 from: was.clone(),
                 to: candidates[index].clone(),
+                observed_language: None,
                 kind: FixKind::Complete,
                 rule: None,
                 details: if correction {
@@ -1310,7 +1313,7 @@ impl<P: Platform> Engine<P> {
             retry.finish_completion_on_commit = true;
             st.pending_learning = None;
         }
-        retry.clear_phrase_on_commit |= !trailing_spaces.is_empty();
+        retry.clear_context_on_commit |= !trailing_spaces.is_empty();
         st.cycle = Some(Cycle {
             preview: false,
             preview_ready: false,
@@ -1375,7 +1378,7 @@ impl<P: Platform> Engine<P> {
         mut retry: RetryContext<P>,
     ) {
         retry.layout = Some(layout);
-        retry.clear_phrase_on_commit = true;
+        retry.clear_context_on_commit = true;
         retry.finish_completion_on_commit = true;
         st.cycle = None;
         st.pending_learning = None;
@@ -1428,6 +1431,7 @@ impl<P: Platform> Engine<P> {
             note.map(|(from, to, kind)| Commit::Fix {
                 from,
                 to,
+                observed_language: None,
                 kind,
                 rule: None,
                 details: "Manual layout conversion requested by the shortcut. Dictionary and spelling confidence checks do not apply.".into(),
@@ -1459,7 +1463,7 @@ impl<P: Platform> Engine<P> {
             return;
         };
         retry.layout = Some(layout);
-        retry.clear_phrase_on_commit = true;
+        retry.clear_context_on_commit = true;
         retry.finish_completion_on_commit = true;
         st.cycle = None;
         let suffix = fix.suffix.clone();
