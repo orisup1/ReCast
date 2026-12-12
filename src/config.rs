@@ -140,6 +140,12 @@ impl LanguagePreference {
 }
 
 impl Config {
+    /// Automatic spelling needs both the switch and a nonzero edit budget.
+    /// An explicit request for alternatives is independent of these settings.
+    pub fn automatic_spelling_enabled(&self) -> bool {
+        self.spell_enabled && self.spell_max_dist > 0
+    }
+
     /// Load configuration from environment variables.
     /// RECAST_SHORT – set to `0` to restrict short (≤3 char) switches to very
     ///                common words (default: enabled).

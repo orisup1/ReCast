@@ -294,7 +294,7 @@ fn search(
     } else {
         config.spell_min_len.max(if automatic { 4 } else { 3 })
     };
-    if !explicit && (!config.spell_enabled || config.spell_max_dist == 0) {
+    if !explicit && !config.automatic_spelling_enabled() {
         result.protection =
             Some("Hebrew spelling is disabled by the spelling setting or edit-distance limit.");
         return result;

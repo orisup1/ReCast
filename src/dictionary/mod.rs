@@ -1328,8 +1328,7 @@ fn plan_candidate(
             let config = Config::global();
             if prose_tail
                 && config.split_enabled
-                && config.spell_enabled
-                && config.spell_max_dist > 0
+                && config.automatic_spelling_enabled()
                 && word_en.len() >= config.spell_min_len
                 && matches!(case, Case::Lower | Case::Title)
                 && !crate::complete::ignored(word_en)
@@ -1365,8 +1364,7 @@ fn plan_candidate(
         } else {
             config.spell_min_len
         };
-        if config.spell_enabled
-            && config.spell_max_dist > 0
+        if config.automatic_spelling_enabled()
             && word_en.len() >= min_len
             && en_dict.contains(word_en)
             && en_freq
@@ -1449,7 +1447,7 @@ fn plan_candidate(
                 {
                     return None;
                 }
-                let spelling_disabled = !config.spell_enabled || config.spell_max_dist == 0;
+                let spelling_disabled = !config.automatic_spelling_enabled();
                 let plan = learned_plan(&correction, word_en, word_he, current, spelling_disabled)?;
                 if protects_english_spelling && matches!(plan, Plan::Spell { .. }) {
                     return None;
@@ -1641,8 +1639,7 @@ pub(crate) fn learn_retyped_spelling(
     let config = Config::global();
     let source_len = from.chars().count();
     if !config.personal_enabled
-        || !config.spell_enabled
-        || config.spell_max_dist == 0
+        || !config.automatic_spelling_enabled()
         || source_len < config.spell_min_len.max(4)
         || to.chars().count() < 4
         || from == to

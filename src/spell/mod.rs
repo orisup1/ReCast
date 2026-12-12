@@ -303,7 +303,7 @@ fn suggestions_with(
     context: Option<&crate::complete::PhraseContext>,
     cfg: &Config,
 ) -> Vec<String> {
-    if !cfg.spell_enabled || word.len() > MAX_LEN || dict.contains(word) {
+    if !cfg.automatic_spelling_enabled() || word.len() > MAX_LEN || dict.contains(word) {
         return Vec::new();
     }
     let (word, suffix) = if let Some((stem, suffix)) = crate::dictionary::english_form(word) {

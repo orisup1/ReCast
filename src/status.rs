@@ -470,7 +470,7 @@ fn diagnostics(control: Option<&AppControl>) -> String {
     writeln!(
         out,
         "    spelling             {}  (min length {}, max rank {}, max distance {})",
-        on_off(cfg.spell_enabled),
+        on_off(cfg.automatic_spelling_enabled()),
         cfg.spell_min_len,
         cfg.spell_max_rank,
         cfg.spell_max_dist,

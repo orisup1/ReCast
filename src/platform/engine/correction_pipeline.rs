@@ -34,8 +34,7 @@ impl<P: Platform> AppState<P> {
         self.retype.is_none()
             && !self.no_fix
             && config.personal_enabled
-            && config.spell_enabled
-            && config.spell_max_dist > 0
+            && config.automatic_spelling_enabled()
             && !self.practice
             && self.mode == crate::config::AppMode::Full
             && self.keys.len() >= config.spell_min_len.max(4)

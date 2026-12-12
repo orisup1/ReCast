@@ -1,5 +1,21 @@
 use std::process::Command;
 
+fn fixture_command(binary: impl AsRef<std::ffi::OsStr>, dir: &std::path::Path) -> Command {
+    let mut command = Command::new(binary);
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("RECAST_") {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir)
+        .env("XDG_CACHE_HOME", dir)
+        .env("APPDATA", dir)
+        .env("RECAST_LAYOUT_BACKEND", "none");
+    command
+}
+
 #[cfg(unix)]
 #[test]
 fn write_config_can_retry_after_an_incomplete_write() {
@@ -203,17 +219,8 @@ fn language_preference_supports_file_environment_status_and_preview() {
     };
     std::fs::create_dir_all(&config).unwrap();
     let invoke = |args: &[&str], preference: Option<&str>| {
-        let mut command = Command::new(&binary);
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("RECAST_") {
-                command.env_remove(key);
-            }
-        }
-        command
-            .args(args)
-            .env("HOME", &dir)
-            .env("XDG_CONFIG_HOME", &dir)
-            .env("RECAST_LAYOUT_BACKEND", "none");
+        let mut command = fixture_command(&binary, &dir);
+        command.args(args);
         if let Some(preference) = preference {
             command.env("RECAST_PREFER", preference);
         }
@@ -460,18 +467,8 @@ fn explain_previews_both_layouts_and_rejects_invalid_arguments() {
     std::fs::write(config.join("abbrev.txt"), "zztest = preview expansion\n").unwrap();
     std::fs::write(config.join("ignore.txt"), "keyboad\n").unwrap();
     let preview = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_recast"));
-        for (key, _) in std::env::vars_os() {
-            if key.to_string_lossy().starts_with("RECAST_") {
-                command.env_remove(key);
-            }
-        }
-        command
+        fixture_command(env!("CARGO_BIN_EXE_recast"), &dir)
             .args(args)
-            .env("HOME", &dir)
-            .env("XDG_CONFIG_HOME", &dir)
-            .env("APPDATA", &dir)
-            .env("RECAST_LAYOUT_BACKEND", "none")
             .output()
             .unwrap()
     };
@@ -868,10 +865,14 @@ fn standalone_commands_reject_other_flags_in_either_order() {
 #[test]
 fn status_reports_numeric_fallbacks_and_application_exclusions() {
     let binary = isolated_binary("status");
+    let status = || {
+        let mut command = fixture_command(&binary, binary.parent().unwrap());
+        command.arg("--status");
+        command
+    };
     for value in ["4", "256", "-1", "l"] {
-        let output = Command::new(&binary)
-            .arg("--status")
-            .env("RECAST_LAYOUT_BACKEND", "none")
+        let output = status()
+            .env("RECAST_SPELL", "1")
             .env("RECAST_SPELL_DIST", value)
             .env("RECAST_COMPLETE_RANK", "4294967296")
             .env("RECAST_EXCLUDE_APPS", " Code.exe, com.apple.Terminal ")
@@ -881,20 +882,22 @@ fn status_reports_numeric_fallbacks_and_application_exclusions() {
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stdout.contains("not the running daemon"), "{stdout}");
+        assert!(stdout.contains("spelling             on"), "{stdout}");
         assert!(stdout.contains("max distance 3)"), "{stdout}");
         assert!(stdout.contains("max rank 100000)"), "{stdout}");
         assert!(stdout.contains("code.exe, com.apple.terminal"), "{stdout}");
         assert!(stderr.contains("RECAST_SPELL_DIST="), "{stderr}");
         assert!(stderr.contains("RECAST_COMPLETE_RANK="), "{stderr}");
     }
-    let output = Command::new(&binary)
-        .arg("--status")
-        .env("RECAST_LAYOUT_BACKEND", "none")
+    let output = status()
+        .env("RECAST_SPELL", "1")
         .env("RECAST_SPELL_DIST", "0")
         .output()
         .unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("max distance 0)"));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("max distance 0)"), "{stdout}");
+    assert!(stdout.contains("spelling             off"), "{stdout}");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("RECAST_SPELL_DIST="));
     for (action, completion, expected_action, expected_completion, complaint) in [
         (
@@ -926,9 +929,7 @@ fn status_reports_numeric_fallbacks_and_application_exclusions() {
             "is invalid",
         ),
     ] {
-        let output = Command::new(&binary)
-            .arg("--status")
-            .env("RECAST_LAYOUT_BACKEND", "none")
+        let output = status()
             .env("RECAST_ACTION_SHORTCUT", action)
             .env("RECAST_COMPLETION_SHORTCUT", completion)
             .env("RECAST_UNDO_SHORTCUT", "none")
@@ -955,9 +956,7 @@ fn status_reports_numeric_fallbacks_and_application_exclusions() {
             "Correction shortcut conflicts",
         ),
     ] {
-        let output = Command::new(&binary)
-            .arg("--status")
-            .env("RECAST_LAYOUT_BACKEND", "none")
+        let output = status()
             .env("RECAST_ACTION_SHORTCUT", "left_shift")
             .env("RECAST_COMPLETION_SHORTCUT", "none")
             .env("RECAST_CORRECTION_SHORTCUT", correction)
