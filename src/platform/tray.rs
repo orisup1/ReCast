@@ -207,10 +207,7 @@ pub fn run(control: Arc<AppControl>) {
             for (value, item) in &preference_items {
                 item.set_checked(*value == preference);
             }
-            conservative_item.set_enabled(
-                control.tighten_hint().is_some()
-                    && crate::config::Config::global().spell_max_dist > 1,
-            );
+            conservative_item.set_enabled(control.tighten_hint().is_some());
             pause_menu.set_text(
                 if control.pause_remaining().is_some() || control.paused_app().is_some() {
                     "Resume / pause correction"
@@ -637,20 +634,14 @@ fn toggle_label(enabled: bool) -> &'static str {
     }
 }
 
-/// The counter row: what stuck, what was taken back, and — once enough has
-/// been taken back to mean something — what to do about it.
-///
-/// The undo tally is here rather than hidden because it is the only number
-/// that says whether the speller is set where this user wants it: corrections
-/// nobody undoes are invisible by design, so a raw "fixed" count can't
-/// distinguish working well from working badly.
+/// Session totals include every edit. Only spelling undos inform the hint.
 fn status_label(control: &AppControl) -> String {
     let mut label = format!("Fixed: {}", control.fixed_count());
     let undone = control.undo_count();
     if undone > 0 {
         label.push_str(&format!(" · {undone} taken back"));
     }
-    if control.tighten_hint().is_some() && crate::config::Config::global().spell_max_dist > 1 {
+    if control.tighten_hint().is_some() {
         label.push_str(" · consider conservative spelling");
     }
     label

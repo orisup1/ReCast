@@ -273,8 +273,10 @@ impl<T> std::ops::Deref for WordBuffer<T> {
 pub enum FixKind {
     /// The word was retyped in the other keyboard layout.
     Layout,
-    /// The English speller rewrote it, or an abbreviation expanded.
+    /// The speller rewrote it in the current language.
     Spelling,
+    /// A configured shortcut expanded automatically.
+    Abbreviation,
     /// The layout changed and the alternate reading was spell-corrected.
     LayoutSpelling,
     /// The completion key finished a partial word.
@@ -287,9 +289,14 @@ impl FixKind {
         match self {
             FixKind::Layout => "layout",
             FixKind::Spelling => "spell",
+            FixKind::Abbreviation => "abbrev",
             FixKind::LayoutSpelling => "layout+spell",
             FixKind::Complete => "complete",
         }
+    }
+
+    fn uses_spelling(self) -> bool {
+        matches!(self, Self::Spelling | Self::LayoutSpelling)
     }
 }
 
@@ -451,6 +458,9 @@ pub struct AppControl {
     enabled: AtomicBool,
     fixed_count: AtomicU64,
     undo_count: AtomicU64,
+    /// Session totals for spelling advice, independent of the bounded history.
+    spelling_count: AtomicU64,
+    spelling_undo_count: AtomicU64,
     /// Set while correction is paused for a stretch (the tray's "Pause for 30
     /// minutes"), cleared by any explicit enable/disable. A pause is not the
     /// same as being switched off: it expires by itself and it does not change
@@ -479,6 +489,8 @@ impl AppControl {
             enabled: AtomicBool::new(true),
             fixed_count: AtomicU64::new(0),
             undo_count: AtomicU64::new(0),
+            spelling_count: AtomicU64::new(0),
+            spelling_undo_count: AtomicU64::new(0),
             paused_until: Mutex::new(None),
             paused_app: Mutex::new(None),
             history: Mutex::new(VecDeque::with_capacity(HISTORY_LEN)),
@@ -635,10 +647,7 @@ impl AppControl {
         self.fixed_count.load(Ordering::Relaxed)
     }
 
-    /// How many corrections the user has taken back. Kept apart from the fixed
-    /// tally because it is the one number that says whether the thresholds are
-    /// set where this user wants them: a fix nobody undoes is invisible, and a
-    /// fix undone often is worse than no fix at all.
+    /// Corrections taken back this session, across all kinds of edits.
     pub fn undo_count(&self) -> u64 {
         self.undo_count.load(Ordering::Relaxed)
     }
@@ -657,6 +666,9 @@ impl AppControl {
         spelling_word: Option<&str>,
     ) {
         self.fixed_count.fetch_add(1, Ordering::Relaxed);
+        if kind.uses_spelling() {
+            self.spelling_count.fetch_add(1, Ordering::Relaxed);
+        }
         self.live_log.correction(from, to, kind);
         if let Ok(mut log) = self.history.lock() {
             if log.len() == HISTORY_LEN {
@@ -723,6 +735,9 @@ impl AppControl {
         if let Ok(mut log) = self.history.lock() {
             if let Some(last) = log.iter_mut().find(|c| !c.undone) {
                 last.undone = true;
+                if last.kind.uses_spelling() {
+                    self.spelling_undo_count.fetch_add(1, Ordering::Relaxed);
+                }
                 self.live_log.undo(&last.from, &last.to);
             }
         }
@@ -741,15 +756,16 @@ impl AppControl {
         self.history.lock().unwrap()
     }
 
-    /// A nudge to tighten the speller, once enough of its work has been thrown
-    /// away to say so. The ratio is the honest quality signal — a user undoing
-    /// a third of what they get is being served badly by the default budget —
-    /// and the floor keeps a single early undo from producing advice.
+    /// Only automatic spelling edits are evidence for changing sensitivity.
     pub fn tighten_hint(&self) -> Option<&'static str> {
-        let undone = self.undo_count();
-        let kept = self.fixed_count();
-        (undone >= 5 && undone * 3 >= kept + undone)
-            .then_some("Many corrections taken back — try Conservative spelling in Settings")
+        let undone = self.spelling_undo_count.load(Ordering::Relaxed);
+        if undone < 5 || undone < self.spelling_count.load(Ordering::Relaxed).div_ceil(3) {
+            return None;
+        }
+        let config = Config::global();
+        (config.spell_enabled && config.spell_max_dist > 1).then_some(
+            "Many spelling corrections taken back — try Conservative spelling in Settings",
+        )
     }
 }
 
@@ -982,6 +998,17 @@ mod tests {
     #[test]
     fn the_tighten_hint_needs_a_floor_and_a_ratio() {
         let c = control();
+        for kind in [FixKind::Layout, FixKind::Complete, FixKind::Abbreviation] {
+            for _ in 0..5 {
+                c.record_fix("x", "y", kind);
+                c.record_undo();
+            }
+        }
+        assert!(c.tighten_hint().is_none());
+        assert_eq!(c.undo_count(), 15);
+        for _ in 0..20 {
+            c.record_fix("x", "y", FixKind::Complete);
+        }
         for _ in 0..4 {
             c.record_fix("x", "y", FixKind::Spelling);
             c.record_undo();
@@ -991,15 +1018,16 @@ mod tests {
             "four undos is not a pattern yet"
         );
 
-        c.record_fix("x", "y", FixKind::Spelling);
+        c.record_fix("x", "y", FixKind::LayoutSpelling);
         c.record_undo();
         assert!(c.tighten_hint().is_some(), "five undos, none kept");
 
-        // Plenty of corrections the user was happy with drowns it out again.
-        for _ in 0..20 {
+        for _ in 0..10 {
             c.record_fix("x", "y", FixKind::Spelling);
         }
-        assert!(c.tighten_hint().is_none());
+        assert!(c.tighten_hint().is_some(), "five of fifteen");
+        c.record_fix("x", "y", FixKind::Spelling);
+        assert!(c.tighten_hint().is_none(), "five of sixteen");
     }
 
     #[test]

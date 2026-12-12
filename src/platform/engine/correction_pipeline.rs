@@ -670,7 +670,11 @@ impl<P: Platform> Engine<P> {
                 note.map(|(from, to, kind)| Commit::Fix {
                     from,
                     to,
-                    kind,
+                    kind: if rule == Some("abbreviation") {
+                        FixKind::Abbreviation
+                    } else {
+                        kind
+                    },
                     rule,
                     details,
                     deferred_layout,

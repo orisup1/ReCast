@@ -4412,6 +4412,10 @@ fn completions_and_learning_require_retained_choices() {
         s.type_text("qzmacro ");
         s.pending();
         s.finish();
+        assert_eq!(
+            s.engine.control.history()[0].kind,
+            crate::types::FixKind::Abbreviation
+        );
         assert_eq!(s.text(), "sunshine ");
         s.type_text("x");
     }

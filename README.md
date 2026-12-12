@@ -365,7 +365,10 @@ Applications, and Word rules sections. General offers language preference,
 spelling, completion, spelling sensitivity, and Start at login. Sensitivity ranges from no automatic
 spelling edits to Conservative (one edit), Balanced (two), and Flexible (three);
 shorter words still have stricter limits. The status submenu suggests Conservative
-spelling when many corrections have been undone. The Linux control window offers
+spelling if you undo at least five automatic spelling corrections and those undos
+account for at least a third of this session’s spelling corrections. Layout-only
+changes, abbreviation expansions, and completion choices don’t count.
+The Linux control window offers
 language preference and live controls for spelling, completion, and all four spelling sensitivity levels. The
 enabled/disabled switch survives restarts.
 

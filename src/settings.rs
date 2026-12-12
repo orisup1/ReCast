@@ -1086,13 +1086,20 @@ mod tests {
             Some("hello")
         );
         let previous = crate::config::Config::global();
+        for _ in 0..5 {
+            control.record_fix("helo", "hello", crate::types::FixKind::Spelling);
+            control.record_undo();
+        }
+        assert!(control.tighten_hint().is_some());
         set_live(&control, "spell", "false").unwrap();
+        assert!(control.tighten_hint().is_none());
         assert!(
             previous.spell_enabled,
             "in-flight searches keep their snapshot"
         );
         assert!(crate::spell::correct("helo", dict, freq).is_none());
         set_live(&control, "spell", "true").unwrap();
+        assert!(control.tighten_hint().is_some());
         assert_eq!(
             crate::spell::correct("helo", dict, freq).as_deref(),
             Some("hello")
@@ -1103,6 +1110,7 @@ mod tests {
         assert_eq!(crate::complete::completions("hel", dict, freq), ["hello"]);
         set_live(&control, "spell_dist", "1").unwrap();
         assert_eq!(crate::config::Config::global().spell_max_dist, 1);
+        assert!(control.tighten_hint().is_none());
         assert!(set_live(&control, "spell_dist", "4").is_err());
         set_app_mode(&control, "Editor", crate::config::AppMode::Off).unwrap();
         assert_eq!(
