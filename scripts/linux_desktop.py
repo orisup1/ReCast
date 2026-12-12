@@ -41,7 +41,10 @@ def inserted_range_matches(target, start, replacement, original, count, valid, *
     growth = target.character_count() - count
     if growth < len(replacement) or (not allow_typing and growth != len(replacement)):
         return False
-    return range_matches(target, start, replacement + original, valid)
+    # A slow range read can return a stale result after the editor has
+    # already removed the original. Recheck before deleting or rolling back.
+    return (range_matches(target, start, replacement + original, valid)
+            and target.character_count() == count + growth and valid())
 
 
 def selection_matches(target, expected, valid):
@@ -83,7 +86,7 @@ def replace_selection(target, expected, replacement, valid):
         if inserted_range_matches(target, start, replacement, original, count, valid):
             target.delete(start, split)
         return False
-    if not valid():
+    if not valid() or target.character_count() != count + inserted or not valid():
         return False
 
     def reselect(text):
@@ -153,7 +156,7 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
     if (not inserted_range_matches(target, start, replacement, expected, count, valid)
             or target.has_selection()
             or target.caret() not in (caret, caret + inserted)
-            or not valid()):
+            or not valid() or target.character_count() != count + inserted or not valid()):
         # Continued typing can move the caret past the inserted range. Roll
         # back only our still-verifiable prefix, preserving the original and
         # anything the user added. Never delete against a changed focus/range.

@@ -452,8 +452,9 @@ copy is running, it prints clearly labeled offline configuration diagnostics.
 | macOS | `~/Library/Application Support/recast/` |
 | Windows | `%APPDATA%\recast\` |
 
-Live UI settings save to `config.toml` and apply immediately. Manual edits to that
-file require a restart. If a pending edit conflicts with a change in the UI,
+Live UI settings save to `config.toml` and apply immediately. Changing spelling,
+completion, or language preference cancels pending corrections and previews.
+Manual edits to that file require a restart. If a pending edit conflicts with a change in the UI,
 ReCast keeps the file intact and asks you to restart. Environment variables
 override the file. Run `recast --write-config` for every supported
 setting, including layout backends and injection timings.
@@ -521,6 +522,9 @@ Automatic learned layout replacements also pass the preference checks.
 
 An absent config uses defaults. Invalid values produce diagnostics and fall back;
 an unreadable config stops startup so exclusions are not silently discarded.
+If ReCast cannot read an existing `state.txt`, it starts with correction off.
+Enable correction explicitly or fix the file and restart. A missing `state.txt`
+uses the first-run default of enabled.
 
 | File | Purpose |
 | --- | --- |
@@ -537,7 +541,9 @@ an unreadable config stops startup so exclusions are not silently discarded.
 **Settings > General > Advanced settings** opens the config file in your editor,
 creating it if needed without overwriting existing content. **Settings > Word
 rules** opens the native editors for ignored words, learned exceptions, and
-abbreviations. **Reload lists** is available in that section.
+abbreviations. **Reload lists** reports any files ReCast couldn't read. Those
+lists keep their last loaded rules. Other lists still update, and deleting a file
+clears its rules.
 
 For abbreviations, add rules to `abbrev.txt`:
 
@@ -612,7 +618,8 @@ apps. On Linux, use **Application modes** in the control window:
 - **Off** excludes the app from processing.
 
 Choose a saved application and set its mode to **Full correction** to restore it. Changes save together and apply
-immediately; an in-flight replacement is canceled if its app mode changes.
+immediately. Changing an application mode clears the current typing context,
+including queued edits and pending learning.
 You can also edit these values and restart:
 
 ```toml

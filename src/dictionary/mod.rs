@@ -1091,6 +1091,26 @@ fn plan(
 ) -> PlanningResult {
     let preference = Config::global().language_preference;
     details.push_str(&format!("\nLanguage preference: {}.", preference.label()));
+    // A lowercase letter followed by the comma key can be a complete
+    // two-letter Hebrew word (t, spells את). Compare both physical keys only
+    // for common exact matches. Preserve initials and standalone English words.
+    let en = if current == Some(Language::English)
+        && case == Case::Lower
+        && matches!(en.word.as_bytes(), [b'b'..=b'h' | b'j'..=b'z'])
+        && en.tail.starts_with(',')
+        && he.word.ends_with('ת')
+        && he.word.chars().count() == 2
+        && he_dict.contains(he.word)
+        && he_freq
+            .rank(he.word)
+            .is_some_and(|rank| rank <= SHORT_COMMON_MAX)
+        && !crate::complete::suppressed(en.word)
+        && (layout_only || crate::complete::longest_abbreviation(en.full, en.word.len()).is_none())
+    {
+        Reading::new(en.full, en.word.len() + 1)
+    } else {
+        en
+    };
     let candidate = plan_candidate(
         en,
         he,
@@ -1716,6 +1736,14 @@ fn retyped_words_can_contain_two_independent_slips() {
     }
 }
 
+/// A single comma can supply the final tav. Repeated punctuation is ambiguous.
+fn final_tav(en: Reading, he: Reading) -> bool {
+    en.tail.starts_with(',')
+        && !en.tail.starts_with(",,")
+        && he.word.ends_with('ת')
+        && he.word.chars().count() == en.word.chars().count() + 1
+}
+
 /// Evaluate both spelling hypotheses before choosing a layout. An alternate
 /// repair accepted without context cannot be vetoed or replaced by context.
 /// A rejected candidate remains evidence of ambiguity; failure to accept a
@@ -1796,6 +1824,20 @@ fn plan_spelling(
                 "Protected Hebrew reading: recognized word or prefix form before boundary trimming.",
             )
         } else if hebrew_allowed {
+            // Try the comma key as ת before correcting the shorter word.
+            // Only consume it when the repair retains that final letter.
+            if current == Language::English && final_tav(en, he) {
+                let full = crate::spell::hebrew::assess_for_visible(
+                    he.word, visible, he_dict, he_freq, context,
+                );
+                if full
+                    .correction
+                    .as_deref()
+                    .is_some_and(|word| word.ends_with('ת'))
+                {
+                    return full;
+                }
+            }
             crate::spell::hebrew::assess_for_visible(
                 hebrew_word,
                 visible,
@@ -2477,6 +2519,27 @@ fn check_unwrapped_in_context<K: Copy>(
     }
     let case = Case::of(&shifted_en);
     let en = Reading::new(&full_en, word_end_en);
+    // Prefer an exact word ending in ת. A single comma after a complete
+    // Hebrew word can also be punctuation. Leave repeated commas alone.
+    if current == Some(Language::English) && final_tav(en, Reading::new(&full_he, word_end_he)) {
+        let word = &full_he[..word_end_he];
+        let known = |text| {
+            valid_target(
+                text,
+                Language::Hebrew,
+                en_dict,
+                he_dict,
+                en_freq(),
+                he_freq(),
+            )
+        };
+        if let Some(shorter) = word
+            .strip_suffix('ת')
+            .filter(|shorter| !known(word) && known(shorter))
+        {
+            word_end_he = shorter.len();
+        }
+    }
     let he = Reading::new(&full_he, word_end_he);
 
     // What the word says about the language being written, independent of
@@ -2655,6 +2718,11 @@ fn check_unwrapped_in_context<K: Copy>(
         Plan::SwitchAndSpell { lang, text } => {
             let switched = switch_layout_to(lang);
             debug_log(&full_en, &full_he, Some(lang), switched.changed());
+            let tail = if lang == Language::Hebrew && text.ends_with('ת') && final_tav(en, he) {
+                &en.tail[1..]
+            } else {
+                en.tail
+            };
             let mut text = respelled(
                 &text,
                 if lang == Language::English {
@@ -2662,7 +2730,7 @@ fn check_unwrapped_in_context<K: Copy>(
                 } else {
                     Case::Lower
                 },
-                en.tail,
+                tail,
             );
             if lang == Language::English && current == Some(Language::Hebrew) {
                 preserve_layout_punctuation(&mut text, he, en);
@@ -6304,6 +6372,13 @@ mod tests {
             crate::keymap::hebrew_char_shifted(Some(key.0), Some(key.1), key.2)
         };
         for (physical, current, expected) in [
+            (",usv", Language::English, "תודה"),
+            ("t,v", Language::English, "אתה"),
+            ("t,", Language::English, "את"),
+            ("zt,", Language::English, "זאת"),
+            ("kgauu,!", Language::English, "לעשות!"),
+            ("gcrrh,", Language::English, "עברית"),
+            ("akuo,", Language::English, "שלום,"),
             ("akuo!", Language::English, "שלום!"),
             ("akuo?", Language::English, "שלום?"),
             ("akuo:", Language::English, "שלום:"),
@@ -6352,6 +6427,23 @@ mod tests {
                 other => panic!("{visible:?}: {other:?}; {}", result.details),
             };
             assert_eq!(after, expected, "{visible:?}");
+        }
+
+        for physical in ["a,", "I,", "T,", "hello,", "ngfru,,"] {
+            let keys = physical_keys(physical);
+            let result = check_and_correct(
+                &keys,
+                |key| Some(key.0),
+                shifted_hebrew,
+                |key| key.2,
+                Run::default(),
+                en_dict(),
+                he_dict(),
+                Some(Language::English),
+                false,
+                |_| crate::layout::LayoutSwitch::Switched,
+            );
+            assert!(result.fix.is_none(), "{physical:?}: {}", result.details);
         }
 
         // Generic callers may still supply unshifted Hebrew mappings. Their

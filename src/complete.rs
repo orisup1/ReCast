@@ -1084,6 +1084,7 @@ pub fn seed_legacy_undo(word: &str) {
     if word.is_empty() {
         return;
     }
+    let _edit = crate::types::lock_forgiving(&RULE_EDITS);
     let Ok(mut counts) = learned_words().lock() else {
         return;
     };
@@ -1101,6 +1102,7 @@ pub fn seed_legacy_undo(word: &str) {
 /// Clear learned counts between independent test scenarios.
 #[cfg(test)]
 fn unlearn(word: &str) {
+    let _edit = crate::types::lock_forgiving(&RULE_EDITS);
     let Ok(mut counts) = learned_words().lock() else {
         return;
     };
@@ -1183,10 +1185,15 @@ impl SuppressList {
         }
     }
 
+    // Check at most MAX_SUPPRESSED entries, even on large rule edits.
+    fn retain(&mut self, keep: impl Fn(&str) -> bool) {
+        self.set.retain(|word| keep(word));
+        self.order.retain(|word| self.set.contains(word));
+    }
+
+    #[cfg(test)]
     fn remove(&mut self, word: &str) {
-        if self.set.remove(word) {
-            self.order.retain(|w| w != word);
-        }
+        self.retain(|entry| entry != word);
     }
 
     fn contains(&self, word: &str) -> bool {
@@ -1276,35 +1283,71 @@ fn read_user_file(name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Re-read abbreviations, ignored words, and saved exceptions from disk.
-///
-/// The session's undo list is deliberately left alone: those are words the user
-/// took back with a gesture minutes ago, and a reload is a statement about the
-/// files, not about that.
+// Serialize file reads and editor saves so an older reload cannot publish
+// over a newer edit. Typing only needs the individual live tables.
+static RULE_EDITS: Mutex<()> = Mutex::new(());
+
+fn replace_rules<T>(live: &Mutex<T>, mut next: T) {
+    // Drop the old table after releasing the lookup lock.
+    std::mem::swap(&mut *crate::types::lock_forgiving(live), &mut next);
+}
+
+/// Automatic reloads have no settings window in which to report errors.
 pub fn reload_user_files() {
-    let read = |name| {
-        let path = user_path(name)?;
-        match read_rules(&path) {
-            Ok(text) => Some(text.unwrap_or_default()),
+    if let Err(error) = try_reload_user_files() {
+        eprintln!("{error}");
+    }
+}
+
+/// Reload each readable list, keeping the previous rules for failed reads.
+/// The session's undo list is independent of edits to these files.
+pub fn try_reload_user_files() -> Result<(), String> {
+    let dir = config_dir().ok_or("No configuration directory")?;
+    reload_rules(|name| crate::settings::read_optional_user_text(&dir.join(name)))
+}
+
+fn reload_rules(read: impl Fn(&str) -> std::io::Result<Option<String>>) -> Result<(), String> {
+    let _edit = crate::types::lock_forgiving(&RULE_EDITS);
+    let mut failures = Vec::new();
+    for kind in RuleKind::ALL {
+        let name = kind.file();
+        let text = match read(name) {
+            Ok(text) => text.unwrap_or_default(),
             Err(error) => {
-                eprintln!("{error}; keeping loaded {name} rules.");
-                None
+                failures.push((name, error));
+                continue;
+            }
+        };
+        match kind {
+            RuleKind::Abbreviations => {
+                replace_rules(abbreviations(), parse_abbreviations(&text));
+            }
+            RuleKind::Ignored => {
+                replace_rules(ignore_list(), parse_ignore_list(&text));
+            }
+            RuleKind::Learned => {
+                replace_rules(learned_words(), parse_learned(&text));
             }
         }
-    };
-    if let Ok(mut table) = abbreviations().lock() {
-        if let Some(text) = read("abbrev.txt") {
-            *table = parse_abbreviations(&text);
-        }
     }
-    if let Ok(mut list) = ignore_list().lock() {
-        if let Some(text) = read("ignore.txt") {
-            *list = parse_ignore_list(&text);
-        }
-    }
-    if let Ok(mut words) = learned_words().lock() {
-        if let Some(text) = read(LEARNED_FILE) {
-            *words = parse_learned(&text);
+    match failures.as_slice() {
+        [] => Ok(()),
+        [(name, error)] => Err(format!(
+            "Kept previous rules for {name}. Read failed: {error}"
+        )),
+        _ => {
+            // Keep all affected names visible even in a narrow status line.
+            for (name, error) in &failures {
+                eprintln!("Could not reload {name}: {error}");
+            }
+            let names = failures
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>();
+            Err(format!(
+                "Read failed. Kept previous rules for {}.",
+                names.join(", ")
+            ))
         }
     }
 }
@@ -1459,6 +1502,8 @@ fn watch_flags() -> nix::sys::inotify::AddWatchFlags {
     use nix::sys::inotify::AddWatchFlags as Flags;
     // Track both ordinary file saves and loss of the directory's pathname.
     Flags::IN_CLOSE_WRITE
+        // Restoring read permission can make a previously failed reload succeed.
+        | Flags::IN_ATTRIB
         | Flags::IN_MOVED_FROM
         | Flags::IN_MOVED_TO
         | Flags::IN_CREATE
@@ -1536,7 +1581,13 @@ fn poll_once(last: Option<FileStamps>) -> FileStamps {
     use std::os::unix::fs::MetadataExt;
     let now = WATCHED.map(|name| {
         user_path(name)
-            .and_then(|path| std::fs::metadata(path).ok())
+            // A dangling link is a read error, so we retain its old rules.
+            // Removing that link is a deletion and must produce a new stamp.
+            .and_then(|path| {
+                std::fs::metadata(&path)
+                    .or_else(|_| std::fs::symlink_metadata(path))
+                    .ok()
+            })
             .map(|metadata| FileStamp {
                 modified: metadata.modified().ok(),
                 size: metadata.len(),
@@ -3366,7 +3417,7 @@ mod watch_tests {
         let dir = std::env::temp_dir().join(format!("recast-watch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
-        let inotify = Inotify::init(InitFlags::empty()).expect("inotify");
+        let inotify = Inotify::init(InitFlags::IN_NONBLOCK).expect("inotify");
         inotify.add_watch(&dir, watch_flags()).expect("watch");
 
         let named = |events: Vec<nix::sys::inotify::InotifyEvent>| -> Vec<String> {
@@ -3398,6 +3449,14 @@ mod watch_tests {
             seen.iter().any(|n| n == "abbrev.txt"),
             "a rename-over save went unnoticed: {seen:?}"
         );
+
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("abbrev.txt"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(watch_once(&inotify).unwrap(), WatchEvent::Reload);
 
         // Renaming a list to a backup removes its rules just like deleting it.
         std::fs::rename(dir.join("abbrev.txt"), dir.join("abbrev.bak")).unwrap();
@@ -3570,55 +3629,52 @@ impl RuleEditor {
             }
         }
         let path = user_path(self.kind.file()).ok_or("No configuration directory")?;
-        // Keep the in-memory saved exceptions consistent with their file.
-        let mut counts = learned_words().lock().map_err(|_| "Word rules are busy")?;
+        let _edit = crate::types::lock_forgiving(&RULE_EDITS);
         if read_rules(&path)? != self.original {
             return Err("These rules changed since opening. Copy your edits, then reopen the editor to review the latest rules.".into());
         }
         let previous = self.original.as_deref();
-        let words = parse_ignore_list(&self.text);
-        let mut next_counts = parse_learned(previous.unwrap_or_default());
-        let text = if self.kind == RuleKind::Learned {
-            next_counts.retain(|word, count| *count < LEARNED_MIN || words.contains(word));
-            for word in &words {
-                let count = next_counts.entry(word.clone()).or_default();
-                *count = (*count).max(LEARNED_MIN);
-            }
-            learned_text(&next_counts)
-        } else {
-            self.text.clone()
+        let write = |text: &str| {
+            crate::settings::write_if_current(&path, text, previous)
+                .map_err(|e| format!("Could not save word rules: {e}"))
         };
-        crate::settings::write_if_current(&path, &text, previous)
-            .map_err(|e| format!("Could not save word rules: {e}"))?;
-        match self.kind {
+        let text = match self.kind {
             RuleKind::Ignored => {
                 let old = parse_ignore_list(previous.unwrap_or_default());
+                let words = parse_ignore_list(&self.text);
+                write(&self.text)?;
                 if let Ok(mut suppressed) = suppressed_words().lock() {
-                    for word in old.difference(&words) {
-                        suppressed.remove(word);
-                    }
+                    suppressed.retain(|word| !old.contains(word) || words.contains(word));
                 }
-                *ignore_list()
-                    .lock()
-                    .map_err(|_| "Could not apply ignored words")? = words;
+                replace_rules(ignore_list(), words);
+                self.text.clone()
             }
             RuleKind::Learned => {
-                if let Ok(mut suppressed) = suppressed_words().lock() {
-                    for word in counts
-                        .keys()
-                        .filter(|word| !next_counts.contains_key(*word))
-                    {
-                        suppressed.remove(word);
-                    }
+                let words = parse_ignore_list(&self.text);
+                let mut next_counts = parse_learned(previous.unwrap_or_default());
+                next_counts.retain(|word, count| *count < LEARNED_MIN || words.contains(word));
+                for word in &words {
+                    let count = next_counts.entry(word.clone()).or_default();
+                    *count = (*count).max(LEARNED_MIN);
                 }
-                *counts = next_counts;
+                let text = learned_text(&next_counts);
+                write(&text)?;
+                let mut counts = crate::types::lock_forgiving(learned_words());
+                if let Ok(mut suppressed) = suppressed_words().lock() {
+                    suppressed.retain(|word| {
+                        !counts.contains_key(word) || next_counts.contains_key(word)
+                    });
+                }
+                std::mem::swap(&mut *counts, &mut next_counts);
+                text
             }
             RuleKind::Abbreviations => {
-                *abbreviations()
-                    .lock()
-                    .map_err(|_| "Could not apply abbreviations")? = parse_abbreviations(&text);
+                let table = parse_abbreviations(&self.text);
+                write(&self.text)?;
+                replace_rules(abbreviations(), table);
+                self.text.clone()
             }
-        }
+        };
         self.original = Some(text);
         Ok(())
     }
@@ -3693,7 +3749,10 @@ mod rule_editor_tests {
         for path in [&ignore, &abbrev, &learned_path] {
             std::fs::write(path, [0xff]).unwrap();
         }
-        reload_user_files();
+        let error = try_reload_user_files().unwrap_err();
+        for kind in RuleKind::ALL {
+            assert!(error.contains(kind.file()), "{error}");
+        }
         assert!(
             ignored("recieve"),
             "an unreadable file must retain word protections"
@@ -3702,9 +3761,29 @@ mod rule_editor_tests {
         assert!(learned("recieve"));
 
         std::fs::write(&ignore, "keybord\n").unwrap();
+        let error = reload_rules(|name| {
+            // Even a slow read must leave all live tables available to typing.
+            assert!(RULE_EDITS.try_lock().is_err());
+            assert!(ignore_list().try_lock().is_ok());
+            assert!(abbreviations().try_lock().is_ok());
+            assert!(learned_words().try_lock().is_ok());
+            crate::settings::read_optional_user_text(&dir.join(name))
+        })
+        .unwrap_err();
+        assert!(!error.contains("ignore.txt"), "{error}");
+        assert!(error.contains("abbrev.txt") && error.contains(LEARNED_FILE));
+        assert!(!ignored("recieve") && ignored("keybord"));
+        assert!(learned("recieve"));
+        assert_eq!(expand("btw").as_deref(), Some("by the way"));
+
         std::fs::write(&abbrev, "btw = back to work\n").unwrap();
+        let error = try_reload_user_files().unwrap_err();
+        assert!(error.contains(LEARNED_FILE) && !error.contains("abbrev.txt"));
+        assert_eq!(expand("btw").as_deref(), Some("back to work"));
+        assert!(learned("recieve"));
+
         std::fs::write(&learned_path, "keybord\t3\noldword\t1\n").unwrap();
-        reload_user_files();
+        try_reload_user_files().unwrap();
         assert!(!ignored("recieve") && ignored("keybord"));
         assert!(!learned("recieve") && learned("keybord") && !learned("oldword"));
         assert!(suppressed("recieve"));
@@ -3713,13 +3792,20 @@ mod rule_editor_tests {
         {
             std::fs::remove_file(&ignore).unwrap();
             std::os::unix::fs::symlink(dir.join("missing-ignore.txt"), &ignore).unwrap();
-            reload_user_files();
+            let stamps = poll_once(None);
             assert!(
                 ignored("keybord"),
                 "a missing symlink target is a read error"
             );
             assert!(RuleEditor::open(RuleKind::Ignored).is_err());
+            std::fs::remove_file(&ignore).unwrap();
+            poll_once(Some(stamps));
+            assert!(
+                !ignored("keybord"),
+                "deleting the dangling link clears its rules"
+            );
         }
+        #[cfg(not(unix))]
         std::fs::remove_file(ignore).unwrap();
         std::fs::remove_file(abbrev).unwrap();
         std::fs::remove_file(learned_path).unwrap();

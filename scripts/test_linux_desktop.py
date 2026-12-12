@@ -208,6 +208,29 @@ class RepeatedTextTests(unittest.TestCase):
         return [(selection, replace_selection, selection.selection()),
                 (suffix, replace_suffix, 'akuo')]
 
+    def test_change_during_insert_verification_does_not_delete_the_next_word(self):
+        for check_position in (False, True):
+            for target, replace, expected in self.editors():
+                position = 'caret' if replace is replace_suffix else 'selection_offsets'
+                query = position if check_position else 'text'
+                with self.subTest(edit=replace.__name__, query=query):
+                    self.finish_overwrite_during(target, query)
+                    self.assertFalse(replace(target, expected, 'שלום', lambda: True))
+                    self.assertEqual(target.deleted, [])
+                    self.assertEqual(target.value, 'left שלוםakuo right')
+
+    @staticmethod
+    def finish_overwrite_during(target, query):
+        read = getattr(target, query)
+        def finish_overwrite(*args):
+            result = read(*args)
+            if target.value == 'left שלוםakuoakuo right':
+                # The editor completes its own replacement while returning
+                # the previous snapshot. The next word looks identical.
+                target.value = 'left שלוםakuo right'
+            return result
+        setattr(target, query, finish_overwrite)
+
     def test_overwrite_does_not_delete_the_next_word(self):
         for target, replace, expected in self.editors():
             with self.subTest(edit=replace.__name__):

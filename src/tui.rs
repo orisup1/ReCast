@@ -134,9 +134,9 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
                     }
                     // Pause for a while, or end a pause already running.
                     KeyCode::Char('p') => app.pause.apply(&app.control),
-                    // Re-read abbrev.txt / ignore.txt now rather than waiting
-                    // for the watcher's next pass.
-                    KeyCode::Char('r') => crate::complete::reload_user_files(),
+                    KeyCode::Char('r') => {
+                        app.settings_error = crate::complete::try_reload_user_files().err();
+                    }
                     KeyCode::Char('b') => {
                         use crate::config::{Config, LanguagePreference};
                         let current = Config::global().language_preference;

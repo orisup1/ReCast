@@ -348,7 +348,7 @@ const LIVE_LOG_LEN: usize = 500;
 pub struct LiveLog {
     active: AtomicBool,
     lines: Mutex<VecDeque<String>>,
-    last_issue: Mutex<Option<String>>,
+    last_issue: Mutex<Option<&'static str>>,
 }
 
 impl LiveLog {
@@ -419,17 +419,19 @@ impl LiveLog {
             "Accessibility permission unavailable",
             "Keyboard listener unavailable",
             "Keyboard layout unavailable",
+            "Keyboard mapping unavailable or unsupported",
+            "Unsupported keyboard mapping",
             "Cannot identify this application",
         ]
         .into_iter()
         .find(|prefix| health.starts_with(prefix));
         let mut last = lock_forgiving(&self.last_issue);
-        if issue.map(str::to_string) == *last {
+        if issue == *last {
             return;
         }
         if let Some(issue) = issue {
             self.push(format!("Issue: {health}"));
-            *last = Some(issue.to_string());
+            *last = Some(issue);
         } else if (health.starts_with("Active") || health.starts_with("Enabled"))
             && last.take().is_some()
         {
@@ -493,6 +495,13 @@ pub fn remaining_seconds(left: Duration) -> u64 {
         .saturating_add(u64::from(left.subsec_nanos() != 0))
 }
 
+pub(crate) enum CaptureChange {
+    /// The current text and pending learning can no longer be trusted.
+    Interrupt,
+    /// Only decisions made under earlier correction settings are stale.
+    CorrectionSettings,
+}
+
 /// Shared runtime state between the keyboard listener and the optional GUI.
 pub struct AppControl {
     pub excluded_apps: Mutex<Vec<String>>,
@@ -501,7 +510,7 @@ pub struct AppControl {
     pub listener_ready: AtomicBool,
     pub practice_open: AtomicBool,
     word_rules_open: AtomicBool,
-    on_pause: OnceLock<Box<dyn Fn() + Send + Sync>>,
+    on_capture_change: OnceLock<Box<dyn Fn(CaptureChange) + Send + Sync>>,
     pub practice_stage: std::sync::atomic::AtomicU8,
     enabled: AtomicBool,
     fixed_count: AtomicU64,
@@ -533,7 +542,7 @@ impl AppControl {
             listener_ready: AtomicBool::new(false),
             practice_open: AtomicBool::new(false),
             word_rules_open: AtomicBool::new(false),
-            on_pause: OnceLock::new(),
+            on_capture_change: OnceLock::new(),
             practice_stage: std::sync::atomic::AtomicU8::new(0),
             enabled: AtomicBool::new(true),
             fixed_count: AtomicU64::new(0),
@@ -572,13 +581,13 @@ impl AppControl {
 
     /// The listener must drop queued edits even if correction resumes before
     /// the next key or the next worker check.
-    pub(crate) fn on_pause(&self, cancel: impl Fn() + Send + Sync + 'static) {
-        self.on_pause.get_or_init(|| Box::new(cancel));
+    pub(crate) fn on_capture_change(&self, cancel: impl Fn(CaptureChange) + Send + Sync + 'static) {
+        self.on_capture_change.get_or_init(|| Box::new(cancel));
     }
 
-    fn cancel_capture(&self) {
-        if let Some(cancel) = self.on_pause.get() {
-            cancel();
+    pub(crate) fn cancel_capture(&self, change: CaptureChange) {
+        if let Some(cancel) = self.on_capture_change.get() {
+            cancel(change);
         }
     }
 
@@ -589,7 +598,7 @@ impl AppControl {
     pub fn set_word_rules_open(&self, open: bool) {
         self.word_rules_open.store(open, Ordering::Relaxed);
         if open {
-            self.cancel_capture();
+            self.cancel_capture(CaptureChange::Interrupt);
         }
     }
 
@@ -609,7 +618,7 @@ impl AppControl {
     pub fn pause_in_app(&self, app: &str) {
         if !app.trim().is_empty() {
             *lock_forgiving(&self.paused_app) = Some(app.to_lowercase());
-            self.cancel_capture();
+            self.cancel_capture(CaptureChange::Interrupt);
         }
     }
 
@@ -672,7 +681,7 @@ impl AppControl {
     pub fn set_enabled(&self, value: bool) -> Result<(), String> {
         self.enabled.store(value, Ordering::Relaxed);
         if !value {
-            self.cancel_capture();
+            self.cancel_capture(CaptureChange::Interrupt);
         }
         self.resume();
         crate::prefs::save_enabled(value).map_err(|error| {
@@ -685,7 +694,7 @@ impl AppControl {
         if let Ok(mut until) = self.paused_until.lock() {
             *until = Some(Instant::now() + how_long);
         }
-        self.cancel_capture();
+        self.cancel_capture(CaptureChange::Interrupt);
     }
 
     /// End a running pause early.
@@ -1010,6 +1019,14 @@ mod tests {
         assert!(log.text().contains("Issue cleared"));
         log.observe_health("Accessibility permission unavailable — relaunch ReCast");
         assert!(log.text().contains("Accessibility permission unavailable"));
+        for mapping in [
+            "Keyboard mapping unavailable or unsupported",
+            "Unsupported keyboard mapping",
+        ] {
+            log.observe_health(mapping);
+            log.observe_health(mapping);
+            assert_eq!(log.text().matches(mapping).count(), 1);
+        }
 
         log.stop();
         log.correction("after", "stopped", FixKind::Spelling);
