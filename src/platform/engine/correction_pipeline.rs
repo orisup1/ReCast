@@ -278,14 +278,7 @@ impl<P: Platform> Engine<P> {
                     if chosen == reading::<P>(&st.keys, lang) {
                         // An explicitly chosen word must not be autocorrected on acceptance.
                         st.history.push(lang);
-                        if !st.practice && st.mode == crate::config::AppMode::Full {
-                            crate::personal::record_word(chosen);
-                            if let Some((from, to)) = &pending.manual_pair {
-                                crate::personal::record_explicit_confusion(from, to);
-                            }
-                        }
-                        st.finish_completion_use(true);
-                        st.retain_phrase_word(chosen);
+                        st.accept_offer(chosen, pending.manual_pair.as_ref());
                         let mut tail = st.keys.to_vec();
                         tail.push(Typed { key, shift });
                         st.deletion_tail = Some(tail);

@@ -297,13 +297,11 @@ impl<P: Platform> Engine<P> {
             st.suggestion_requests.clear();
             st.generation = st.generation.wrapping_add(1);
         }
-        let mut accepted_preview = false;
         if st.cycle.as_ref().is_some_and(|cycle| cycle.preview) {
             let text = P::english_char_plain(key).is_some() || P::hebrew_char(key).is_some();
             if !chorded_shortcut && !P::is_line_break(key) && (text || P::is_terminator(key)) {
                 self.accept_preview(st);
                 st = self.lock();
-                accepted_preview = st.captures_replacement();
             } else if !is_correction && !is_completion && !is_shift {
                 P::hide_preview();
                 st.cycle = None;
@@ -325,12 +323,14 @@ impl<P: Platform> Engine<P> {
                         .all(|typed| P::is_terminator(typed.key) && !P::is_line_break(typed.key))));
         if !is_action && !is_completion && !is_correction && !preserve_spaces {
             st.forget_gestures_typed();
-        } else if preserve_spaces && !accepted_preview {
-            if st.suggestion_worker && !st.captures_replacement() {
-                st.generation = st.generation.wrapping_add(1);
+        } else if preserve_spaces {
+            if !st.captures_replacement() {
+                if st.suggestion_worker {
+                    st.generation = st.generation.wrapping_add(1);
+                }
+                st.cycle = None;
             }
             st.suggestion_requests.clear();
-            st.cycle = None;
         }
         let shift = if P::english_char_plain(key).is_some_and(|c| c.is_ascii_alphabetic()) {
             st.shift_active()
@@ -465,18 +465,10 @@ impl<P: Platform> Engine<P> {
                 } else if st.keys.is_empty() {
                     // A suggestion made after Space was already a finished word.
                     // Advancing to the next word accepts it without another Space.
-                    if !st.practice
-                        && st.mode == crate::config::AppMode::Full
-                        && self.control.is_enabled()
-                        && P::input_allowed()
-                        && st.focus == focus
-                    {
-                        crate::personal::record_word(&pending.to);
-                        if let Some((from, to)) = &pending.manual_pair {
-                            crate::personal::record_explicit_confusion(from, to);
-                        }
-                        st.finish_completion_use(true);
-                        st.retain_phrase_word(&pending.to);
+                    if self.control.is_enabled() && P::input_allowed() && st.focus == focus {
+                        st.accept_offer(&pending.to, pending.manual_pair.as_ref());
+                    } else {
+                        st.finish_completion_use(false);
                     }
                 } else if P::is_terminator(key) {
                     st.pending_learning = Some(pending);

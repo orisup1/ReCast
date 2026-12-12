@@ -140,6 +140,62 @@ impl<P: Platform> Plan<P> {
 }
 
 impl<P: Platform> AppState<P> {
+    /// Resolve a delivered suggestion just as ordinary typing would. An
+    /// unfinished offer stays pending until the next key. Returns true if
+    /// buffered typing already confirmed it and established phrase context.
+    fn commit_offer(&mut self, undo: Option<&LastFix<P>>, buffered: &[Typed<P::Key>]) -> bool {
+        let Some(cycle) = &self.cycle else {
+            return false;
+        };
+        let finished = !cycle.trailing_spaces.is_empty();
+        if finished {
+            // The last recorded language described the word we just replaced.
+            self.history.clear();
+        }
+        let candidate = cycle.candidates.get(cycle.index);
+        if !self.practice && crate::config::Config::global().rule_stats_enabled {
+            use crate::personal::{record_use, UseEvent};
+            if self.completion_use.is_some() {
+                record_use(UseEvent::CycleTap);
+                self.completion_use = Some(false);
+            } else if candidate.is_some() {
+                record_use(UseEvent::Session);
+                self.completion_use = Some(true);
+            }
+        }
+        let Some(candidate) = candidate.cloned() else {
+            self.finish_completion_use(false);
+            return false;
+        };
+        let manual_pair = undo.and_then(|fix| fix.learning_pair.as_ref());
+        let Some(first) = buffered.first() else {
+            self.pending_learning = Some(PendingLearning {
+                from: None,
+                record_pair: false,
+                to: candidate,
+                phrase_boundary: false,
+                manual_pair: manual_pair.cloned(),
+            });
+            return false;
+        };
+        if !finished && !P::is_terminator(first.key) {
+            // The user continued editing the offered word.
+            self.finish_completion_use(false);
+            return false;
+        }
+        let chosen = if finished {
+            candidate.as_str()
+        } else {
+            self.history.push(cycle.lang);
+            candidate
+                .rsplit(char::is_whitespace)
+                .next()
+                .unwrap_or_default()
+        };
+        self.accept_offer(chosen, manual_pair);
+        true
+    }
+
     /// Account for keys that reached the editor while the refused edit was waiting.
     fn recover_buffered_typing(&mut self, focus: Option<Arc<P::Focus>>, layout: Language) {
         let buffered = self.buffered_keys.to_vec();
@@ -678,6 +734,16 @@ impl<P: Platform> Engine<P> {
         }
 
         let mut st = self.lock();
+        // A Space can accept an offer while delivery or history recording is
+        // still in progress. Revalidate before attributing that input to it.
+        if st.generation == generation && st.cycle.is_some() && !st.buffered_keys.is_empty() {
+            drop(st);
+            let valid = self.replacement_valid(generation);
+            st = self.lock();
+            if !valid && st.generation == generation {
+                st.invalidate_text();
+            }
+        }
         let replay_context = if st.generation == generation
             && !verified_layout_undo
             && st
@@ -711,47 +777,8 @@ impl<P: Platform> Engine<P> {
             }
         }
         if st.generation == generation {
-            if st
-                .cycle
-                .as_ref()
-                .is_some_and(|cycle| !cycle.trailing_spaces.is_empty())
-            {
-                // The last recorded language described the word we just replaced.
-                st.history.clear();
-            }
-            if !practice && crate::config::Config::global().rule_stats_enabled {
-                if let Some(cycle) = &st.cycle {
-                    let back = cycle.index >= cycle.candidates.len();
-                    use crate::personal::{record_use, UseEvent};
-                    if st.completion_use.is_some() {
-                        record_use(UseEvent::CycleTap);
-                        st.completion_use = Some(false);
-                    } else if !back {
-                        record_use(UseEvent::Session);
-                        st.completion_use = Some(true);
-                    }
-                    if back {
-                        st.finish_completion_use(false);
-                    }
-                }
-            }
-            st.pending_learning = if let Some(cycle) = &st.cycle {
-                cycle.candidates.get(cycle.index).map(|to| PendingLearning {
-                    from: None,
-                    record_pair: false,
-                    to: to.clone(),
-                    phrase_boundary: false,
-                    manual_pair: self.completion_correction(
-                        &reading::<P>(&cycle.typed, cycle.original_lang),
-                        to,
-                        cycle.original_lang,
-                        cycle.candidate_langs[cycle.index],
-                        cycle.correction,
-                    ),
-                })
-            } else {
-                pending_learning
-            };
+            st.pending_learning = pending_learning;
+            let accepted_offer = st.commit_offer(undo.as_ref(), &buffered);
             // Undo may refer to an older word; editing follows the last finished replayed word.
             let mut finished = if keep.is_empty() {
                 undo.as_ref()
@@ -811,8 +838,10 @@ impl<P: Platform> Engine<P> {
                 st.no_fix = false;
                 st.cycle = None;
                 st.pending_learning = None;
-                st.phrase.clear();
-                st.history.clear();
+                if !accepted_offer {
+                    st.phrase.clear();
+                    st.history.clear();
+                }
             } else {
                 st.keys.replace_with(keep);
                 st.keys.extend(buffered.iter().copied());
@@ -924,6 +953,10 @@ impl<P: Platform> Engine<P> {
             }
             #[cfg(target_os = "linux")]
             st.recent_presses.clear();
+            if !buffered.is_empty() {
+                // Further taps must use the new word and actual separators.
+                st.cycle = None;
+            }
             if let Some((focus, layout)) = replay_context {
                 st.recheck_replayed_words(&finished, check_first_word, focus, layout);
             }

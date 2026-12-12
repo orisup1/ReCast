@@ -90,7 +90,11 @@ impl<P: Platform> AppState<P> {
         if !(keep_fix && matches!(self.last_action, Some(LastAction::Fixed(_)))) {
             self.last_action = None;
         }
-        self.cycle = None;
+        // A worker still needs the selected offer and its layout to validate
+        // the edit. It will close the cycle when it applies the buffered text.
+        if !keep_fix || !self.captures_replacement() {
+            self.cycle = None;
+        }
         self.last_action_tap = None;
         self.pending_undo = false;
         self.pending_conversion = false;

@@ -3567,6 +3567,35 @@ fn bilingual_offers_context_and_feedback() {
     s.engine.mouse_click();
     assert_eq!(crate::personal::usefulness_counts()[4] - before[4], 1);
 
+    // Space and following typing can arrive before the edit worker returns.
+    // The result must match typing the same keys just after confirmation.
+    for (prefix, suffix, accepted) in [
+        ("keyb", " ", true),
+        ("keyb", "  n", true),
+        ("keyb ", "n", true),
+        ("keyb", "s", false),
+    ] {
+        let s = Session::new();
+        let before = crate::personal::usefulness_counts();
+        s.type_text(prefix);
+        s.tap(Simulated::SHIFT_RIGHT);
+        s.pending();
+        s.type_text(suffix);
+        s.finish();
+        assert_eq!(s.text(), format!("keyboard{}{suffix}", &prefix[4..]));
+        let counts = crate::personal::usefulness_counts();
+        assert_eq!(counts[0] - before[0], 1, "{prefix:?} + {suffix:?}");
+        assert_eq!(counts[2] - before[2], u64::from(accepted));
+        assert_eq!(counts[3] - before[3], u64::from(accepted));
+        assert_eq!(counts[4] - before[4], u64::from(!accepted));
+        assert_eq!(
+            s.engine.lock().phrase.previous_word(),
+            accepted.then_some("keyboard")
+        );
+        s.engine.mouse_click();
+        assert_eq!(crate::personal::usefulness_counts(), counts);
+    }
+
     // Public phrase priors work with personal learning disabled.
     let s = Session::new();
     s.type_text("good ");
@@ -3847,6 +3876,38 @@ fn explicit_feedback_requires_acceptance_and_trusted_focus() {
     assert_eq!(crate::personal::personal_count("the"), None);
     crate::complete::unlist("hte");
 
+    // A Space buffered during delivery must not train a restricted or stale field.
+    for move_focus in [false, true] {
+        let session = Session::new();
+        if !move_focus {
+            *lock_forgiving(&session.engine.control.manual_only_apps) = vec!["editor".into()];
+        }
+        session.type_text("hte");
+        session.tap(Simulated::SHIFT_LEFT);
+        session.pending();
+        session.type_text(" ");
+        if move_focus {
+            let (ready, written) = mpsc::sync_channel(0);
+            let (proceed, reply) = mpsc::channel();
+            *INJECT_RETURN_GATE.lock().unwrap() = Some(FocusGate {
+                ready,
+                proceed: reply,
+            });
+            session.proceed.send(()).unwrap();
+            written.recv_timeout(Duration::from_secs(3)).unwrap();
+            FOCUS.store(2, Ordering::SeqCst);
+            proceed.send(()).unwrap();
+            session.idle();
+            FOCUS.store(1, Ordering::SeqCst);
+        } else {
+            session.finish();
+        }
+        assert_eq!(session.text(), "the ");
+        assert_eq!(crate::personal::personal_correction("hte"), None);
+        assert_eq!(crate::personal::personal_count("the"), None);
+        assert!(session.engine.lock().pending_learning.is_none());
+    }
+
     // One explicit acceptance trains a pair; word counts still count occurrences.
     let session = offer("hte", "the");
     session.type_text(" ");
@@ -3860,6 +3921,19 @@ fn explicit_feedback_requires_acceptance_and_trusted_focus() {
     session.finish();
     assert_eq!(crate::personal::personal_correction("hte"), None);
     assert_eq!(crate::personal::personal_count("the"), Some(1));
+
+    let session = Session::new();
+    session.type_text("hte");
+    session.tap(Simulated::SHIFT_LEFT);
+    session.pending();
+    session.type_text(" ");
+    session.finish();
+    session.type_text("x");
+    assert_eq!(crate::personal::personal_count("the"), Some(2));
+    assert_eq!(
+        crate::personal::personal_correction("hte").as_deref(),
+        Some("the")
+    );
 
     // A choice made after Space is accepted by advancing to the next word.
     let session = offer("watre ", "water");
@@ -8175,6 +8249,25 @@ fn spelling_preview_is_passive_and_commits_only_on_trusted_typing() {
         }
         assert!(s.engine.lock().cycle.as_ref().unwrap().preview_ready);
     };
+    // Accepting a preview with Space ends that cycle. A new request targets
+    // the accepted word and must preserve the separator under the caret.
+    let accepted = Session::new();
+    accepted.type_text("hte");
+    preview(&accepted);
+    accepted.type_text(" ");
+    accepted.pending();
+    accepted.finish();
+    assert_eq!(accepted.text(), "the ");
+    preview(&accepted);
+    {
+        let st = accepted.engine.lock();
+        let cycle = st.cycle.as_ref().unwrap();
+        assert_eq!(
+            reading::<Simulated>(&cycle.typed, cycle.original_lang),
+            "the"
+        );
+        assert_eq!(cycle.trailing_spaces.len(), 1);
+    }
     // Completion may be bound to Left Shift even on a preview-capable backend.
     crate::config::Config::update_live(|cfg| {
         cfg.correction_shortcut = "right_shift".into();

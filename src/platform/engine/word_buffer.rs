@@ -426,6 +426,18 @@ impl<P: Platform> AppState<P> {
         false
     }
 
+    /// A boundary confirms the chosen word, even when it arrived during the edit.
+    pub(super) fn accept_offer(&mut self, chosen: &str, manual_pair: Option<&(String, String)>) {
+        if !self.practice && self.mode == crate::config::AppMode::Full {
+            crate::personal::record_word(chosen);
+            if let Some((from, to)) = manual_pair {
+                crate::personal::record_explicit_confusion(from, to);
+            }
+        }
+        self.finish_completion_use(true);
+        self.retain_phrase_word(chosen);
+    }
+
     /// A successful offer is resolved once, independently of the visual cycle
     /// (which ordinary typing clears before the word-ending handler runs).
     pub(super) fn finish_completion_use(&mut self, accepted: bool) {
