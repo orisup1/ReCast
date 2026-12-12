@@ -30,12 +30,7 @@ pub(super) fn hide() {
 
 fn caret(focus: &Focus) -> Option<NSRect> {
     use core_foundation::{base::TCFType, string::CFString};
-    let caret_bounds = || -> Option<NSRect> {
-        let selection = selected_range(focus)?;
-        let insertion = core_foundation_sys::base::CFRange {
-            location: selection.location,
-            length: 0,
-        };
+    let caret_bounds = |insertion: core_foundation_sys::base::CFRange| -> Option<NSRect> {
         unsafe {
             let range = AXValueCreate(
                 4,
@@ -67,7 +62,10 @@ fn caret(focus: &Focus) -> Option<NSRect> {
                 .then_some(rect)
         }
     };
-    caret_bounds().or_else(|| {
+    // Some browser editors provide bounds only for nonempty ranges.
+    let anchor = selected_range(focus)
+        .and_then(|selection| preview_anchor(selection.location, caret_bounds));
+    anchor.or_else(|| {
         // Single-line search controls (including Spotlight) may omit caret bounds.
         // Anchor below their actual field, never below an arbitrary window/document.
         let role = ax_attribute(focus, "AXRole")?
@@ -105,6 +103,26 @@ fn caret(focus: &Focus) -> Option<NSRect> {
             && dimensions.height > 0.
             && dimensions.height <= 120.)
             .then_some(NSRect::new(point, dimensions))
+    })
+}
+
+fn preview_anchor<T>(
+    caret: isize,
+    mut bounds: impl FnMut(core_foundation_sys::base::CFRange) -> Option<T>,
+) -> Option<T> {
+    use core_foundation_sys::base::CFRange;
+    bounds(CFRange {
+        location: caret,
+        length: 0,
+    })
+    .or_else(|| {
+        if caret <= 0 {
+            return None;
+        }
+        bounds(CFRange {
+            location: caret - 1,
+            length: 1,
+        })
     })
 }
 
@@ -264,7 +282,23 @@ fn strip_y(
 
 #[cfg(test)]
 mod tests {
-    use super::strip_y;
+    use super::{preview_anchor, strip_y};
+
+    #[test]
+    fn preview_uses_last_typed_character_when_caret_bounds_are_missing() {
+        assert_eq!(
+            preview_anchor(0, |range| {
+                assert_eq!(range.length, 0);
+                None::<()>
+            }),
+            None
+        );
+        assert_eq!(
+            preview_anchor(7, |range| (range.length == 1).then_some(range.location)),
+            Some(6)
+        );
+        assert_eq!(preview_anchor(7, |range| Some(range.location)), Some(7));
+    }
 
     #[test]
     fn strip_avoids_caret_at_screen_edges() {

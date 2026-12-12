@@ -222,7 +222,7 @@ fn status_for<P: engine::Platform>(
     let summary = status_summary::<P>(
         control,
         mode,
-        P::requires_focus() && focus.is_none(),
+        P::requires_focus() && !focus.as_ref().is_some_and(P::has_text_focus),
         app_name,
     );
     let app = focused_app.or_else(|| fallback_app.map(str::to_owned));
@@ -274,16 +274,21 @@ fn status_summary<P: engine::Platform>(
         "Active"
     };
     let active = app_name.map_or_else(|| state.to_string(), |name| format!("{state} in {name}"));
-    match mode {
+    let summary = match mode {
         crate::config::AppMode::Off => {
-            format!("Paused in {} — choose Full correction, Layout only, or Manual only in this application's mode menu.", app_name.unwrap_or("this application"))
+            return format!("Paused in {} — choose Full correction, Layout only, or Manual only in this application's mode menu.", app_name.unwrap_or("this application"))
         }
-        _ if P::current_layout().is_none() => "Keyboard layout unavailable — enable English and Hebrew keyboards and check the layout backend.".into(),
+        _ if P::current_layout().is_none() => return "Keyboard layout unavailable — enable English and Hebrew keyboards and check the layout backend.".into(),
         crate::config::AppMode::LayoutOnly => {
             format!("{active} · Layout only — spelling, abbreviations, and completion are off.")
         }
         crate::config::AppMode::ManualOnly => format!("{active} · Manual correction only — use a typing shortcut, or choose Full correction in the application mode menu."),
         crate::config::AppMode::Full => format!("{active} · Full correction — correction follows your enabled settings."),
+    };
+    if waiting_for_focus {
+        format!("{summary} Waiting for the application to expose a focused text field.")
+    } else {
+        summary
     }
 }
 

@@ -92,6 +92,17 @@ impl Platform for Mac {
         let input = crate::types::lock_forgiving(deferred_input());
         if let Some(marker) = &input.finish {
             unsafe { CGEventPost(KCG_HID_EVENT_TAP, marker.event) };
+            // A marker can be lost during an app switch or Secure Input.
+            // Start recovery only after the worker has finished every write.
+            let ticket = input.input.ticket;
+            dispatch::Queue::main().exec_after(Duration::from_millis(250), move || {
+                let mut input = crate::types::lock_forgiving(deferred_input());
+                if input.input.mark_overdue(ticket) && !secure_input_active() {
+                    if let Some(marker) = &input.finish {
+                        unsafe { CGEventPost(KCG_HID_EVENT_TAP, marker.event) };
+                    }
+                }
+            });
         }
     }
     fn input_replay_pending(_: &AtomicBool) -> bool {
@@ -130,6 +141,9 @@ impl Platform for Mac {
             || system_focus_attribute("AXFocusedApplication"),
             enable_editor_accessibility,
         )
+    }
+    fn has_text_focus(focus: &Focus) -> bool {
+        selected_range(focus).is_some()
     }
     fn app_id(focus: &Focus) -> Option<String> {
         use cocoa::base::{id, nil};
@@ -538,6 +552,7 @@ impl Drop for DeferredEvent {
 struct DeferredInput<T> {
     ticket: u32,
     active: bool,
+    overdue: bool,
     events: Vec<T>,
 }
 impl<T> Default for DeferredInput<T> {
@@ -545,6 +560,7 @@ impl<T> Default for DeferredInput<T> {
         Self {
             ticket: 0,
             active: false,
+            overdue: false,
             events: Vec::new(),
         }
     }
@@ -556,13 +572,22 @@ impl<T> DeferredInput<T> {
     fn begin(&mut self) -> u32 {
         self.ticket = self.next_ticket();
         self.active = true;
+        self.overdue = false;
         self.ticket
+    }
+    fn mark_overdue(&mut self, ticket: u32) -> bool {
+        if !self.active || self.ticket != ticket {
+            return false;
+        }
+        self.overdue = true;
+        true
     }
     fn finish(&mut self, ticket: u32) -> Option<Vec<T>> {
         if !self.active || ticket != self.ticket {
             return None;
         }
         self.active = false;
+        self.overdue = false;
         Some(std::mem::take(&mut self.events))
     }
 }
@@ -744,7 +769,7 @@ unsafe extern "C" fn tap_callback(
                 state.layout_hotkey = false;
             }
             crate::layout::invalidate();
-            if !ctx.injector.load(Ordering::Relaxed) {
+            if !crate::types::lock_forgiving(&ctx.state).is_replacing {
                 // A finish posted while the tap was disabled may have been missed.
                 Mac::injection_finished();
             }
@@ -758,37 +783,37 @@ unsafe extern "C" fn tap_callback(
     };
 
     let marker = CGEventGetIntegerValueField(cg_event, EVENT_USER_DATA);
-    if marker & FINISH_MASK == FINISH_EVENT {
-        let events = {
-            let mut input = crate::types::lock_forgiving(deferred_input());
-            let events = input.input.finish(marker as u32);
+    let finish = marker & FINISH_MASK == FINISH_EVENT;
+    if marker == RECAST_EVENT {
+        return cg_event;
+    }
+
+    // Neither capture nor replay input into secure entry. The first ordinary
+    // event after secure entry can release an overdue batch.
+    if secure_input_active() {
+        ctx.forget_everything();
+        return if finish {
+            std::ptr::null_mut()
+        } else {
+            cg_event
+        };
+    }
+
+    let pending = {
+        let mut input = crate::types::lock_forgiving(deferred_input());
+        if finish || input.input.overdue {
+            let ticket = if finish {
+                marker as u32
+            } else {
+                input.input.ticket
+            };
+            let events = input.input.finish(ticket);
             if events.is_some() {
                 input.finish.take();
                 input.replaying = true;
             }
             events
-        };
-        if let Some(events) = events {
-            replay_deferred(ctx, proxy, events);
-            crate::types::lock_forgiving(deferred_input()).replaying = false;
-            ctx.resume_after_replacement();
-        }
-        // Even stale markers must never reach the application as keyboard input.
-        return std::ptr::null_mut();
-    }
-    if marker == RECAST_EVENT {
-        return cg_event;
-    }
-
-    // Secure input must never be copied into the deferred queue.
-    if secure_input_active() {
-        ctx.forget_everything();
-        return cg_event;
-    }
-
-    {
-        let mut input = crate::types::lock_forgiving(deferred_input());
-        if input.input.active {
+        } else if input.input.active {
             let mut event = CGEventCreateCopy(cg_event);
             if event.is_null() {
                 // Suppressed originals have no downstream writer; retaining is a lossless fallback.
@@ -799,7 +824,18 @@ unsafe extern "C" fn tap_callback(
                 event,
             });
             return std::ptr::null_mut();
+        } else {
+            None
         }
+    };
+    if let Some(events) = pending {
+        replay_deferred(ctx, proxy, events);
+        crate::types::lock_forgiving(deferred_input()).replaying = false;
+        ctx.resume_after_replacement();
+    }
+    // Even stale markers must never reach the application as keyboard input.
+    if finish {
+        return std::ptr::null_mut();
     }
 
     if event_type == KCG_EVENT_KEY_DOWN && ctx.has_ready_preview() {
@@ -1331,6 +1367,13 @@ fn post_events(events: &[DeferredEvent]) {
     }
 }
 
+// Live diagnostics contain only fixed stage labels, never app names or typed text.
+static LAST_EDIT: Mutex<&str> = Mutex::new("no edit attempted");
+
+pub(crate) fn last_edit_status() -> &'static str {
+    *crate::types::lock_forgiving(&LAST_EDIT)
+}
+
 fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Injection<Key>> {
     let Plan {
         expected,
@@ -1351,13 +1394,19 @@ fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Inje
         if terminator.is_some() { " " } else { "" }
     );
     let expected = format!("{expected}{suffix}");
-    if Mac::app_id(&focus).as_deref() == Some("com.apple.Spotlight") {
-        replace_spotlight_query(engine, &focus, &expected, &replacement, generation)?;
+    let stage = std::cell::Cell::new("editor unavailable");
+    let result = if Mac::app_id(&focus).as_deref() == Some("com.apple.Spotlight") {
+        stage.set("Spotlight query could not be verified");
+        replace_spotlight_query(engine, &focus, &expected, &replacement, generation)
     } else {
-        replace_expected_suffix(engine, &focus, &expected, &replacement, generation)?;
-    }
-
-    Some(Injection::Verified(buf))
+        replace_expected_suffix(engine, &focus, &expected, &replacement, generation, &stage)
+    };
+    *crate::types::lock_forgiving(&LAST_EDIT) = if result.is_some() {
+        "replacement verified"
+    } else {
+        stage.get()
+    };
+    result.map(|()| Injection::Verified(buf))
 }
 
 /// An owned accessibility element; identity is compared with CFEqual, never by
@@ -1390,6 +1439,7 @@ extern "C" {
         options: core_foundation_sys::dictionary::CFDictionaryRef,
     ) -> u8;
     fn AXUIElementCreateApplication(pid: i32) -> *const c_void;
+    fn AXUIElementGetTypeID() -> core_foundation_sys::base::CFTypeID;
     fn AXUIElementCreateSystemWide() -> *const c_void;
     fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
     fn AXUIElementCopyAttributeNames(
@@ -1654,31 +1704,129 @@ fn enable_editor_accessibility(element: &Focus, missing: bool) -> bool {
     }
 }
 
+// Browsers can put focus on a different text leaf as a rich editor
+// re-renders. Track the enclosing editor so Space, shortcuts and the worker
+// all compare the same target. Never search siblings or cross a web area.
+fn enclosing_editor<T>(
+    leaf: T,
+    mut role: impl FnMut(&T) -> Option<String>,
+    mut parent: impl FnMut(&T) -> Option<T>,
+    mut owns_range: impl FnMut(&T) -> Option<bool>,
+) -> T {
+    let mut ancestor = None;
+    for depth in 0..=4 {
+        let node = ancestor.as_ref().unwrap_or(&leaf);
+        match role(node).as_deref() {
+            Some("AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox") => {
+                return ancestor.unwrap_or(leaf);
+            }
+            Some("AXGroup" | "AXParagraph" | "AXStaticText" | "AXLink" | "AXHeading") => {
+                match owns_range(node) {
+                    Some(true) => return ancestor.unwrap_or(leaf),
+                    Some(false) => {}
+                    None => break,
+                }
+            }
+            _ => break,
+        }
+        if depth == 4 {
+            break;
+        }
+        let Some(next) = parent(node) else { break };
+        ancestor = Some(next);
+    }
+    leaf
+}
+
 fn focused_target() -> Option<Focus> {
-    system_focus_attribute("AXFocusedUIElement")
+    use core_foundation::string::CFString;
+    // A browser can publish its focused child on the application before the
+    // system-wide element sees it. Never substitute the app for the field.
+    let leaf = system_focus_attribute("AXFocusedUIElement").or_else(|| {
+        let app = system_focus_attribute("AXFocusedApplication")?;
+        let field = focus_attribute(&app, "AXFocusedUIElement")?;
+        if field == app || system_focus_attribute("AXFocusedApplication")? != app {
+            return None;
+        }
+        Some(field)
+    })?;
+    let started = std::time::Instant::now();
+    let expired = || started.elapsed() >= Duration::from_millis(20);
+    let mut pid = 0;
+    if unsafe { AXUIElementGetPid(leaf.0, &mut pid) } != 0 || pid <= 0 {
+        return Some(leaf);
+    }
+    let field = enclosing_editor(
+        leaf,
+        |node| {
+            if expired() {
+                return None;
+            }
+            Some(
+                ax_attribute(node, "AXRole")?
+                    .downcast::<CFString>()?
+                    .to_string(),
+            )
+        },
+        |node| {
+            if expired() {
+                return None;
+            }
+            let parent = focus_attribute(node, "AXParent")?;
+            let mut owner = 0;
+            (unsafe { AXUIElementGetPid(parent.0, &mut owner) } == 0
+                && owner == pid
+                && parent != *node)
+                .then_some(parent)
+        },
+        |node| {
+            // An inconclusive metadata read must not redirect an edit.
+            if expired() {
+                return None;
+            }
+            ax_attribute_names(node).map(|names| {
+                let range = CFString::new("AXSelectedTextRange");
+                names.iter().any(|name| *name == range)
+            })
+        },
+    );
+    (!secure_input_active()).then_some(field)
+}
+
+fn ax_attribute_names(
+    focus: &Focus,
+) -> Option<core_foundation::array::CFArray<core_foundation::string::CFString>> {
+    use core_foundation::{array::CFArray, base::TCFType};
+    let mut names = std::ptr::null();
+    unsafe {
+        if AXUIElementCopyAttributeNames(focus.0, &mut names) != 0 || names.is_null() {
+            return None;
+        }
+        Some(CFArray::wrap_under_create_rule(names))
+    }
 }
 
 fn system_focus_attribute(attribute: &str) -> Option<Focus> {
-    use core_foundation::{base::TCFType, string::CFString};
     if secure_input_active() {
         return None;
     }
+    let system = Focus(unsafe { AXUIElementCreateSystemWide() });
+    if system.0.is_null() {
+        return None;
+    }
+    focus_attribute(&system, attribute)
+}
+
+fn focus_attribute(parent: &Focus, attribute: &str) -> Option<Focus> {
+    use core_foundation::base::TCFType;
+    let element = ax_attribute(parent, attribute)?;
     unsafe {
-        let system = Focus(AXUIElementCreateSystemWide());
-        if system.0.is_null() {
+        if element.type_of() != AXUIElementGetTypeID() {
             return None;
         }
-        // A stalled target must not stall the global keyboard callback.
-        AXUIElementSetMessagingTimeout(system.0, 0.05);
-        let mut element = std::ptr::null();
-        let attribute = CFString::new(attribute);
-        let result =
-            AXUIElementCopyAttributeValue(system.0, attribute.as_concrete_TypeRef(), &mut element);
-        if result == 0 && !element.is_null() {
-            Some(Focus(element))
-        } else {
-            None
-        }
+        Some(Focus(core_foundation_sys::base::CFRetain(
+            element.as_CFTypeRef(),
+        )))
     }
 }
 
@@ -1686,6 +1834,61 @@ fn system_focus_attribute(attribute: &str) -> Option<Focus> {
 mod setup_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn changing_browser_leaves_share_only_their_own_editor() {
+        for leaf in ["first", "second"] {
+            let target = enclosing_editor(
+                leaf,
+                |node| {
+                    Some(match *node {
+                        "paragraph" => "AXGroup".into(),
+                        "editor" => "AXTextArea".into(),
+                        _ => "AXStaticText".into(),
+                    })
+                },
+                |node| match *node {
+                    "paragraph" => Some("editor"),
+                    _ => Some("paragraph"),
+                },
+                |_| Some(false),
+            );
+            assert_eq!(target, "editor");
+        }
+        for boundary in ["AXWebArea", "AXWindow", "AXApplication", "AXButton"] {
+            let target = enclosing_editor(
+                "leaf",
+                |node| match *node {
+                    "leaf" => Some("AXStaticText".into()),
+                    _ => Some(boundary.into()),
+                },
+                |node| {
+                    assert_eq!(*node, "leaf");
+                    Some("boundary")
+                },
+                |_| Some(false),
+            );
+            assert_eq!(target, "leaf");
+        }
+        for metadata in [None, Some(true)] {
+            let target = enclosing_editor(
+                "leaf",
+                |_| Some("AXGroup".into()),
+                |node| {
+                    assert_eq!(*node, "leaf");
+                    Some("parent")
+                },
+                |node| {
+                    if *node == "leaf" {
+                        Some(false)
+                    } else {
+                        metadata
+                    }
+                },
+            );
+            assert_eq!(target, if metadata.is_some() { "parent" } else { "leaf" });
+        }
+    }
 
     #[test]
     fn tap_timeout_discards_keys_whose_releases_may_have_been_missed() {
@@ -1779,6 +1982,28 @@ mod setup_tests {
             assert!(state.keys.is_empty());
             assert!(state.last_action_tap.is_none());
         }
+    }
+
+    #[test]
+    fn lost_finish_marker_releases_the_batch_once_and_never_interrupts_a_new_edit() {
+        let mut input = DeferredInput::default();
+        let ticket = input.begin();
+        input.events.extend(["down", "up"]);
+        assert!(!input.overdue);
+        assert!(input.mark_overdue(ticket));
+        assert!(input.overdue);
+        assert_eq!(input.finish(input.ticket).unwrap(), ["down", "up"]);
+        assert!(!input.overdue);
+        assert!(input.finish(ticket).is_none());
+        assert!(!input.mark_overdue(ticket));
+
+        let old = input.begin();
+        let new = input.begin();
+        assert!(!input.mark_overdue(old));
+        assert!(!input.overdue);
+        assert!(input.finish(old).is_none());
+        assert!(input.active);
+        assert!(input.finish(new).is_some());
     }
 
     #[test]

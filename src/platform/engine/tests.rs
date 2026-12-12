@@ -156,6 +156,9 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
         let focus = FOCUS.load(Ordering::SeqCst);
         (focus != 0).then_some(focus)
     }
+    fn has_text_focus(focus: &usize) -> bool {
+        *focus != 4
+    }
     fn app_id(focus: &usize) -> Option<String> {
         Some(if *focus == 2 { "secret.exe" } else { "Editor" }.to_string())
     }
@@ -6916,6 +6919,11 @@ fn typing_correction_undo_and_interrupted_replacements() {
             .starts_with("Keyboard layout unavailable")
     );
     SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    FOCUS.store(4, Ordering::SeqCst);
+    let (summary, app) =
+        crate::platform::status_for::<Simulated>(&s.engine.control, Some(&application));
+    assert!(summary.contains("Waiting for the application to expose a focused text field"));
+    assert_eq!(app.as_deref(), Some("Editor"));
     FOCUS.store(0, Ordering::SeqCst);
     assert!(
         crate::platform::status_for::<Simulated>(&s.engine.control, None)
@@ -6925,6 +6933,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
     let (summary, app) =
         crate::platform::status_for::<Simulated>(&s.engine.control, Some(&application));
     assert!(summary.starts_with("Enabled in Text Editor · Layout only —"));
+    assert!(summary.contains("Waiting for the application to expose a focused text field"));
     assert_eq!(app.as_deref(), Some("editor"));
     lock_forgiving(&s.engine.control.layout_only_apps).clear();
     assert!(

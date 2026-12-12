@@ -2,6 +2,7 @@
 use super::*;
 use core_foundation::{base::TCFType, string::CFString};
 use core_foundation_sys::base::CFRange;
+use std::cell::Cell;
 
 const AX_ERROR_NO_VALUE: i32 = -25212;
 const AX_ERROR_ATTRIBUTE_UNSUPPORTED: i32 = -25205;
@@ -184,15 +185,73 @@ fn confirm_edit(
     .map(|_| ())
 }
 
-// Some editors expose their document only through the range API. Keep
-// offsets absolute and require the complete bounded UTF-16 document.
-fn range_text(focus: &Focus) -> Result<CFString, i32> {
-    use core_foundation::number::CFNumber;
-    let length = read_ax_attribute(focus, "AXNumberOfCharacters")?
-        .downcast::<CFNumber>()
-        .and_then(|n| n.to_i64())
-        .ok_or(AX_ERROR_FAILURE)?;
-    checked_range_text(length, |range| unsafe {
+// Keep the source and coordinate system fixed for the entire transaction.
+// Large documents and editors without AXValue only need to expose the tracked
+// suffix. Their selection and caret are still absolute UTF-16 offsets.
+#[derive(Clone, Copy)]
+enum TextSource {
+    Document,
+    Suffix { start: isize, limit: isize },
+}
+
+impl TextSource {
+    fn suffix(caret: CFRange, expected: &str, replacement: &str) -> Option<Self> {
+        if caret.length != 0
+            || expected.is_empty()
+            || expected.len().max(replacement.len()) > engine::MAX_SELECTION_BYTES
+        {
+            return None;
+        }
+        let before = expected.encode_utf16().count() as isize;
+        let start = caret.location.checked_sub(before)?;
+        let limit = before.max(replacement.encode_utf16().count() as isize);
+        start.checked_add(limit)?;
+        (start >= 0).then_some(Self::Suffix { start, limit })
+    }
+
+    fn absolute(self, mut range: CFRange) -> Option<CFRange> {
+        if let Self::Suffix { start, limit } = self {
+            if range.location < 0
+                || range.length < 0
+                || range.location.checked_add(range.length)? > limit
+            {
+                return None;
+            }
+            range.location += start;
+        }
+        Some(range)
+    }
+
+    fn read_suffix(
+        self,
+        mut selection: CFRange,
+        read: impl FnOnce(CFRange) -> Result<CFString, i32>,
+    ) -> Result<(String, CFRange), i32> {
+        let Self::Suffix { start, limit } = self else {
+            return Err(AX_ERROR_FAILURE);
+        };
+        if selection.location < start || selection.length < 0 {
+            return Err(AX_ERROR_FAILURE);
+        }
+        selection.location -= start;
+        let length = selection
+            .location
+            .checked_add(selection.length)
+            .filter(|&n| n <= limit)
+            .ok_or(AX_ERROR_FAILURE)?;
+        let text = read(CFRange {
+            location: start,
+            length,
+        })?;
+        if text.char_len() != length {
+            return Err(AX_ERROR_FAILURE);
+        }
+        Ok((text.to_string(), selection))
+    }
+}
+
+fn range_text(focus: &Focus, range: CFRange) -> Result<CFString, i32> {
+    unsafe {
         let parameter = AXValueCreate(4, (&range as *const CFRange).cast());
         if parameter.is_null() {
             return Err(AX_ERROR_FAILURE);
@@ -216,66 +275,58 @@ fn range_text(focus: &Focus) -> Result<CFString, i32> {
         core_foundation::base::CFType::wrap_under_create_rule(value)
             .downcast::<CFString>()
             .ok_or(AX_ERROR_FAILURE)
-    })
+    }
 }
 
-fn checked_range_text(
-    length: i64,
-    read: impl FnOnce(CFRange) -> Result<CFString, i32>,
-) -> Result<CFString, i32> {
-    if !(0..=engine::MAX_SELECTION_BYTES as i64).contains(&length) {
-        return Err(AX_ERROR_FAILURE);
-    }
-    let text = read(CFRange {
-        location: 0,
-        length: length as isize,
-    })?;
-    if text.char_len() != length as isize {
-        return Err(AX_ERROR_FAILURE);
-    }
-    Ok(text)
-}
-
-#[test]
-fn range_only_editors_require_complete_bounded_utf16_text() {
-    let read = |range: CFRange| {
-        assert_eq!((range.location, range.length), (0, 4));
-        Ok(CFString::new("🙂אב"))
+fn document_value(focus: &Focus) -> Result<Option<String>, i32> {
+    let value = match read_ax_attribute(focus, "AXValue") {
+        Ok(value) => value.downcast::<CFString>().ok_or(AX_ERROR_FAILURE)?,
+        Err(AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE | AX_ERROR_NOT_IMPLEMENTED) => {
+            return Ok(None)
+        }
+        Err(error) => return Err(error),
     };
-    assert_eq!(checked_range_text(4, read).unwrap().to_string(), "🙂אב");
-    assert!(checked_range_text(5, |_| Ok(CFString::new("🙂אב"))).is_err());
-    for length in [-1, engine::MAX_SELECTION_BYTES as i64 + 1] {
-        assert!(checked_range_text(length, |_| panic!("invalid range")).is_err());
+    if value.char_len() > engine::MAX_SELECTION_BYTES as isize {
+        return Ok(None);
     }
+    let value = value.to_string();
+    Ok((value.len() <= engine::MAX_SELECTION_BYTES).then_some(value))
 }
 
 fn text_snapshot(
     engine: &Engine<Mac>,
     focus: &Focus,
     generation: u64,
+    source: &Cell<Option<TextSource>>,
+    edit: Option<(&str, &str)>,
 ) -> Option<(String, CFRange)> {
     retry_text_snapshot(|| {
         if !engine.replacement_valid_for(generation, focus) {
             return Err(AX_ERROR_FAILURE);
         }
-        let value = match read_ax_attribute(focus, "AXValue") {
-            Ok(value) => value.downcast::<CFString>().ok_or(AX_ERROR_FAILURE)?,
-            Err(AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE | AX_ERROR_NOT_IMPLEMENTED) => {
-                range_text(focus)?
-            }
-            Err(error) => return Err(error),
-        };
-        if value.char_len() > engine::MAX_SELECTION_BYTES as isize {
+        if let Some(window @ TextSource::Suffix { .. }) = source.get() {
+            return window.read_suffix(read_selected_range(focus)?, |range| {
+                range_text(focus, range)
+            });
+        }
+        let value = document_value(focus)?;
+        let selection = read_selected_range(focus)?;
+        if let Some(value) = value.filter(|value| !value.is_empty() || selection.location == 0) {
+            source.set(Some(TextSource::Document));
+            return Ok((value, selection));
+        }
+        // Never change sources after reading a document or after a failed write.
+        if source.get().is_some() {
             return Err(AX_ERROR_FAILURE);
         }
-        let selection = read_selected_range(focus)?;
-        // Some web editors return an empty AXValue even with a nonzero caret.
-        let value = if value.char_len() == 0 && (selection.location > 0 || selection.length > 0) {
-            range_text(focus)?
-        } else {
-            value
-        };
-        Ok((value.to_string(), selection))
+        let (expected, replacement) = edit.ok_or(AX_ERROR_FAILURE)?;
+        let window =
+            TextSource::suffix(selection, expected, replacement).ok_or(AX_ERROR_FAILURE)?;
+        let snapshot = window.read_suffix(selection, |range| range_text(focus, range))?;
+        // A partial match in a window provides no surrounding context for retry.
+        suffix_range(&snapshot.0, snapshot.1, expected).ok_or(AX_ERROR_FAILURE)?;
+        source.set(Some(window));
+        Ok(snapshot)
     })
 }
 
@@ -426,8 +477,11 @@ fn replace_suffix(
         }
         let before: Vec<_> = original.encode_utf16().collect();
         let typed: Vec<_> = expected.encode_utf16().collect();
-        let pos = usize::try_from(caret.location).ok()?;
-        let left = before.get(..pos)?;
+        // Text and caret are separate AX reads. Either one can include the
+        // pending Space first, especially with a remote browser renderer.
+        let reported = usize::try_from(caret.location).ok()?;
+        let pos = reported.min(before.len());
+        let left = &before[..pos];
         let word_len = word.encode_utf16().count();
         // Keep short words exact. Longer words can be up to two UTF-16 units
         // behind, with at least three units already on screen.
@@ -437,13 +491,20 @@ fn replace_suffix(
             .find(|&n| n <= pos && matches_typed(&left[pos - n..], &typed[..n]))?;
         let start = pos - seen;
         let end = start + typed.len();
+        if reported > end {
+            return None;
+        }
+        let text_ahead = before
+            .get(start..end)
+            .is_some_and(|body| matches_typed(body, &typed));
         (original, caret) = wait_for_edit(&mut snapshot, |value, range| {
             if range.length != 0 || usize::try_from(range.location) != Ok(end) {
                 return false;
             }
             let current: Vec<_> = value.encode_utf16().collect();
             current.get(..start) == Some(&before[..start])
-                && current.get(end..) == Some(&before[pos..])
+                && (current.get(end..) == Some(&before[pos..])
+                    || (text_ahead && current.get(end..) == before.get(end..)))
                 && current
                     .get(start..end)
                     .is_some_and(|body| matches_typed(body, &typed))
@@ -562,20 +623,14 @@ fn post_key_pairs<T>(
 // DOM-backed fields can expose a writable AX value while the page keeps a
 // separate draft in an input event handler. Inspect metadata, never DOM values.
 fn exposes_dom_attributes(focus: &Focus) -> bool {
-    use core_foundation::array::CFArray;
-    let mut names = std::ptr::null();
-    unsafe {
-        if AXUIElementCopyAttributeNames(focus.0, &mut names) != 0 || names.is_null() {
-            return false;
-        }
-        let names = CFArray::<CFString>::wrap_under_create_rule(names);
+    ax_attribute_names(focus).is_some_and(|names| {
         names.iter().any(|name| {
             matches!(
                 name.to_string().as_str(),
                 "AXDOMIdentifier" | "AXDOMClassList"
             )
         })
-    }
+    })
 }
 
 /// Confirm the exact selection before writing through accessibility or keyboard input.
@@ -585,6 +640,7 @@ pub(super) fn replace_expected_suffix(
     expected: &str,
     replacement: &str,
     generation: u64,
+    stage: &Cell<&'static str>,
 ) -> Option<()> {
     let text_attribute = CFString::new("AXSelectedText");
     let range_attribute = CFString::new("AXSelectedTextRange");
@@ -621,7 +677,22 @@ pub(super) fn replace_expected_suffix(
     } else {
         text_events(planned_text, composer_keys)?
     };
-    let snapshot = || text_snapshot(engine, focus, generation);
+    let source = Cell::new(None);
+    stage.set("could not read editor text and caret");
+    let snapshot = || {
+        let initial = source.get().is_none();
+        let value = text_snapshot(
+            engine,
+            focus,
+            generation,
+            &source,
+            Some((expected, replacement)),
+        )?;
+        if initial {
+            stage.set("typed text or caret did not match");
+        }
+        Some(value)
+    };
     let arrow = |right, shift| {
         if !engine.replacement_valid_for(generation, focus) {
             return None;
@@ -641,6 +712,7 @@ pub(super) fn replace_expected_suffix(
     };
     let mut selection_direction = None;
     let set_native_range = |range: CFRange| {
+        let range = source.get()?.absolute(range)?;
         if !engine.replacement_valid_for(generation, focus) {
             return None;
         }
@@ -690,6 +762,13 @@ pub(super) fn replace_expected_suffix(
         replacement,
         snapshot,
         |preferred, full| {
+            stage.set("could not confirm editor selection or caret");
+            // The bounded reader observes through the selection end. Keep
+            // that end at the tracked caret until the replacement lands.
+            let preferred = match source.get()? {
+                TextSource::Document => preferred,
+                TextSource::Suffix { .. } => full,
+            };
             select_range(
                 &mut native_range,
                 || set_native_range(preferred),
@@ -719,6 +798,7 @@ pub(super) fn replace_expected_suffix(
             {
                 return None;
             }
+            stage.set("editor did not confirm replacement");
             if native_text {
                 let replacement_value = CFString::new(inserted);
                 let status = unsafe {
@@ -862,7 +942,15 @@ pub(super) fn replace_spotlight_query(
         ))?;
         confirm_spotlight_query(
             &query,
-            || text_snapshot(engine, focus, generation),
+            || {
+                text_snapshot(
+                    engine,
+                    focus,
+                    generation,
+                    &Cell::new(Some(TextSource::Document)),
+                    None,
+                )
+            },
             || {
                 if !engine.replacement_valid_for(generation, focus) {
                     return None;
@@ -1018,6 +1106,172 @@ mod tests {
 mod suffix_edit_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn range_only_editors_use_absolute_offsets_without_reading_the_document() {
+        for (expected, replacement) in [
+            ("recieve ", "receive "),
+            ("🙂akuo ", "🙂שלום "),
+            ("keyboad ", "keyboard "),
+            ("keyboard ", "keyboad "),
+        ] {
+            let start = 100_000;
+            let caret = CFRange {
+                location: start + expected.encode_utf16().count() as isize,
+                length: 0,
+            };
+            let source = TextSource::suffix(caret, expected, replacement).unwrap();
+            let selection = Cell::new(caret);
+            let text = Cell::new(expected);
+            replace_suffix(
+                expected,
+                replacement,
+                || {
+                    source
+                        .read_suffix(selection.get(), |range| {
+                            assert_eq!(range.location, start);
+                            assert_eq!(range.length, text.get().encode_utf16().count() as isize);
+                            Ok(CFString::new(text.get()))
+                        })
+                        .ok()
+                },
+                |_, full| {
+                    selection.set(source.absolute(full)?);
+                    Some(full)
+                },
+                |original, _, inserted| {
+                    assert_eq!(original, expected);
+                    assert_eq!(selection.get().location, start);
+                    assert_eq!(selection.get().length, caret.location - start);
+                    assert_eq!(inserted, replacement);
+                    text.set(replacement);
+                    selection.set(CFRange {
+                        location: start + inserted.encode_utf16().count() as isize,
+                        length: 0,
+                    });
+                    Some(())
+                },
+            )
+            .unwrap();
+            assert_eq!(text.get(), replacement);
+        }
+    }
+
+    #[test]
+    fn range_only_editors_reject_truncation_overflow_and_retargeting() {
+        let caret = CFRange {
+            location: 100_008,
+            length: 0,
+        };
+        let source = TextSource::suffix(caret, "recieve ", "receive ").unwrap();
+        assert!(source
+            .read_suffix(caret, |_| Ok(CFString::new("recieve")))
+            .is_err());
+        assert!(TextSource::suffix(
+            CFRange {
+                location: 0,
+                length: 0
+            },
+            "x",
+            "y"
+        )
+        .is_none());
+        assert!(TextSource::suffix(
+            CFRange {
+                location: isize::MAX,
+                length: 0
+            },
+            "x",
+            "yy"
+        )
+        .is_none());
+        assert!(TextSource::suffix(
+            CFRange {
+                location: 4,
+                length: 1
+            },
+            "x",
+            "y"
+        )
+        .is_none());
+        for location in [99_999, 100_009, isize::MAX] {
+            assert!(source
+                .read_suffix(
+                    CFRange {
+                        location,
+                        length: 0
+                    },
+                    |_| panic!("read outside tracked span")
+                )
+                .is_err());
+        }
+        let reads = Cell::new(0);
+        assert!(replace_suffix(
+            "recieve ",
+            "receive ",
+            || {
+                reads.set(reads.get() + 1);
+                let location = if reads.get() == 1 {
+                    caret.location
+                } else {
+                    caret.location + 100
+                };
+                source
+                    .read_suffix(
+                        CFRange {
+                            location,
+                            length: 0,
+                        },
+                        |_| Ok(CFString::new("recieve ")),
+                    )
+                    .ok()
+            },
+            |_, _| panic!("selection moved to another word"),
+            |_, _, _| panic!("wrote after caret moved"),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn space_and_caret_can_arrive_in_either_order() {
+        for (first_text, first_position) in [("recieve ", 7), ("recieve", 8)] {
+            let first = Cell::new(true);
+            let selection = Cell::new(CFRange {
+                location: 8,
+                length: 0,
+            });
+            let value = Cell::new("recieve ");
+            replace_suffix(
+                "recieve ",
+                "receive ",
+                || {
+                    if first.replace(false) {
+                        Some((
+                            first_text.to_owned(),
+                            CFRange {
+                                location: first_position,
+                                length: 0,
+                            },
+                        ))
+                    } else {
+                        Some((value.get().to_owned(), selection.get()))
+                    }
+                },
+                |range, _| {
+                    selection.set(range);
+                    Some(range)
+                },
+                |_, _, inserted| {
+                    assert_eq!(inserted, "ei");
+                    value.set("receive ");
+                    Some(())
+                },
+            )
+            .unwrap();
+            assert_eq!(value.get(), "receive ");
+            assert_eq!(selection.get().location, 8);
+        }
+    }
 
     #[test]
     fn busy_editor_snapshot_is_retried_without_repeating_the_edit() {

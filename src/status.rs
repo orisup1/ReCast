@@ -338,6 +338,13 @@ fn report(control: &AppControl, summary: &str, app: Option<&str>) -> String {
         control.undo_count()
     )
     .unwrap();
+    #[cfg(target_os = "macos")]
+    writeln!(
+        text,
+        "  last word edit: {}",
+        crate::platform::macos::last_edit_status()
+    )
+    .unwrap();
     text.push_str(&diagnostics(Some(control)));
     text
 }

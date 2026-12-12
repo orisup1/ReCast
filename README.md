@@ -28,7 +28,10 @@ the terminator are preserved. Spelling corrections match the whole original word
 so a host application's own correction cannot be mistaken for the tracked typo.
 On macOS, ReCast replaces text only after accessibility confirms the exact
 selection. When an editor exposes a read-only range, ReCast can select the
-word using Shift and arrow keys. Unverifiable edits are skipped.
+word using Shift and arrow keys. When the editor omits its full text or the
+document exceeds 64 KiB, ReCast can verify just the tracked text through the
+editor’s range API. Unverifiable edits are skipped. On macOS, `recast --status`
+reports the last word edit’s verification stage without including typed text.
 Windows native Edit/RichEdit controls also decline keyboard fallback after a
 failed native match. Linux honors an explicit password-field refusal from its
 accessibility helper instead of falling through to keyboard injection.
@@ -292,8 +295,8 @@ The active choice has a filled highlight, with cycling, acceptance, and dismissa
 hints below it. Choices size to their text; long labels truncate to fit the screen.
 Near the bottom edge, the strip opens above the caret to keep your text visible.
 
-The strip anchors to an accessible caret, or below an accessible single-line search
-field such as Spotlight. If neither is available, macOS leaves text untouched
+The strip anchors to the caret, the preceding character, or an accessible
+single-line search field such as Spotlight. If no anchor is available, macOS leaves text untouched
 instead of opening an unanchored window. Unsupported individual accessibility
 notifications do not prevent the strip; application switches still dismiss it.
 Spotlight replacements validate the typed suffix and update its search field

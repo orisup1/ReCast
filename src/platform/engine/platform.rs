@@ -40,6 +40,10 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Stable identity of the focused target, without reading its text.
     /// None where the desktop cannot expose focus; input events still cancel.
     fn focus() -> Option<Self::Focus>;
+    /// For diagnostics only. A focused window may not expose a text caret.
+    fn has_text_focus(_focus: &Self::Focus) -> bool {
+        true
+    }
     /// Application identity associated with this focus, never the window title.
     fn app_id(focus: &Self::Focus) -> Option<String>;
     fn is_own_focus(_focus: &Self::Focus) -> bool {
