@@ -147,20 +147,10 @@ fn preceding_context(text: &str) -> (PhraseContext, Run) {
         let word = part.trim_end_matches(char::is_whitespace);
         if !word.is_empty() {
             phrase.observe(word, false);
-            let word = word.to_lowercase();
-            let language = if word.chars().all(|c| c.is_ascii_lowercase())
-                && dictionary::en_dict().contains(&word)
-            {
-                Some(Language::English)
-            } else if word.chars().all(|c| ('א'..='ת').contains(&c))
-                && dictionary::he_dict().contains(&word)
-            {
-                Some(Language::Hebrew)
-            } else {
-                None
-            };
-            if let Some(language) = language {
-                history.push(language);
+            // PhraseContext retains only normalized English or Hebrew words.
+            // Ambiguous words can inform phrases without confirming a layout.
+            if let Some(word) = phrase.previous_word() {
+                history.observe_visible(word);
             } else {
                 history.clear();
             }

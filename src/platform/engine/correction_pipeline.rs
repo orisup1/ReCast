@@ -417,6 +417,13 @@ impl<P: Platform> Engine<P> {
         } = check;
         #[cfg(test)]
         super::tests::pause_word_check();
+        // Count the live observation once. Preview layouts and recursive
+        // searches over the same keys say nothing about backend health.
+        if layout.is_some() {
+            crate::layout::reset_layout_failures();
+        } else {
+            crate::layout::record_layout_failure();
+        }
         // Pure search must not block releases or cancellation on the state lock.
         let outcome = check_and_correct_in_context(
             &keys,

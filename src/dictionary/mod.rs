@@ -129,6 +129,21 @@ impl History {
         }
     }
 
+    /// A preview supplies visible words, without the original correction
+    /// decisions. Count only unambiguous evidence for the visible reading.
+    pub(crate) fn observe_visible(&mut self, word: &str) {
+        let alternate = crate::keymap::convert_selection(word);
+        let alternate = alternate.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let (en, he, visible) = if word.is_ascii() {
+            (word, alternate, Language::English)
+        } else {
+            (alternate, word, Language::Hebrew)
+        };
+        if observed(en, he, en_dict(), he_dict()) == Some(visible) {
+            self.push(visible);
+        }
+    }
+
     /// Forget everything. Called when the cursor moves somewhere else — a
     /// click, an arrow key, a new window — because the run is a claim about the
     /// text being written *here*, and it stops being true the moment that is a
@@ -2464,12 +2479,6 @@ fn check_unwrapped_in_context<K: Copy>(
     let en = Reading::new(&full_en, word_end_en);
     let he = Reading::new(&full_he, word_end_he);
 
-    // Track layout query failures for dead-backend detection.
-    if current.is_none() {
-        crate::layout::record_layout_failure();
-    } else {
-        crate::layout::reset_layout_failures();
-    }
     // What the word says about the language being written, independent of
     // whatever is about to be done to it. A layout switch overrides this below
     // — that decision is the better answer — but for every word the pipelines

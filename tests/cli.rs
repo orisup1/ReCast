@@ -723,6 +723,24 @@ fn explain_previews_both_layouts_and_rejects_invalid_arguments() {
         assert!(text.contains("without live app checks"), "{text}");
         assert!(text.contains("No text is injected or learned"), "{text}");
     }
+    // Unchanged homographs provide phrase context but cannot establish the
+    // language on their own. Two unambiguous words still enable the switch.
+    for (word, layout, context, expected) in [
+        ("נשר", "he", "Burt burt", "נשר"),
+        ("נשר", "he", "hello keyboard", "bar"),
+        ("burt", "en", "נשר נשר", "burt"),
+        ("burt", "en", "שלום עולם", "נורא"),
+        ("burt", "en", "שלום נשר עולם", "נורא"),
+        ("burt", "en", "שלום. עולם", "burt"),
+    ] {
+        let output = preview(&["--explain", word, "--layout", layout, "--context", context]);
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success());
+        assert!(
+            text.contains(&format!("Replacement: {expected:?}")),
+            "{context:?}: {text}"
+        );
+    }
     for (word, layout, expected, context) in [
         ("akuo", "en", "שלום", "please keep writing in english"),
         ("יקךךם", "he", "hello", "אני רוצה להמשיך לכתוב בעברית"),

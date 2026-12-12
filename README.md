@@ -493,6 +493,9 @@ reading must rank within 500 for up to four letters or 5,000 for longer words
 and have a tenfold frequency advantage over a ranked original. After two
 confirmed words in the target language, the limits relax to rank 20,000
 and a twofold advantage. `freq = false` disables this tie-break.
+An unchanged word recognized in both layouts can inform phrase suggestions
+without confirming either language. Reopening a word with Backspace or undoing
+a correction resets the count of confirmed words.
 
 Choose **Balanced**, **Prefer English**, or **Prefer Hebrew** from **Language
 preference** in the tray/menubar, **Settings > General**, or the Linux window.
