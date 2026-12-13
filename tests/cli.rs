@@ -61,7 +61,7 @@ fn write_config_can_retry_after_an_incomplete_write() {
 
 #[cfg(unix)]
 #[test]
-fn status_keeps_correction_disabled_with_a_utf8_bom() {
+fn status_distinguishes_missing_disabled_and_unreadable_switches() {
     let binary = isolated_binary("enabled-state");
     let dir = binary.parent().unwrap();
     let config = if cfg!(target_os = "macos") {
@@ -70,16 +70,29 @@ fn status_keeps_correction_disabled_with_a_utf8_bom() {
         dir.join("recast")
     };
     std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("state.txt"), "\u{feff}enabled=0\r\n").unwrap();
-    let result = Command::new(&binary)
-        .arg("--status")
-        .env("HOME", dir)
-        .env("XDG_CONFIG_HOME", dir)
-        .env("RECAST_LAYOUT_BACKEND", "none")
-        .output()
-        .unwrap();
-    assert!(result.status.success());
-    assert!(String::from_utf8_lossy(&result.stdout).contains("correction:     disabled"));
+    let status = || {
+        let result = fixture_command(&binary, dir)
+            .arg("--status")
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        (
+            String::from_utf8(result.stdout).unwrap(),
+            String::from_utf8(result.stderr).unwrap(),
+        )
+    };
+    let state = config.join("state.txt");
+    assert!(status().0.contains("correction:     enabled"));
+    std::fs::write(&state, "\u{feff}enabled=0\r\n").unwrap();
+    assert!(status().0.contains("correction:     disabled"));
+    std::fs::write(&state, [0xff]).unwrap();
+    let (report, warning) = status();
+    assert!(report.contains("correction:     disabled"));
+    assert!(
+        warning.contains("state.txt") && warning.contains("disabled"),
+        "{warning}"
+    );
+    assert_eq!(std::fs::read(state).unwrap(), [0xff]);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

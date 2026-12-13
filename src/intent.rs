@@ -18,8 +18,7 @@ struct Model(&'static str);
 
 impl Model {
     fn bundled() -> Self {
-        let data = include_str!("intent_counts.tsv");
-        Self(data.trim_start_matches('\u{feff}').trim_start())
+        Self(include_str!(concat!(env!("OUT_DIR"), "/intent.blob")))
     }
 
     /// Search newline-aligned bytes so a probe never slices a Hebrew character.
@@ -27,12 +26,6 @@ impl Model {
         let data = self.0;
         let bytes = data.as_bytes();
         let mut low = 0;
-        while bytes.get(low) == Some(&b'#') {
-            let Some(end) = bytes[low..].iter().position(|&b| b == b'\n') else {
-                return bytes.len();
-            };
-            low += end + 1;
-        }
         let mut high = bytes.len();
         while low < high {
             let middle = low + (high - low) / 2;
@@ -60,7 +53,7 @@ impl Model {
         Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
     }
 
-    fn successors(self, context: &str) -> impl Iterator<Item = (&'static str, u32)> {
+    fn successors(self, context: &str) -> impl Iterator<Item = (&'static str, u32, u32)> {
         let prefix = format!("{context} ");
         self.0[self.lower_bound(&prefix)..]
             .lines()
@@ -68,11 +61,18 @@ impl Model {
                 let (key, counts) = row.split_once('\t')?;
                 Some((key.strip_prefix(&prefix)?, counts))
             })
-            .filter_map(|(word, counts)| {
+            .filter_map(move |(word, counts)| {
                 if word.contains(' ') {
                     return None;
                 }
-                Some((word, counts.split('\t').next()?.parse().ok()?))
+                let mut fields = counts.split('\t');
+                let count = fields.next()?.parse().ok()?;
+                // Handwritten test models use the original three-column format.
+                let unigram = fields.nth(1).map_or_else(
+                    || self.row(word).map_or(1, |(count, _)| count),
+                    |value| value.parse().expect("prepared unigram count"),
+                );
+                Some((word, count, unigram))
             })
     }
 }
@@ -81,6 +81,7 @@ impl Model {
 struct Likelihood {
     conditional: f64,
     baseline: f64,
+    unigram: u32,
 }
 
 /// Trusted visible words from one uninterrupted typing context. Nothing here
@@ -141,10 +142,13 @@ impl Context {
             .take(ORDER - 1)
             .take_while(|word| word.is_ascii() == english)
             .collect();
-        if let Some((_, total)) = self.model.row(last) {
+        if let Some((count, total)) = self.model.row(last) {
             self.total = total;
+            if count >= MIN_CONTEXT_COUNT {
+                self.suffixes.push((last.clone(), count));
+            }
         }
-        for length in 1..=words.len() {
+        for length in 2..=words.len() {
             let key = words[..length]
                 .iter()
                 .rev()
@@ -226,7 +230,10 @@ impl Context {
                 self.backoff = 1.0;
                 return;
             }
-            let retained: u64 = successors.iter().map(|(_, count)| u64::from(*count)).sum();
+            let retained: u64 = successors
+                .iter()
+                .map(|(_, count, _)| u64::from(*count))
+                .sum();
             let denominator = f64::from(*total) + SMOOTHING;
             // Counts omitted by pruning (and sentence-final contexts) carry
             // no evidence about the next word. Return their probability mass
@@ -236,9 +243,10 @@ impl Context {
             for likelihood in self.likelihoods.values_mut() {
                 likelihood.conditional *= discount;
             }
-            for (word, count) in successors {
-                self.likelihoods.entry(word).or_default().conditional +=
-                    f64::from(count) / denominator;
+            for (word, count, unigram) in successors {
+                let likelihood = self.likelihoods.entry(word).or_default();
+                likelihood.unigram = unigram;
+                likelihood.conditional += f64::from(count) / denominator;
                 if self.likelihoods.len() > MAX_SUCCESSORS {
                     break;
                 }
@@ -256,9 +264,8 @@ impl Context {
                 }
             }
         }
-        for (word, likelihood) in &mut self.likelihoods {
-            let unigram = self.model.row(word).map_or(1, |(count, _)| count);
-            let prior = f64::from(unigram) / f64::from(self.total);
+        for likelihood in self.likelihoods.values_mut() {
+            let prior = f64::from(likelihood.unigram) / f64::from(self.total);
             likelihood.conditional += self.backoff * prior;
             likelihood.baseline += baseline_backoff * prior;
         }
@@ -595,9 +602,12 @@ mod tests {
     #[test]
     fn bundled_model_is_sorted_searchable_and_keeps_true_denominators() {
         let model = Model::bundled();
+        let mut source = include_str!("intent_counts.tsv")
+            .lines()
+            .filter(|line| !line.starts_with('#'));
         let mut previous = "";
         let mut orders = [0; ORDER];
-        for row in model.0.lines().filter(|row| !row.starts_with('#')) {
+        for row in model.0.lines() {
             let mut fields = row.split('\t');
             let key = fields.next().unwrap();
             assert!(previous < key, "unsorted or duplicate key {key:?}");
@@ -609,10 +619,17 @@ mod tests {
             assert!((1..=ORDER).contains(&order));
             orders[order - 1] += 1;
             assert_eq!(model.row(key), Some((count, total)));
-            if let Some((prefix, _)) = key.rsplit_once(' ') {
+            let original = source.next().unwrap();
+            if let Some((prefix, word)) = key.rsplit_once(' ') {
                 assert_eq!(model.row(prefix).unwrap().0, total);
+                let (raw, unigram) = row.rsplit_once('\t').unwrap();
+                assert_eq!(raw, original);
+                assert_eq!(unigram.parse::<u32>().unwrap(), model.row(word).unwrap().0);
+            } else {
+                assert_eq!(row, original);
             }
         }
+        assert_eq!(source.next(), None);
         assert!(orders.iter().all(|count| *count > 100));
         assert_eq!(model.row("not a measured corpus phrase"), None);
     }

@@ -28,6 +28,7 @@
 //! Read once at startup. Live settings saves update the cached keys used by
 //! diagnostics. External edits take effect on restart.
 
+use crate::types::CaptureChange;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
@@ -210,6 +211,13 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
     }
     save_live_values(&path, previous.as_deref(), &[(key, value)])
         .map_err(|e| format!("Could not save settings: {e}"))?;
+    let app_rules_changed = candidate.excluded_apps != live.excluded_apps
+        || candidate.layout_only_apps != live.layout_only_apps
+        || candidate.manual_only_apps != live.manual_only_apps;
+    let correction_changed = candidate.spell_enabled != live.spell_enabled
+        || candidate.spell_max_dist != live.spell_max_dist
+        || candidate.complete_enabled != live.complete_enabled
+        || candidate.language_preference != live.language_preference;
     crate::config::Config::update_live(|cfg| *cfg = candidate);
     if key == "exclude_apps" {
         *crate::types::lock_forgiving(&control.excluded_apps) =
@@ -222,6 +230,11 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
     if key == "manual_only_apps" {
         *crate::types::lock_forgiving(&control.manual_only_apps) =
             crate::config::parse_excluded_apps(value);
+    }
+    if app_rules_changed {
+        control.cancel_capture(CaptureChange::Interrupt);
+    } else if correction_changed {
+        control.cancel_capture(CaptureChange::CorrectionSettings);
     }
     Ok(())
 }
@@ -422,6 +435,7 @@ pub fn set_app_mode(
     {
         return Err("Application modes changed in config.toml. Relaunch ReCast to load those changes before saving here.".into());
     }
+    let mode_changed = control.app_mode(Some(&id)) != Some(mode);
     excluded.retain(|app| app != &id);
     layout.retain(|app| app != &id);
     manual.retain(|app| app != &id);
@@ -446,11 +460,18 @@ pub fn set_app_mode(
         cfg.layout_only_apps = layout.clone();
         cfg.manual_only_apps = manual.clone();
     });
-    let mut live_excluded = crate::types::lock_forgiving(&control.excluded_apps);
-    let mut live_layout = crate::types::lock_forgiving(&control.layout_only_apps);
-    *live_excluded = excluded;
-    *live_layout = layout;
-    *crate::types::lock_forgiving(&control.manual_only_apps) = manual;
+    {
+        let mut live_excluded = crate::types::lock_forgiving(&control.excluded_apps);
+        let mut live_layout = crate::types::lock_forgiving(&control.layout_only_apps);
+        *live_excluded = excluded;
+        *live_layout = layout;
+        *crate::types::lock_forgiving(&control.manual_only_apps) = manual;
+    }
+    // Capture can hold the engine lock while consulting the app lists.
+    // Release all list locks before notifying it.
+    if mode_changed {
+        control.cancel_capture(CaptureChange::Interrupt);
+    }
     Ok(())
 }
 

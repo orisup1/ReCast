@@ -3,8 +3,8 @@
 //!
 //! Everything here is best-effort by design: a missing config directory, a
 //! read-only home, a `launchctl` that refuses — none of it is worth failing
-//! startup over, so every function degrades to "the shipped default" rather
-//! than propagating an error nobody could act on. What it stores is
+//! startup over. An unreadable correction switch keeps correction off until
+//! the user can check the file or enable it explicitly. What it stores is
 //! deliberately tiny (a switch, a marker); the *user's* files, `abbrev.txt` and
 //! `ignore.txt`, stay in `crate::complete` where they are read.
 
@@ -21,14 +21,19 @@ const STATE_FILE: &str = "state.txt";
 /// [`crate::notify::first_correction_hint`].
 const WELCOME_FILE: &str = "welcomed";
 
-/// Read the remembered enabled state, defaulting to on for a first run or an
-/// unreadable file.
+/// A first run starts enabled. A read error could hide an explicit opt-out.
 pub fn load_enabled() -> bool {
-    user_path(STATE_FILE)
-        .and_then(|p| crate::settings::read_user_text(&p).ok())
-        .as_deref()
-        .map(parse_enabled)
-        .unwrap_or(true)
+    let Some(path) = user_path(STATE_FILE) else {
+        return true;
+    };
+    match crate::settings::read_optional_user_text(&path) {
+        Ok(Some(text)) => parse_enabled(&text),
+        Ok(None) => true,
+        Err(error) => {
+            eprintln!("Could not read {}: {error}. Correction stays disabled until you enable it or fix the file and restart.", path.display());
+            false
+        }
+    }
 }
 
 /// The switch as written in the state file. Anything unrecognised reads as
@@ -726,7 +731,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unreadable_state_file_leaves_recast_working() {
+    fn unrecognized_state_keys_keep_the_first_run_default() {
         assert!(parse_enabled(""));
         assert!(parse_enabled("nonsense\n"));
         // Not the key we write, so not an answer to the question.

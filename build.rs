@@ -40,7 +40,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/dictionary/quotes.rs");
     prepare_dictionaries();
-    prepare_offer_phrases();
+    prepare_intent();
     embed_windows_resources();
 }
 
@@ -125,10 +125,10 @@ fn prepare_dictionaries() {
     }
 }
 
-/// Derive additional explicit-offer priors from already bundled measured counts.
-/// Lexical trust matches build_phrases.py before technical additions or folding.
-fn prepare_offer_phrases() {
+/// Prepare the measured context model and derive explicit-offer priors.
+fn prepare_intent() {
     println!("cargo:rerun-if-changed=src/intent_counts.tsv");
+    // Lexical trust matches build_phrases.py before technical additions or folding.
     let mut allowed = HashSet::new();
     for language in ["en", "he"] {
         let dictionary = read(&format!("{language}_dict.txt")).to_lowercase();
@@ -160,6 +160,22 @@ fn prepare_offer_phrases() {
             )
         })
         .collect();
+    // Each retained n-gram implies a retained unigram for its final word.
+    // Store that count alongside the row so a common context need not run
+    // thousands of additional binary searches while the listener holds its lock.
+    let mut model = String::with_capacity(data.len());
+    for row in data.lines().filter(|line| !line.starts_with('#')) {
+        model.push_str(row);
+        let (key, _) = row.split_once('\t').expect("intent count row");
+        if let Some((_, word)) = key.rsplit_once(' ') {
+            model.push('\t');
+            model.push_str(&counts[word].0.to_string());
+        }
+        model.push('\n');
+    }
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
+    write(&out_dir.join("intent.blob"), &model);
+
     let mut phrases = Vec::new();
     for (&key, &(count, previous_count)) in &counts {
         let Some((previous, next)) = key.split_once(' ') else {
@@ -186,7 +202,6 @@ fn prepare_offer_phrases() {
         }
     }
     phrases.sort_unstable();
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     write(&out_dir.join("offer_phrases.blob"), &phrases.join("\n"));
 }
 

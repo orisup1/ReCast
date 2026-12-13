@@ -53,7 +53,7 @@ pub fn print_logo(animate: bool) {
     let _ = out.write_all(color_banner(depth).as_bytes());
 }
 
-pub(crate) const SWEEP: Duration = Duration::from_millis(720);
+pub(crate) const SWEEP: Duration = Duration::from_millis(250);
 
 pub(crate) fn sweep_front(elapsed: Duration) -> f32 {
     elapsed.as_secs_f32() / SWEEP.as_secs_f32() * (LOGO_W + LOGO_H + 9) as f32

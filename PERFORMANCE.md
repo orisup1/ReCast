@@ -49,6 +49,10 @@ desktop latency measurement. macOS delivery is unchanged by this follow-up.
 
 ## Implemented changes
 
+- The build stores each predicted word's unigram count alongside its context
+  counts. This adds about 126 KiB of read-only data and avoids a binary search
+  per candidate while the listener holds the typing-state lock. The source
+  counts and ranking formulas are unchanged.
 - `build.rs` now generates one- and two-letter prefix ranges for both embedded
   dictionaries and frequency lists. Dictionary membership, rank lookup, and
   completion/spelling prefix scans search only the relevant range. The four

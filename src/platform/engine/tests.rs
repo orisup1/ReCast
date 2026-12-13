@@ -6117,6 +6117,10 @@ fn typing_correction_undo_and_interrupted_replacements() {
                 "platform::engine::tests::typing_correction_undo_and_interrupted_replacements",
                 "--nocapture",
             ])
+            .env_remove("RECAST_SPELL")
+            .env_remove("RECAST_EXCLUDE_APPS")
+            .env_remove("RECAST_LAYOUT_ONLY_APPS")
+            .env_remove("RECAST_MANUAL_ONLY_APPS")
             .env(CHILD, "1")
             .output()
             .unwrap();
@@ -6634,8 +6638,15 @@ fn typing_correction_undo_and_interrupted_replacements() {
         assert!(s.engine.lock().last_action.is_none());
     }
 
-    // Closing the pause before the worker wakes must not revive a stale edit.
-    for interruption in ["pause", "disable", "application", "rules"] {
+    // Restoring a setting before the worker wakes must not revive a stale edit.
+    for interruption in [
+        "pause",
+        "disable",
+        "application",
+        "rules",
+        "mode",
+        "spelling",
+    ] {
         let s = Session::new();
         s.type_text("recieve ");
         s.pending();
@@ -6653,6 +6664,15 @@ fn typing_correction_undo_and_interrupted_replacements() {
                 control.pause_in_app("editor");
                 control.resume_app();
             }
+            "mode" => {
+                use crate::config::AppMode;
+                crate::settings::set_app_mode(control, "Editor", AppMode::Off).unwrap();
+                crate::settings::set_app_mode(control, "Editor", AppMode::Full).unwrap();
+            }
+            "spelling" => {
+                crate::settings::set_live(control, "spell", "false").unwrap();
+                crate::settings::set_live(control, "spell", "true").unwrap();
+            }
             _ => {
                 control.set_word_rules_open(true);
                 control.set_word_rules_open(false);
@@ -6663,6 +6683,24 @@ fn typing_correction_undo_and_interrupted_replacements() {
         assert_eq!(control.fixed_count(), 0);
         assert!(s.engine.lock().last_action.is_none());
     }
+
+    // A rejected change or a save of the same value leaves a queued edit
+    // intact. Disabling spelling later must still allow undo of that edit.
+    let s = Session::new();
+    s.type_text("recieve ");
+    s.pending();
+    let control = &s.engine.control;
+    assert!(crate::settings::set_live(control, "spell", "invalid").is_err());
+    crate::settings::set_live(control, "spell", "true").unwrap();
+    s.finish();
+    assert_eq!(s.text(), "receive ");
+    crate::settings::set_live(control, "spell", "false").unwrap();
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "recieve ");
+    crate::settings::set_live(control, "spell", "true").unwrap();
+    crate::complete::unlist("recieve");
 
     // Resuming at a known boundary keeps the first fresh word eligible.
     let s = Session::new();

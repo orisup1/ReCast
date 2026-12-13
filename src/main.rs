@@ -348,9 +348,7 @@ fn main() {
     // off should not have it turned back on for them by a reboot.
     let enabled = prefs::load_enabled();
     if !enabled {
-        println!(
-            "Correction is switched off from last time — turn it back on from the tray or TUI."
-        );
+        println!("Correction is off. Enable it in Settings or the terminal dashboard.");
     }
     let control = Arc::new(types::AppControl::new_with_config_and_state(cfg, enabled));
 

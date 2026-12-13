@@ -60,9 +60,20 @@ impl<P: Platform> Engine<P> {
             injector,
         });
         let listener = Arc::downgrade(&engine);
-        engine.control.on_pause(move || {
+        engine.control.on_capture_change(move |change| {
             if let Some(engine) = listener.upgrade() {
-                engine.lock().interrupt_capture();
+                let mut st = engine.lock();
+                // Keep a completed edit undoable when no decision is pending.
+                if matches!(change, crate::types::CaptureChange::Interrupt)
+                    || st.is_replacing
+                    || st.word_check_worker
+                    || !st.word_checks.is_empty()
+                    || st.suggestion_worker
+                    || !st.suggestion_requests.is_empty()
+                    || st.cycle.as_ref().is_some_and(|cycle| cycle.preview)
+                {
+                    st.interrupt_capture();
+                }
             }
         });
         engine

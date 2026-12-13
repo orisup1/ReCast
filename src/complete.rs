@@ -1502,6 +1502,8 @@ fn watch_flags() -> nix::sys::inotify::AddWatchFlags {
     use nix::sys::inotify::AddWatchFlags as Flags;
     // Track both ordinary file saves and loss of the directory's pathname.
     Flags::IN_CLOSE_WRITE
+        // Restoring read permission can make a previously failed reload succeed.
+        | Flags::IN_ATTRIB
         | Flags::IN_MOVED_FROM
         | Flags::IN_MOVED_TO
         | Flags::IN_CREATE
@@ -1579,7 +1581,13 @@ fn poll_once(last: Option<FileStamps>) -> FileStamps {
     use std::os::unix::fs::MetadataExt;
     let now = WATCHED.map(|name| {
         user_path(name)
-            .and_then(|path| std::fs::metadata(path).ok())
+            // A dangling link is a read error, so we retain its old rules.
+            // Removing that link is a deletion and must produce a new stamp.
+            .and_then(|path| {
+                std::fs::metadata(&path)
+                    .or_else(|_| std::fs::symlink_metadata(path))
+                    .ok()
+            })
             .map(|metadata| FileStamp {
                 modified: metadata.modified().ok(),
                 size: metadata.len(),
@@ -3409,7 +3417,7 @@ mod watch_tests {
         let dir = std::env::temp_dir().join(format!("recast-watch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
 
-        let inotify = Inotify::init(InitFlags::empty()).expect("inotify");
+        let inotify = Inotify::init(InitFlags::IN_NONBLOCK).expect("inotify");
         inotify.add_watch(&dir, watch_flags()).expect("watch");
 
         let named = |events: Vec<nix::sys::inotify::InotifyEvent>| -> Vec<String> {
@@ -3441,6 +3449,14 @@ mod watch_tests {
             seen.iter().any(|n| n == "abbrev.txt"),
             "a rename-over save went unnoticed: {seen:?}"
         );
+
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            dir.join("abbrev.txt"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        assert_eq!(watch_once(&inotify).unwrap(), WatchEvent::Reload);
 
         // Renaming a list to a backup removes its rules just like deleting it.
         std::fs::rename(dir.join("abbrev.txt"), dir.join("abbrev.bak")).unwrap();
@@ -3776,13 +3792,20 @@ mod rule_editor_tests {
         {
             std::fs::remove_file(&ignore).unwrap();
             std::os::unix::fs::symlink(dir.join("missing-ignore.txt"), &ignore).unwrap();
-            reload_user_files();
+            let stamps = poll_once(None);
             assert!(
                 ignored("keybord"),
                 "a missing symlink target is a read error"
             );
             assert!(RuleEditor::open(RuleKind::Ignored).is_err());
+            std::fs::remove_file(&ignore).unwrap();
+            poll_once(Some(stamps));
+            assert!(
+                !ignored("keybord"),
+                "deleting the dangling link clears its rules"
+            );
         }
+        #[cfg(not(unix))]
         std::fs::remove_file(ignore).unwrap();
         std::fs::remove_file(abbrev).unwrap();
         std::fs::remove_file(learned_path).unwrap();
