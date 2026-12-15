@@ -1731,17 +1731,26 @@ fn enable_editor_accessibility(element: &Focus, missing: bool) -> bool {
         let mut writable = 0;
         let probe =
             AXUIElementIsAttributeSettable(app.0, manual.as_concrete_TypeRef(), &mut writable);
-        // Electron apps can defer creating their editor tree until requested.
-        // Preserve T3's explicit opt-in even if its probe is inconclusive.
-        let request =
-            (probe == 0 && writable != 0) || Mac::app_id(element).as_deref() == Some(T3_BUNDLE_ID);
-        let enabled = request
-            && AXUIElementSetAttributeValue(
+        // Some renderers accept the request before they advertise it. Try it
+        // when focus or the caret is missing, regardless of bundle identifier.
+        let advertised = probe == 0 && writable != 0;
+        let request = advertised || missing || !Mac::has_text_focus(element);
+        let status = request.then(|| {
+            AXUIElementSetAttributeValue(
                 app.0,
                 manual.as_concrete_TypeRef(),
                 CFBoolean::true_value().as_CFTypeRef(),
-            ) == 0;
-        if !missing && (enabled || (!request && role.is_ok() && probe != AX_ERROR_CANNOT_COMPLETE))
+            )
+        });
+        let enabled = status == Some(0);
+        // Cache definitive refusals on ordinary controls. Retry transient
+        // failures and unresolved windows at most once per second.
+        if !missing
+            && (enabled
+                || (!advertised
+                    && role.is_ok()
+                    && probe != AX_ERROR_CANNOT_COMPLETE
+                    && status != Some(AX_ERROR_CANNOT_COMPLETE)))
         {
             *crate::types::lock_forgiving(&CHECKED) = (pid, None);
         }
@@ -1783,46 +1792,80 @@ fn enclosing_editor<T>(
     leaf
 }
 
+// A system-wide window or application is a placeholder, never an editor.
+// Only ask the active application for a more specific target in that case
+// or when macOS supplied no target. Never override a focused control.
+fn resolve_focus<T: PartialEq>(
+    system: Option<T>,
+    mut role: impl FnMut(&T) -> Option<String>,
+    mut application: impl FnMut() -> Option<T>,
+    child: impl FnOnce(&T) -> Option<T>,
+    same_process: impl Fn(&T, &T) -> bool,
+) -> Option<(T, Option<String>)> {
+    let placeholder = |role: &str| matches!(role, "AXApplication" | "AXWindow");
+    if let Some(node) = system.as_ref() {
+        let kind = role(node);
+        if !kind.as_deref().is_some_and(placeholder) {
+            return Some((system?, kind));
+        }
+    }
+    let app = application()?;
+    if system
+        .as_ref()
+        .is_some_and(|node| !same_process(node, &app))
+    {
+        return None;
+    }
+    let field = child(&app)?;
+    if field == app || !same_process(&field, &app) {
+        return None;
+    }
+    let kind = role(&field);
+    if kind.as_deref().is_some_and(placeholder) || application()? != app {
+        return None;
+    }
+    Some((field, kind))
+}
+
+fn focus_pid(node: &Focus) -> Option<i32> {
+    let mut pid = 0;
+    (unsafe { AXUIElementGetPid(node.0, &mut pid) } == 0 && pid > 0).then_some(pid)
+}
+
 fn focused_target() -> Option<Focus> {
     use core_foundation::string::CFString;
-    // A browser can publish its focused child on the application before the
-    // system-wide element sees it. Never substitute the app for the field.
-    let leaf = system_focus_attribute("AXFocusedUIElement").or_else(|| {
-        let app = system_focus_attribute("AXFocusedApplication")?;
-        let field = focus_attribute(&app, "AXFocusedUIElement")?;
-        if field == app || system_focus_attribute("AXFocusedApplication")? != app {
-            return None;
-        }
-        Some(field)
-    })?;
+    let role = |node: &Focus| {
+        Some(
+            ax_attribute(node, "AXRole")?
+                .downcast::<CFString>()?
+                .to_string(),
+        )
+    };
+    let (leaf, initial_role) = resolve_focus(
+        system_focus_attribute("AXFocusedUIElement"),
+        role,
+        || system_focus_attribute("AXFocusedApplication"),
+        |app| focus_attribute(app, "AXFocusedUIElement"),
+        |node, app| focus_pid(node).is_some_and(|pid| focus_pid(app) == Some(pid)),
+    )?;
+    let mut first = Some(initial_role);
     let started = std::time::Instant::now();
     let expired = || started.elapsed() >= Duration::from_millis(20);
-    let mut pid = 0;
-    if unsafe { AXUIElementGetPid(leaf.0, &mut pid) } != 0 || pid <= 0 {
-        return Some(leaf);
-    }
+    let pid = focus_pid(&leaf)?;
     let field = enclosing_editor(
         leaf,
         |node| {
             if expired() {
                 return None;
             }
-            Some(
-                ax_attribute(node, "AXRole")?
-                    .downcast::<CFString>()?
-                    .to_string(),
-            )
+            first.take().unwrap_or_else(|| role(node))
         },
         |node| {
             if expired() {
                 return None;
             }
             let parent = focus_attribute(node, "AXParent")?;
-            let mut owner = 0;
-            (unsafe { AXUIElementGetPid(parent.0, &mut owner) } == 0
-                && owner == pid
-                && parent != *node)
-                .then_some(parent)
+            (focus_pid(&parent) == Some(pid) && parent != *node).then_some(parent)
         },
         |node| {
             // An inconclusive metadata read must not redirect an edit.
@@ -1879,6 +1922,39 @@ fn focus_attribute(parent: &Focus, attribute: &str) -> Option<Focus> {
 mod setup_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn window_focus_uses_only_a_stable_applications_own_focused_child() {
+        for initial in [None, Some("AXWindow"), Some("AXApplication")] {
+            for (child, active, expected) in [
+                ("AXTextArea", "AXApplication", Some("AXTextArea")),
+                ("AXWindow", "AXApplication", None),
+                ("AXApplication", "AXApplication", None),
+                ("foreign", "AXApplication", None),
+                ("AXTextField", "other app", None),
+            ] {
+                let mut apps = ["AXApplication", active].into_iter();
+                let result = resolve_focus(
+                    initial,
+                    |node| Some(node.to_string()),
+                    || apps.next(),
+                    |_| Some(child),
+                    |node, _| *node != "foreign",
+                );
+                assert_eq!(result.map(|(node, _)| node), expected);
+            }
+        }
+        for kind in [Some("AXButton"), Some("AXTextField"), None] {
+            let result = resolve_focus(
+                Some("control"),
+                |_| kind.map(str::to_owned),
+                || panic!("must not redirect focus"),
+                |_| unreachable!(),
+                |_, _| unreachable!(),
+            );
+            assert_eq!(result.unwrap().0, "control");
+        }
+    }
 
     #[test]
     fn changing_browser_leaves_share_only_their_own_editor() {

@@ -26,9 +26,12 @@ It uses the current keyboard layout, dictionary matches, and word frequency to d
 whether to rewrite them. Each word gets one rewrite or none; capitalization and
 the terminator are preserved. Spelling corrections match the whole original word
 so a host application's own correction cannot be mistaken for the tracked typo.
-On macOS, ReCast replaces text only after accessibility confirms the exact
-selection. When an editor exposes a read-only range, ReCast can select the
-word using Shift and arrow keys. When the editor omits its full text or the
+On macOS, if the system reports only a window or application, ReCast asks
+the active app for its focused control. It can also request editor accessibility
+when the caret is missing. These checks apply across apps. ReCast replaces
+text only after accessibility confirms the exact selection. When an editor
+exposes a read-only range, ReCast can select the word using Shift and arrow
+keys. When the editor omits its full text or the
 document exceeds 64 KiB, ReCast can verify just the tracked text through the
 editor’s range API. Unverifiable edits are skipped. On macOS, `recast --status`
 reports the last word edit’s verification stage without including typed text.
