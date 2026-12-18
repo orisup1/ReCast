@@ -67,7 +67,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn preview_alternatives() -> bool {
         std::env::var_os("RECAST_PREVIEW_TEST").is_some()
     }
-    fn show_preview(engine: Arc<Engine<Self>>, generation: u64, _: Vec<String>) {
+    fn show_preview(engine: Arc<Engine<Self>>, generation: u64, _: Preview) {
         if std::env::var_os("RECAST_PREVIEW_FAILURE_TEST").is_some() {
             engine.cancel_preview(generation);
         } else {
@@ -8433,6 +8433,33 @@ fn spelling_preview_is_passive_and_commits_only_on_trusted_typing() {
         assert_eq!(completion.engine.control.fixed_count(), 0);
         assert!(completion.ready.try_recv().is_err());
     }
+    // Taps queued during a lookup land on the same choice as separate taps,
+    // without presenting the intermediate choices or editing the document.
+    let burst = Session::new();
+    burst.type_text("ther");
+    let separate = Session::new();
+    separate.type_text("ther");
+    for _ in 0..6 {
+        preview(&separate);
+    }
+    {
+        let mut st = burst.engine.lock();
+        st.suggestion_requests.extend([false; 5]);
+        burst.engine.request_suggestion(st, false);
+    }
+    {
+        let st = burst.engine.lock();
+        assert!(st.suggestion_requests.is_empty());
+        let cycle = st.cycle.as_ref().unwrap();
+        let reference = separate.engine.lock();
+        let expected = reference.cycle.as_ref().unwrap();
+        assert!(cycle.preview_ready);
+        assert_eq!(
+            (cycle.index, cycle.resume_index),
+            (expected.index, expected.resume_index)
+        );
+    }
+    assert_eq!(burst.text(), "ther");
     // Choose an actual offer, then accept exactly once and restore the prefix.
     loop {
         let original = {
@@ -9568,4 +9595,21 @@ fn rapid_finished_words_each_get_checked() {
         SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
         INPUT_ALLOWED.store(true, Ordering::SeqCst);
     }
+}
+
+#[test]
+fn preview_keeps_original_on_its_page_until_the_next_tap() {
+    let size = crate::complete::MAX_CANDIDATES;
+    let words: Vec<_> = (0..size + 2).map(|i| format!("• {i}")).collect();
+    let preview = |index, resume| Preview::new(&words, "שלום".into(), index, resume);
+    let first = preview(words.len(), size);
+    assert_eq!((first.page, first.pages, first.selected), (0, 2, size));
+    assert_eq!(&first.words[..size], &words[..size]);
+    assert_eq!(first.words[first.selected], "שלום");
+    let second = preview(size, size);
+    assert_eq!((second.page, second.selected), (1, 0));
+    let last = preview(words.len(), 0);
+    assert_eq!(last.words, second.words);
+    assert_eq!(last.selected, 2);
+    assert_eq!(preview(0, 0).words, first.words);
 }

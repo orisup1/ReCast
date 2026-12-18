@@ -30,7 +30,11 @@ it does not verify native drawing, privacy grants, focus, or display scaling.
 8. Resize Settings and practice to minimum height. Scroll to every control without
    shrinking text or hit targets. Tab to offscreen controls and confirm they become
    visible. Switch sections after scrolling; verify navigation remains reachable.
-   Preview English `recieve` and Hebrew `תודדה` with the matching keyboard choice.
+   Choose English `recieve` and Hebrew `תודדה`. Verify that the preview keyboard
+   follows the example. Override it, then change sensitivity and confirm the
+   result updates without another click. Switch sections and back. The selected
+   example and keyboard should persist. Cycle examples rapidly and verify that
+   only the last result remains visible.
    Preview must not type, switch the OS layout, learn, or increment correction counts.
    Change sensitivity and preview again. Verify selection and results remain stable
    across tray refreshes. Check original/replacement alignment separately with

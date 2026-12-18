@@ -1,6 +1,10 @@
 //! Spotlight owns inline autocomplete; replace its bounded search query atomically.
 use super::*;
-use core_foundation::{base::TCFType, string::CFString};
+use core_foundation::{
+    array::CFArray,
+    base::{CFType, TCFType},
+    string::CFString,
+};
 use core_foundation_sys::base::CFRange;
 use std::cell::Cell;
 
@@ -13,7 +17,10 @@ pub(super) fn selected_range(focus: &Focus) -> Option<CFRange> {
 }
 
 fn read_selected_range(focus: &Focus) -> Result<CFRange, i32> {
-    let value = read_ax_attribute(focus, "AXSelectedTextRange")?;
+    decode_range(&read_ax_attribute(focus, "AXSelectedTextRange")?)
+}
+
+fn decode_range(value: &CFType) -> Result<CFRange, i32> {
     let mut range = CFRange {
         location: 0,
         length: 0,
@@ -278,6 +285,61 @@ fn range_text(focus: &Focus, range: CFRange) -> Result<CFString, i32> {
     }
 }
 
+extern "C" {
+    fn AXUIElementCopyMultipleAttributeValues(
+        element: *const c_void,
+        attributes: core_foundation_sys::array::CFArrayRef,
+        options: u32,
+        values: *mut core_foundation_sys::array::CFArrayRef,
+    ) -> i32;
+}
+
+// Ask the editor for both halves in one message. This reduces the window
+// where a pending keystroke can appear in only one half of a snapshot.
+// Still verify selection, text and focus at every existing edit boundary.
+fn document_snapshot(focus: &Focus) -> Result<(Option<String>, CFRange), i32> {
+    let names = CFArray::from_CFTypes(&[
+        CFString::new("AXValue"),
+        CFString::new("AXSelectedTextRange"),
+    ]);
+    let mut values = std::ptr::null();
+    const STOP_ON_ERROR: u32 = 1;
+    let status = unsafe {
+        AXUIElementSetMessagingTimeout(focus.0, 0.05);
+        AXUIElementCopyMultipleAttributeValues(
+            focus.0,
+            names.as_concrete_TypeRef(),
+            STOP_ON_ERROR,
+            &mut values,
+        )
+    };
+    match status {
+        0 if !values.is_null() => {
+            let values = unsafe { CFArray::<CFType>::wrap_under_create_rule(values) };
+            decode_snapshot(&values)
+        }
+        // Older controls and range-only editors may lack a bulk reader or AXValue.
+        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE | AX_ERROR_NOT_IMPLEMENTED => {
+            Ok((document_value(focus)?, read_selected_range(focus)?))
+        }
+        0 => Err(AX_ERROR_FAILURE),
+        error => Err(error),
+    }
+}
+
+fn decode_snapshot(values: &CFArray<CFType>) -> Result<(Option<String>, CFRange), i32> {
+    if values.len() != 2 {
+        return Err(AX_ERROR_FAILURE);
+    }
+    let text = values
+        .get(0)
+        .and_then(|item| item.downcast::<CFString>())
+        .ok_or(AX_ERROR_FAILURE)?;
+    let selection = values.get(1).ok_or(AX_ERROR_FAILURE)?;
+    let range = decode_range(&selection)?;
+    Ok((bounded_document(text), range))
+}
+
 fn document_value(focus: &Focus) -> Result<Option<String>, i32> {
     let value = match read_ax_attribute(focus, "AXValue") {
         Ok(value) => value.downcast::<CFString>().ok_or(AX_ERROR_FAILURE)?,
@@ -286,11 +348,15 @@ fn document_value(focus: &Focus) -> Result<Option<String>, i32> {
         }
         Err(error) => return Err(error),
     };
+    Ok(bounded_document(value))
+}
+
+fn bounded_document(value: CFString) -> Option<String> {
     if value.char_len() > engine::MAX_SELECTION_BYTES as isize {
-        return Ok(None);
+        return None;
     }
     let value = value.to_string();
-    Ok((value.len() <= engine::MAX_SELECTION_BYTES).then_some(value))
+    (value.len() <= engine::MAX_SELECTION_BYTES).then_some(value)
 }
 
 fn text_snapshot(
@@ -309,8 +375,7 @@ fn text_snapshot(
                 range_text(focus, range)
             });
         }
-        let value = document_value(focus)?;
-        let selection = read_selected_range(focus)?;
+        let (value, selection) = document_snapshot(focus)?;
         if let Some(value) = value.filter(|value| !value.is_empty() || selection.location == 0) {
             source.set(Some(TextSource::Document));
             return Ok((value, selection));
@@ -2036,4 +2101,30 @@ mod suffix_edit_tests {
         assert_eq!(selections.get(), 1);
         assert_eq!(writes.get(), 0);
     }
+}
+
+#[test]
+fn bulk_snapshot_checks_both_types_and_preserves_utf16_offsets() {
+    let range = CFRange {
+        location: 3,
+        length: 4,
+    };
+    let selection = unsafe {
+        let value = AXValueCreate(4, (&range as *const CFRange).cast());
+        assert!(!value.is_null());
+        CFType::wrap_under_create_rule(value)
+    };
+    let text = CFString::new("🙂 שלום").as_CFType();
+    let read = |items: &[CFType]| decode_snapshot(&CFArray::from_CFTypes(items));
+    let (value, caret) = read(&[text.clone(), selection.clone()]).unwrap();
+    assert_eq!(value.as_deref(), Some("🙂 שלום"));
+    assert!(same_range(caret, range));
+    assert!(read(std::slice::from_ref(&text)).is_err());
+    assert!(read(&[selection.clone(), text.clone()]).is_err());
+    assert!(read(&[text.clone(), text]).is_err());
+    let oversized = CFString::new(&"א".repeat(engine::MAX_SELECTION_BYTES / 2 + 1));
+    assert!(read(&[oversized.as_CFType(), selection])
+        .unwrap()
+        .0
+        .is_none());
 }

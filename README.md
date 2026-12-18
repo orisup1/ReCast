@@ -383,7 +383,9 @@ Settings uses visible General, Shortcuts, Applications, and Word rules navigatio
 On smaller windows, settings scroll without shrinking controls. General includes
 example previews using the current correction settings without typing, changing
 the keyboard layout, or learning. Previews exclude prior words and application
-restrictions; choose Preview again after changing settings. The tray exposes the
+restrictions. On macOS and Windows, changing the example selects its keyboard
+layout automatically. You can override that layout. The result updates when
+you change the example, layout, or correction settings. The tray exposes the
 last detected application's mode and temporary pause directly below status.
 Practice offers one-click enablement of an available, separate Ctrl for immediate undo without changing existing bindings automatically. If both Ctrl keys are occupied (including Either Ctrl for the double-tap action), practice explains which bindings need separating in Settings > Shortcuts.
 For immediate undo, assign a Ctrl key different from the double-tap action; sharing

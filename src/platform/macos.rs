@@ -20,7 +20,7 @@ impl Platform for Mac {
     type Injector = AtomicBool;
     type Focus = Focus;
     const PREVIEW_ALTERNATIVES: bool = true;
-    fn show_preview(engine: Arc<Engine<Self>>, generation: u64, choices: Vec<String>) {
+    fn show_preview(engine: Arc<Engine<Self>>, generation: u64, choices: engine::Preview) {
         candidate_strip::show(engine, generation, choices);
     }
     fn hide_preview() {

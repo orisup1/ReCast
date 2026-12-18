@@ -16,6 +16,22 @@ use crate::types::{FixKind, Language};
 use std::collections::HashSet;
 use std::sync::{Arc, MutexGuard};
 
+impl<P: Platform> Cycle<P> {
+    fn advance(&mut self) {
+        let count = self.candidates.len();
+        if self.index >= count {
+            self.index = self.resume_index;
+        } else if self.index + 1 == count
+            || (self.index + 1).is_multiple_of(crate::complete::MAX_CANDIDATES)
+        {
+            self.resume_index = (self.index + 1) % count;
+            self.index = count;
+        } else {
+            self.index += 1;
+        }
+    }
+}
+
 pub(super) struct WordCheck<P: Platform> {
     keys: Vec<Typed<P::Key>>,
     key: P::Key,
@@ -933,7 +949,10 @@ impl<P: Platform> Engine<P> {
             separators.extend_from_slice(spaces);
             (keys.clone(), separators, layout.unwrap_or(active_lang))
         };
-        let mut retry = RetryContext::capture(&st, Some(active_lang));
+        // Passive cycling never touches the document. Avoid cloning the entire
+        // candidate list and undo history for a replacement that cannot run.
+        let retry = (accept || !P::preview_alternatives())
+            .then(|| RetryContext::capture(&st, Some(active_lang)));
         let switched = if st
             .cycle
             .as_ref()
@@ -961,27 +980,16 @@ impl<P: Platform> Engine<P> {
             original_lang,
             trailing_spaces,
         ) = match st.cycle.take() {
-            Some(cycle) => {
-                let (next, resume) = if accept {
-                    (cycle.index, cycle.resume_index)
-                } else if cycle.index >= cycle.candidates.len() {
-                    (cycle.resume_index, cycle.resume_index)
-                } else if cycle.index + 1 == cycle.candidates.len()
-                    || (cycle.index + 1) % crate::complete::MAX_CANDIDATES == 0
-                {
-                    (
-                        cycle.candidates.len(),
-                        (cycle.index + 1) % cycle.candidates.len(),
-                    )
-                } else {
-                    (cycle.index + 1, cycle.resume_index)
-                };
+            Some(mut cycle) => {
+                if !accept {
+                    cycle.advance();
+                }
                 (
                     cycle.typed,
                     cycle.candidates,
                     cycle.candidate_langs,
-                    next,
-                    resume,
+                    cycle.index,
+                    cycle.resume_index,
                     cycle.on_screen,
                     cycle.original_lang,
                     cycle.trailing_spaces,
@@ -1145,31 +1153,9 @@ impl<P: Platform> Engine<P> {
             }
         };
 
-        if P::preview_alternatives() && !accept {
-            let original = reading::<P>(&typed, original_lang);
-            let page = if index >= candidates.len() {
-                resume_index
-            } else {
-                index / crate::complete::MAX_CANDIDATES * crate::complete::MAX_CANDIDATES
-            };
-            let mut choices: Vec<String> = candidates
-                .iter()
-                .enumerate()
-                .skip(page)
-                .take(crate::complete::MAX_CANDIDATES)
-                .map(|(i, word)| format!("{}{}", if i == index { "• " } else { "" }, word))
-                .collect();
-            choices.push(format!(
-                "{}{} (original)",
-                if index >= candidates.len() {
-                    "• "
-                } else {
-                    ""
-                },
-                original
-            ));
+        let Some(mut retry) = retry else {
             let generation = st.generation;
-            st.cycle = Some(Cycle {
+            let mut cycle = Cycle {
                 preview: true,
                 preview_ready: false,
                 typed,
@@ -1182,11 +1168,24 @@ impl<P: Platform> Engine<P> {
                 lang: active_lang,
                 original_lang,
                 correction,
-            });
+            };
+            // A burst during lookup should display its final choice once. A
+            // different gesture starts a new search and must stay in order.
+            while st.suggestion_requests.front() == Some(&correction) {
+                st.suggestion_requests.pop_front();
+                cycle.advance();
+            }
+            let choices = super::Preview::new(
+                &cycle.candidates,
+                reading::<P>(&cycle.typed, original_lang),
+                cycle.index,
+                cycle.resume_index,
+            );
+            st.cycle = Some(cycle);
             drop(st);
             P::show_preview(Arc::clone(self), generation, choices);
             return;
-        }
+        };
         if accept && index >= candidates.len() {
             // Choosing the original is not an edit, undo, exception or learning event.
             if !st.keys.is_empty() {

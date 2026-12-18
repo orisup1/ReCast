@@ -126,15 +126,14 @@ fn preview_anchor<T>(
     })
 }
 
-pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<String>) {
+pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: engine::Preview) {
     if STOPPED.load(Ordering::Acquire) {
         return;
     }
     let ticket = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
-        if EPOCH.load(Ordering::SeqCst) != ticket {
-            return;
-        }
+    // Already on the suggestion worker. Keep lookups serialized so rapid
+    // taps can coalesce instead of racing one accessibility thread per tap.
+    {
         let Some((focus, anchor)) = engine
             .replacement_focus(generation)
             .flatten()
@@ -151,7 +150,7 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
             let valid = engine.replacement_valid_for(generation, &focus);
             if EPOCH.load(Ordering::SeqCst) != ticket { return; }
             if !valid { engine.cancel_preview(generation); return; }
-            if choices.is_empty() { engine.cancel_preview(generation); return; }
+            if choices.words.is_empty() { engine.cancel_preview(generation); return; }
             let screens: id = msg_send![class!(NSScreen), screens];
             let count: usize = msg_send![screens, count];
             if count == 0 { engine.cancel_preview(generation); return; }
@@ -186,6 +185,9 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
                     let _: () = msg_send![panel, setHidesOnDeactivate: true];
                     let _: () = msg_send![panel, setIgnoresMouseEvents: true];
                     let _: () = msg_send![panel, setHasShadow: true];
+                    let clear: id = msg_send![class!(NSColor), clearColor];
+                    let _: () = msg_send![panel, setOpaque: false];
+                    let _: () = msg_send![panel, setBackgroundColor: clear];
                     let _: () = msg_send![panel, setAnimationBehavior: 2i64];
                     let _: () = msg_send![panel, setBecomesKeyOnlyIfNeeded: true];
                     slot.set(panel);
@@ -196,17 +198,19 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
                 let level = if spotlight { i64::from(CGWindowLevelForKey(11)) } else { 3 };
                 let _: () = msg_send![panel, setLevel: level];
                 let font: id = msg_send![class!(NSFont), systemFontOfSize: 13.0f64];
-                let mut labels = Vec::with_capacity(choices.len());
-                let mut widths = Vec::with_capacity(choices.len());
-                for choice in &choices {
-                    let selected = choice.starts_with("• ");
-                    let choice = choice.strip_prefix("• ").unwrap_or(choice);
-                    let string = NSString::alloc(nil).init_str(&format!("\u{2068}{}\u{2069}", choice));
+                let mut labels = Vec::with_capacity(choices.words.len());
+                let mut widths = Vec::with_capacity(choices.words.len());
+                for (index, choice) in choices.words.iter().enumerate() {
+                    let selected = index == choices.selected;
+                    let original = index + 1 == choices.words.len();
+                    let suffix = if original { "  (original)" } else { "" };
+                    let string = NSString::alloc(nil).init_str(&format!("\u{2068}{}\u{2069}{suffix}", choice));
                     let label: id = msg_send![class!(NSTextField), labelWithString: string];
                     let _: () = msg_send![string, release];
                     let _: () = msg_send![label, setFont: font];
+                    let _: () = msg_send![label, setAlignment: 1i64];
                     let color: id = if selected {
-                        msg_send![class!(NSColor), selectedMenuItemTextColor]
+                        msg_send![class!(NSColor), alternateSelectedControlTextColor]
                     } else {
                         msg_send![class!(NSColor), labelColor]
                     };
@@ -217,12 +221,16 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
                     widths.push((size.width + 24.).clamp(76., 200.));
                     labels.push((label, selected));
                 }
-                let hint = "Tap again to cycle · Type or Space to accept · Esc to dismiss";
-                let hint_string = NSString::alloc(nil).init_str(hint);
+                let page = if choices.pages > 1 {
+                    format!("{} / {}     ", choices.page + 1, choices.pages)
+                } else { String::new() };
+                let hint = format!("{page}Tap again to cycle   ·   Type or Space to accept   ·   Esc to dismiss");
+                let hint_string = NSString::alloc(nil).init_str(&hint);
                 let hint_label: id = msg_send![class!(NSTextField), labelWithString: hint_string];
                 let _: () = msg_send![hint_string, release];
-                let hint_font: id = msg_send![class!(NSFont), systemFontOfSize: 10.0f64];
-                let hint_color: id = msg_send![class!(NSColor), secondaryLabelColor];
+                let hint_font: id = msg_send![class!(NSFont), systemFontOfSize: 11.0f64];
+                let label_color: id = msg_send![class!(NSColor), labelColor];
+                let hint_color: id = msg_send![label_color, colorWithAlphaComponent: 0.82f64];
                 let _: () = msg_send![hint_label, setFont: hint_font];
                 let _: () = msg_send![hint_label, setTextColor: hint_color];
                 let hint_size: NSSize = msg_send![hint_label, fittingSize];
@@ -231,10 +239,17 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
                 let height = 58.;
                 let x = point.x.clamp(bounds.origin.x, bounds.origin.x + bounds.size.width - width);
                 let y = strip_y(point.y, anchor.size.height, height, bounds.origin.y, bounds.size.height);
-                let view: id = msg_send![class!(NSView), alloc];
+                let view: id = msg_send![class!(NSVisualEffectView), alloc];
                 let view: id = msg_send![view, initWithFrame: NSRect::new(NSPoint::new(0.,0.), NSSize::new(width,height))];
+                // A passive panel never becomes key. Keep its menu material active.
+                let _: () = msg_send![view, setMaterial: 5i64];
+                let _: () = msg_send![view, setState: 1i64];
+                let _: () = msg_send![view, setWantsLayer: true];
+                let layer: id = msg_send![view, layer];
+                let _: () = msg_send![layer, setCornerRadius: 12.0f64];
+                let _: () = msg_send![layer, setMasksToBounds: true];
                 let scale = ((width - 16.) / total).min(1.);
-                let mut left = 8.;
+                let mut left = (width - total * scale) / 2.;
                 for ((label, selected), cell_width) in labels.into_iter().zip(widths) {
                     let cell_width = cell_width * scale;
                     if selected {
@@ -245,7 +260,7 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
                         let color: id = msg_send![class!(NSColor), selectedContentBackgroundColor];
                         let cg_color: *const c_void = msg_send![color, CGColor];
                         let _: () = msg_send![layer, setBackgroundColor: cg_color];
-                        let _: () = msg_send![layer, setCornerRadius: 5.0f64];
+                        let _: () = msg_send![layer, setCornerRadius: 7.0f64];
                         let _: () = msg_send![view, addSubview: highlight];
                         let _: () = msg_send![highlight, release];
                     }
@@ -253,15 +268,17 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: Vec<Strin
                     let _: () = msg_send![view, addSubview: label];
                     left += cell_width;
                 }
+                let _: () = msg_send![hint_label, setAlignment: 1i64];
                 let _: () = msg_send![hint_label, setFrame: NSRect::new(NSPoint::new(12.,7.), NSSize::new(width - 24.,14.))];
                 let _: () = msg_send![view, addSubview: hint_label];
                 let _: () = msg_send![panel, setContentView: view];
                 let _: () = msg_send![view, release];
                 let _: () = msg_send![panel, setFrame: NSRect::new(NSPoint::new(x,y),NSSize::new(width,height)) display: true];
-                let _: () = msg_send![panel, orderFrontRegardless];
+                let visible: bool = msg_send![panel, isVisible];
+                if !visible { let _: () = msg_send![panel, orderFrontRegardless]; }
             });
         });
-    });
+    }
 }
 
 fn strip_y(

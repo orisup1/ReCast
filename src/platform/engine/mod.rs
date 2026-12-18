@@ -27,7 +27,7 @@ mod word_buffer;
 
 pub use gesture_detector::{DOUBLE_TAP_WINDOW, TAP_MAX};
 pub use injection::{Injection, Plan};
-pub use platform::{Platform, Selection, MAX_SELECTION_BYTES};
+pub use platform::{Platform, Preview, Selection, MAX_SELECTION_BYTES};
 pub use word_buffer::{reading, AppState, Cycle, LastAction, LastFix, LastSkip, Typed};
 
 /// Everything a listener needs, in one handle: the state, the dictionaries, the

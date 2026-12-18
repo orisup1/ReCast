@@ -51,6 +51,7 @@ pub struct Native {
     callback: Box<Callback>,
     controls: Vec<Control>,
     height: f64,
+    viewport: Option<[f64; 2]>,
 }
 
 unsafe fn string(value: &str) -> id {
@@ -79,6 +80,7 @@ impl Native {
                 callback,
                 controls: Vec::new(),
                 height: 0.0,
+                viewport: None,
             })
         }
     }
@@ -105,20 +107,34 @@ impl Native {
             let height = if scrolling {
                 let root: id = msg_send![self.window, contentView];
                 let bounds: NSRect = msg_send![root, bounds];
-                let _: () = msg_send![self.scroll, setFrame: bounds];
+                // Tao also calls render for ordinary scroll and keyboard events.
+                // Resetting the clip position then interrupts trackpad momentum.
+                let viewport = [bounds.size.width, bounds.size.height];
+                if self.viewport == Some(viewport)
+                    && self.controls.iter().map(|c| &c.element).eq(elements)
+                {
+                    return Ok(());
+                }
+                let resized = self.viewport != Some(viewport);
+                self.viewport = Some(viewport);
+                if resized {
+                    let _: () = msg_send![self.scroll, setFrame: bounds];
+                }
                 let size: NSSize = msg_send![self.scroll, contentSize];
                 let document_height = elements
                     .iter()
                     .map(|e| e.frame[1] + e.frame[3] + 16.0)
                     .fold(height, f64::max);
                 let previous: NSRect = msg_send![self.content, frame];
-                let clip: id = msg_send![self.scroll, contentView];
-                let visible: NSRect = msg_send![clip, bounds];
-                let top = (previous.size.height - visible.origin.y - visible.size.height).max(0.0);
-                let _: () =
-                    msg_send![self.content, setFrameSize: NSSize::new(size.width, document_height)];
-                let _: () = msg_send![clip, scrollToPoint: NSPoint::new(0.0, (document_height - size.height - top).max(0.0))];
-                let _: () = msg_send![self.scroll, reflectScrolledClipView: clip];
+                if resized || previous.size.height != document_height {
+                    let clip: id = msg_send![self.scroll, contentView];
+                    let visible: NSRect = msg_send![clip, bounds];
+                    let top =
+                        (previous.size.height - visible.origin.y - visible.size.height).max(0.0);
+                    let _: () = msg_send![self.content, setFrameSize: NSSize::new(size.width, document_height)];
+                    let _: () = msg_send![clip, scrollToPoint: NSPoint::new(0.0, (document_height - size.height - top).max(0.0))];
+                    let _: () = msg_send![self.scroll, reflectScrolledClipView: clip];
+                }
                 document_height
             } else {
                 height
@@ -134,11 +150,16 @@ impl Native {
                 for element in elements {
                     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
                     let (view, value) = match &element.kind {
-                        Kind::Button | Kind::Check(_) => {
+                        Kind::Button | Kind::Tab(_) | Kind::Check(_) => {
                             let button: id = msg_send![class!(NSButton), alloc];
                             let button: id = msg_send![button, initWithFrame: frame];
-                            let _: () = msg_send![button, setButtonType: if matches!(element.kind, Kind::Check(_)) { 3isize } else { 0isize }];
-                            if matches!(element.kind, Kind::Button) {
+                            let style = match element.kind {
+                                Kind::Check(_) => 3isize,
+                                Kind::Tab(_) => 1isize, // NSPushOnPushOffButton
+                                _ => 0isize,
+                            };
+                            let _: () = msg_send![button, setButtonType: style];
+                            if matches!(element.kind, Kind::Button | Kind::Tab(_)) {
                                 let _: () = msg_send![button, setBezelStyle: 1isize];
                             }
                             (button, button)
@@ -187,7 +208,11 @@ impl Native {
                             (field, field)
                         }
                     };
-                    let font: id = msg_send![class!(NSFont), systemFontOfSize: if matches!(element.kind, Kind::Heading) { 19.0f64 } else { 13.0f64 }];
+                    let font: id = if matches!(element.kind, Kind::Heading) {
+                        msg_send![class!(NSFont), boldSystemFontOfSize: 18.0f64]
+                    } else {
+                        msg_send![class!(NSFont), systemFontOfSize: 13.0f64]
+                    };
                     let _: () = msg_send![value, setFont: font];
                     if matches!(element.kind, Kind::Input | Kind::Choice(..) | Kind::Text) {
                         let label = string(&element.text);
@@ -196,7 +221,7 @@ impl Native {
                     }
                     if matches!(
                         element.kind,
-                        Kind::Button | Kind::Check(_) | Kind::Choice(..)
+                        Kind::Button | Kind::Tab(_) | Kind::Check(_) | Kind::Choice(..)
                     ) {
                         let _: () = msg_send![value, setTag: element.id as isize];
                         let _: () = msg_send![value, setTarget: self.target];
@@ -221,6 +246,7 @@ impl Native {
                         matches!(
                             c.element.kind,
                             Kind::Button
+                                | Kind::Tab(_)
                                 | Kind::Check(_)
                                 | Kind::Choice(..)
                                 | Kind::Input
@@ -251,7 +277,7 @@ impl Native {
                 if !matches!(element.kind, Kind::Input) && control.element.text != element.text {
                     let text = string(&element.text);
                     match element.kind {
-                        Kind::Button | Kind::Check(_) => {
+                        Kind::Button | Kind::Tab(_) | Kind::Check(_) => {
                             let _: () = msg_send![control.value, setTitle: text];
                         }
                         Kind::Choice(..) => (),
@@ -269,7 +295,7 @@ impl Native {
                     let _: () = msg_send![control.value, setBaseWritingDirection: if element.rtl { 1isize } else { 0isize }];
                 }
                 match &element.kind {
-                    Kind::Check(on) => {
+                    Kind::Check(on) | Kind::Tab(on) => {
                         let current: isize = msg_send![control.value, state];
                         let state = if *on { 1isize } else { 0isize };
                         if current != state {
@@ -287,7 +313,7 @@ impl Native {
                 }
                 if matches!(
                     element.kind,
-                    Kind::Button | Kind::Check(_) | Kind::Choice(..) | Kind::Input
+                    Kind::Button | Kind::Tab(_) | Kind::Check(_) | Kind::Choice(..) | Kind::Input
                 ) {
                     let enabled: cocoa::base::BOOL = msg_send![control.value, isEnabled];
                     if (enabled != NO) != element.enabled {
@@ -302,9 +328,14 @@ impl Native {
     }
 
     pub fn actions(&mut self) -> Vec<u16> {
-        crate::types::lock_forgiving(&self.callback.pending)
+        let actions: Vec<_> = crate::types::lock_forgiving(&self.callback.pending)
             .drain(..)
-            .collect()
+            .collect();
+        // Even a rejected action can change a native checkbox or pop-up.
+        if !actions.is_empty() {
+            self.viewport = None;
+        }
+        actions
     }
     pub fn selection(&self, id: u16) -> usize {
         self.controls

@@ -19,6 +19,8 @@ pub enum Kind {
     Label,
     Heading,
     Button,
+    #[cfg(target_os = "macos")]
+    Tab(bool),
     Check(bool),
     Choice(Vec<String>, usize),
     Input,
@@ -34,7 +36,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct Element {
     pub id: u16,
     pub kind: Kind,

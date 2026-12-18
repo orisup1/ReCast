@@ -18,6 +18,44 @@ pub struct Selection {
     pub text: String,
 }
 
+/// A page always includes the original as its last choice.
+#[derive(Debug, PartialEq)]
+pub struct Preview {
+    pub words: Vec<String>,
+    pub selected: usize,
+    pub page: usize,
+    pub pages: usize,
+}
+
+impl Preview {
+    pub(super) fn new(
+        candidates: &[String],
+        original: String,
+        index: usize,
+        resume: usize,
+    ) -> Self {
+        let size = crate::complete::MAX_CANDIDATES;
+        // The original belongs to the page we just traversed. Only the next
+        // tap should move to the next page, including at wraparound.
+        let position = if index < candidates.len() {
+            index
+        } else {
+            resume.checked_sub(1).unwrap_or(candidates.len() - 1)
+        };
+        let page = position / size;
+        let start = page * size;
+        let mut words = candidates[start..(start + size).min(candidates.len())].to_vec();
+        let selected = (index - start).min(words.len());
+        words.push(original);
+        Self {
+            words,
+            selected,
+            page,
+            pages: candidates.len().div_ceil(size),
+        }
+    }
+}
+
 /// Everything the shared state machine needs an OS to answer.
 pub trait Platform: Sized + Send + Sync + 'static {
     /// The key type this platform's capture backend produces —
@@ -100,7 +138,7 @@ pub trait Platform: Sized + Send + Sync + 'static {
     fn preview_alternatives() -> bool {
         Self::PREVIEW_ALTERNATIVES
     }
-    fn show_preview(_engine: Arc<Engine<Self>>, _generation: u64, _choices: Vec<String>) {}
+    fn show_preview(_engine: Arc<Engine<Self>>, _generation: u64, _choices: Preview) {}
     fn hide_preview() {}
 
     // ── the keys the state machine names ────────────────────────────────────

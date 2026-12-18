@@ -1,5 +1,6 @@
 //! Modeless settings pages. All changes use the same validated, atomic saves as the tray.
 
+use std::sync::{mpsc, Arc};
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 
 use super::desktop::{Element as E, Kind as K, Window as Form};
@@ -17,7 +18,12 @@ pub struct Window {
     applications: Vec<(String, String)>,
     selected_app: usize,
     message: String,
+    example: usize,
+    keyboard: usize,
     preview: String,
+    preview_config: Option<Arc<Config>>,
+    pending: Option<mpsc::Receiver<String>>,
+    proxy: EventLoopProxy<()>,
 }
 
 fn choice(
@@ -54,9 +60,9 @@ impl Window {
     ) -> Result<Self, String> {
         let form = Form::new(
             target,
-            proxy,
+            proxy.clone(),
             "ReCast Settings",
-            [720.0, 570.0],
+            [740.0, 620.0],
             [660.0, 460.0],
         )?;
         let mut window = Self {
@@ -65,7 +71,12 @@ impl Window {
             applications: Vec::new(),
             selected_app: 0,
             message: "Changes save and apply immediately.".into(),
-            preview: "Choose an example to see what your current settings would do.".into(),
+            example: 0,
+            keyboard: 0,
+            preview: String::new(),
+            preview_config: None,
+            pending: None,
+            proxy,
         };
         window.refresh_apps(control, application);
         window.render(control)?;
@@ -113,6 +124,7 @@ impl Window {
             let result = match action {
                 10..=13 => {
                     self.page = (action - 10) as usize;
+                    self.preview_config = None;
                     self.message = "Changes save and apply immediately.".into();
                     if self.page == 2 {
                         self.refresh_apps(control, application);
@@ -141,26 +153,17 @@ impl Window {
                         Err("Could not change Start at login. Your previous setting is still shown.".into())
                     }
                 }
-                107 => {
-                    let layout = if self.form.selection(109) == 0 {
-                        crate::types::Language::English
-                    } else {
-                        crate::types::Language::Hebrew
-                    };
-                    self.preview = match crate::explain::preview(
-                        crate::explain::EXAMPLES
-                            .get(self.form.selection(108))
-                            .copied()
-                            .unwrap_or("recieve"),
-                        layout,
-                        None,
-                    ) {
-                        Ok((word, reason, _)) => {
-                            format!("Result: \u{2068}{word}\u{2069}\n{reason}")
-                        }
-                        Err(error) => error,
-                    };
-                    break;
+                108 => {
+                    self.example = self.form.selection(108);
+                    self.keyboard = usize::from(crate::explain::EXAMPLES.get(self.example)
+                        .is_some_and(|word| word.chars().any(|c| ('א'..='ת').contains(&c))));
+                    self.preview_config = None;
+                    continue;
+                }
+                109 => {
+                    self.keyboard = self.form.selection(109);
+                    self.preview_config = None;
+                    continue;
                 }
                 105 => {
                     commands.push(Action::OpenConfig);
@@ -228,32 +231,80 @@ impl Window {
         Ok(commands)
     }
 
+    // The keyboard listener shares the UI thread on macOS. Keep dictionary
+    // searches off it. Dropping the old receiver discards late results.
+    fn refresh_preview(&mut self, config: &Arc<Config>) {
+        if !self
+            .preview_config
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, config))
+        {
+            self.preview_config = Some(Arc::clone(config));
+            let word = crate::explain::EXAMPLES
+                .get(self.example)
+                .copied()
+                .unwrap_or("recieve");
+            let layout = if self.keyboard == 0 {
+                crate::types::Language::English
+            } else {
+                crate::types::Language::Hebrew
+            };
+            let proxy = self.proxy.clone();
+            let (send, receive) = mpsc::channel();
+            self.pending = Some(receive);
+            self.preview = "Checking example…".into();
+            std::thread::spawn(move || {
+                let result = match crate::explain::preview(word, layout, None) {
+                    Ok((after, reason, _)) if after == word => {
+                        format!("Unchanged · \u{2068}{word}\u{2069}\n{reason}")
+                    }
+                    Ok((after, reason, _)) => {
+                        format!("\u{2068}{word}\u{2069} becomes \u{2068}{after}\u{2069}\n{reason}")
+                    }
+                    Err(error) => error,
+                };
+                if send.send(result).is_ok() {
+                    let _ = proxy.send_event(());
+                }
+            });
+        }
+        if let Some(receive) = &self.pending {
+            match receive.try_recv() {
+                Ok(result) => self.preview = result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.preview = "Preview unavailable.".into()
+                }
+            }
+            self.pending = None;
+        }
+    }
+
     fn render(&mut self, control: &AppControl) -> Result<(), String> {
         let [width, _] = self.form.size();
-        let height = if self.page == 0 { 840.0 } else { 670.0 };
+        let column = (width - 72.0) / 2.0;
+        let right = column + 48.0;
         let content = width - 48.0;
         let config = Config::global();
-        let mut scene = vec![E::new(
-            1,
-            K::Heading,
-            "Settings",
-            [24.0, 20.0, content, 30.0],
-        )];
+        let mut scene = vec![E::new(1, K::Heading, "Settings", [24.0, 18.0, 120.0, 30.0])];
         for (index, title) in ["General", "Shortcuts", "Applications", "Word rules"]
             .iter()
             .enumerate()
         {
             scene.push(E::new(
                 10 + index as u16,
+                #[cfg(target_os = "macos")]
+                K::Tab(self.page == index),
+                #[cfg(target_os = "windows")]
                 K::Button,
-                if self.page == index {
-                    format!("{title} (selected)")
+                if cfg!(target_os = "windows") && self.page == index {
+                    format!("✓ {title}")
                 } else {
                     title.to_string()
                 },
                 [
                     24.0 + index as f64 * content / 4.0,
-                    70.0,
+                    58.0,
                     content / 4.0 - 8.0,
                     34.0,
                 ],
@@ -261,30 +312,31 @@ impl Window {
         }
         match self.page {
             0 => {
+                self.refresh_preview(&config);
                 scene.extend([
                     E::new(
                         100,
                         K::Check(control.is_switched_on()),
                         "Enable correction",
-                        [24.0, 138.0, content, 30.0],
+                        [24.0, 108.0, column, 30.0],
                     ),
                     E::new(
                         101,
                         K::Check(config.spell_enabled),
-                        "Correct English and Hebrew spelling",
-                        [24.0, 180.0, content, 30.0],
+                        "Correct spelling in English and Hebrew",
+                        [24.0, 144.0, column, 30.0],
                     ),
                     E::new(
                         102,
                         K::Check(config.complete_enabled),
                         "Word completion and abbreviations",
-                        [24.0, 222.0, content, 30.0],
+                        [right, 144.0, column, 30.0],
                     ),
                     E::new(
                         3,
                         K::Label,
                         "Language preference",
-                        [24.0, 264.0, content, 24.0],
+                        [24.0, 198.0, column, 24.0],
                     ),
                     E::new(
                         106,
@@ -299,39 +351,39 @@ impl Window {
                                 .unwrap_or(0),
                         ),
                         "Language preference",
-                        [24.0, 292.0, content, 32.0],
+                        [24.0, 222.0, column, 32.0],
                     ),
                     E::new(
                         5,
                         K::Label,
                         "Spelling sensitivity",
-                        [24.0, 338.0, content, 24.0],
+                        [right, 198.0, column, 24.0],
                     ),
                     E::new(
                         103,
                         K::Choice(
                             vec![
                                 "No automatic spelling edits".into(),
-                                "Conservative — common typos only".into(),
-                                "Balanced — everyday spelling mistakes".into(),
-                                "Flexible — more complex typos".into(),
+                                "Conservative".into(),
+                                "Balanced".into(),
+                                "Flexible".into(),
                             ],
                             config.spell_max_dist.min(3) as usize,
                         ),
                         "Spelling sensitivity",
-                        [24.0, 366.0, content, 32.0],
+                        [right, 222.0, column, 32.0],
                     ),
                     E::new(
                         105,
                         K::Button,
                         "Advanced settings…",
-                        [24.0, 454.0, 190.0, 32.0],
+                        [24.0, 550.0, 190.0, 32.0],
                     ),
                     E::new(
                         4,
                         K::Label,
                         "Config file edits require restarting ReCast.",
-                        [236.0, 454.0, content - 212.0, 32.0],
+                        [236.0, 556.0, content - 212.0, 32.0],
                     ),
                 ]);
                 if let Some(enabled) = crate::prefs::autostart_enabled() {
@@ -339,7 +391,7 @@ impl Window {
                         104,
                         K::Check(enabled),
                         "Start at login",
-                        [24.0, 410.0, content, 30.0],
+                        [right, 108.0, column, 30.0],
                     ));
                 }
             }
@@ -418,16 +470,25 @@ impl Window {
             }
         }
         if self.page == 0 {
+            let sensitivity = match (config.spell_enabled, config.spell_max_dist) {
+                (false, _) | (_, 0) => {
+                    "Automatic spelling corrections are off. You can still request suggestions."
+                }
+                (_, 1) => "Conservative fixes common typos with a single edit.",
+                (_, 2) => {
+                    "Balanced fixes everyday spelling mistakes. Short words have stricter limits."
+                }
+                _ => "Flexible catches more complex mistakes and may change unfamiliar words.",
+            };
             scene.extend([
-                E::new(30, K::Label, "Flexible may change unfamiliar words. Short words keep stricter limits. Turn spelling on to apply automatic spelling fixes.", [24.0, 502.0, content, 52.0]),
-                E::new(31, K::Label, "Preview an example (current settings; no typing or learning)", [24.0, 548.0, content, 24.0]),
-                E::new(110, K::Label, "Example word", [24.0, 578.0, content - 290.0, 24.0]),
-                E::new(108, K::Choice(crate::explain::EXAMPLES.iter().map(|s| s.to_string()).collect(), self.form.selection(108)), "Example word", [24.0, 602.0, content - 290.0, 34.0]),
-                E::new(111, K::Label, "Keyboard layout", [width - 300.0, 578.0, 160.0, 24.0]),
-                E::new(109, K::Choice(vec!["English keyboard".into(), "Hebrew keyboard".into()], self.form.selection(109)), "Preview keyboard layout", [width - 300.0, 602.0, 160.0, 34.0]),
-                E::new(107, K::Button, "Preview", [width - 124.0, 602.0, 100.0, 34.0]),
-                E::new(32, K::Text, &self.preview, [24.0, 650.0, content, 86.0]),
-                E::new(33, K::Label, "Preview excludes prior words and application restrictions. Choose Preview again after changing settings.", [24.0, 744.0, content, 40.0]),
+                E::new(30, K::Label, sensitivity, [24.0, 264.0, content, 40.0]),
+                E::new(31, K::Heading, "Live preview", [24.0, 310.0, content, 28.0]),
+                E::new(110, K::Label, "Example word", [24.0, 350.0, column, 22.0]),
+                E::new(108, K::Choice(crate::explain::EXAMPLES.iter().map(|s| s.to_string()).collect(), self.example), "Example word", [24.0, 374.0, column, 32.0]),
+                E::new(111, K::Label, "Keyboard layout", [right, 350.0, column, 22.0]),
+                E::new(109, K::Choice(vec!["English".into(), "Hebrew".into()], self.keyboard), "Preview keyboard layout", [right, 374.0, column, 32.0]),
+                E::new(32, K::Text, &self.preview, [24.0, 416.0, content, 68.0]),
+                E::new(33, K::Label, "Examples use your correction settings without app rules, prior words or learning.", [24.0, 494.0, content, 42.0]),
             ]);
         } else if self.page == 1 {
             scene.push(E::new(
@@ -451,7 +512,7 @@ impl Window {
             90,
             K::Label,
             &self.message,
-            [24.0, height - 48.0, content, 40.0],
+            [150.0, 22.0, width - 174.0, 36.0],
         ));
         self.form.render_scrolling(scene)
     }
