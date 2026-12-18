@@ -95,7 +95,309 @@ pub(crate) struct Context {
     model: Model,
     likelihoods: HashMap<&'static str, Likelihood>,
     backoff: f64,
+    // Index into words, recomputed after every change to the deque.
+    repeated: Repetition,
+    continuations: Continuations,
     phrase_priors: HashMap<&'static str, f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Repetition {
+    None,
+    Unique(usize),
+    Conflicting,
+}
+
+/// Find a previous occurrence of the last two or three words with a
+/// consistent continuation. Prefer the longest match. Conflicting examples
+/// at that length rule out guessing from a shorter, less specific match.
+fn repeated_continuation(words: &VecDeque<String>) -> Repetition {
+    let end = words.len();
+    if end < 5 {
+        return Repetition::None;
+    }
+    let english = words[end - 1].is_ascii();
+    let start = end
+        - words
+            .iter()
+            .rev()
+            .take_while(|w| w.is_ascii() == english)
+            .count();
+    for length in (2..ORDER).rev() {
+        let suffix = end - length;
+        let mut found: Option<usize> = None;
+        for next in start + length..suffix {
+            if words[next - 1] != words[end - 1]
+                || !(0..length - 1).all(|i| words[next - length + i] == words[suffix + i])
+            {
+                continue;
+            }
+            if found.is_some_and(|old| words[old] != words[next]) {
+                return Repetition::Conflicting;
+            }
+            found = Some(next);
+        }
+        if let Some(index) = found {
+            return Repetition::Unique(index);
+        }
+    }
+    Repetition::None
+}
+
+// Only fold forms of supported verbs. Blind suffix stripping can turn a
+// noun into an unrelated command. Keep the visible words intact for n-grams.
+fn request_verb(word: &str) -> &str {
+    match word {
+        "sent" | "sends" | "sending" => "send",
+        "shared" | "shares" | "sharing" => "share",
+        "forwarded" | "forwards" | "forwarding" => "forward",
+        "clicked" | "clicks" | "clicking" => "click",
+        "followed" | "follows" | "following" => "follow",
+        "attached" | "attaches" | "attaching" => "attach",
+        "uploaded" | "uploads" | "uploading" => "upload",
+        "downloaded" | "downloads" | "downloading" => "download",
+        "opened" | "opens" | "opening" => "open",
+        "saved" | "saves" | "saving" => "save",
+        "closed" | "closes" | "closing" => "close",
+        "gave" | "given" | "gives" | "giving" => "give",
+        "made" | "makes" | "making" => "make",
+        "took" | "taken" | "takes" | "taking" => "take",
+        "booked" | "booking" => "book",
+        "scheduled" | "scheduling" => "schedule",
+        "joined" | "joining" => "join",
+        "started" | "starting" => "start",
+        "played" | "playing" => "play",
+        "reads" | "reading" => "read",
+        "wrote" | "written" | "writes" | "writing" => "write",
+        "checked" | "checks" | "checking" => "check",
+        "שלחי" | "שלחו" | "שלחת" | "שלחתי" | "שלחנו" | "שלחה" | "שלחתם" | "שלחתן" | "שולח"
+        | "שולחת" | "שולחים" | "שולחות" | "אשלח" | "נשלח" | "תשלח" | "תשלחי" | "תשלחו" | "ישלח"
+        | "ישלחו" | "לשלוח" => "שלח",
+        "קבעתי" | "קבענו" | "קבעת" | "תקבע" | "תקבעי" | "אקבע" => {
+            "לקבוע"
+        }
+        _ => word,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum Determiner {
+    #[default]
+    Any,
+    Singular,
+    Plural,
+    Definite,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Continuations {
+    targets: &'static [&'static str],
+    determiner: Determiner,
+}
+
+impl Continuations {
+    fn supports(self, word: &str) -> bool {
+        if self.targets.is_empty() {
+            return false;
+        }
+        // Score only forms already admitted by the spelling search. Do not
+        // generate or change the number of a candidate.
+        if matches!(self.determiner, Determiner::Any) && self.targets.contains(&word) {
+            return true;
+        }
+        let word = if matches!(self.determiner, Determiner::Definite) {
+            let Some(noun) = word.strip_prefix('ה') else {
+                return false;
+            };
+            noun
+        } else if matches!(self.determiner, Determiner::Any) {
+            word.strip_prefix('ה').unwrap_or(word)
+        } else {
+            word
+        };
+        let singular = match word {
+            "addresses" => "address",
+            "קישורים" => "קישור",
+            "הודעות" => "הודעה",
+            "תמונות" => "תמונה",
+            "כתובות" => "כתובת",
+            "מספרים" => "מספר",
+            "קבצים" => "קובץ",
+            "פגישות" => "פגישה",
+            "שיחות" => "שיחה",
+            "תורים" => "תור",
+            "links" | "files" | "emails" | "messages" | "photos" | "documents" | "windows"
+            | "tabs" | "tickets" | "meetings" | "calls" | "fields" | "forms" | "books"
+            | "games" | "cards" | "rooms" | "flights" => &word[..word.len() - 1],
+            _ => word,
+        };
+        let plural = singular != word || word == "details";
+        match self.determiner {
+            Determiner::Singular if plural => false,
+            Determiner::Plural if !plural => false,
+            _ => self.targets.contains(&singular),
+        }
+    }
+}
+
+/// Conversational cues complement the news corpus. Match only a contiguous
+/// suffix, including the recipient and article in requests like "send me the".
+/// These are possible next words, never replacements for a particular typo.
+fn conversational_targets(words: &VecDeque<String>) -> Continuations {
+    let Some(previous) = words.back() else {
+        return Continuations::default();
+    };
+    let mut recent = words
+        .iter()
+        .rev()
+        .take_while(|word| word.is_ascii() == previous.is_ascii())
+        .map(String::as_str);
+    let mut request = recent.clone().peekable();
+    let last = recent.next().unwrap_or_default();
+    let middle = recent.next().unwrap_or_default();
+    let first = recent.next().unwrap_or_default();
+    let exact: &[&str] = match (first, middle, last) {
+        (_, "let", "me" | "us") => &["know", "check", "see"],
+        (_, "get", "in") => &["touch"],
+        (_, "on", "my" | "your" | "our") => &["way"],
+        (_, "talk", "to") => &["you"],
+        (_, "see", "you") => &["soon", "tomorrow", "later", "tonight"],
+        (_, "looking", "forward") => &["to"],
+        (_, "as", "soon") => &["as"],
+        ("end" | "rest", "of", "the") => &["day", "week", "month", "year"],
+        (_, "תודה", "על") => &["העזרה", "העדכון", "התשובה"],
+        (_, "מה", "אתה") => &["אומר", "רוצה"],
+        (_, "מה", "את") => &["אומרת", "רוצה"],
+        (_, "מה", "אתם") => &["אומרים", "רוצים"],
+        (_, "אני", "בדרך") => &["הביתה", "אליך", "אלייך"],
+        (_, _, "video") => &["call", "game", "chat"],
+        (_, _, "credit" | "debit" | "gift") => &["card"],
+        (_, _, "phone") => &["number", "call"],
+        (_, _, "coffee") => &["break", "shop"],
+        (_, _, "due" | "birth") => &["date"],
+        (_, _, "pull") => &["request"],
+        (_, _, "error") => &["message", "code"],
+        (_, _, "שיחת") => &["טלפון", "וידאו"],
+        (_, _, "כרטיס") => &["אשראי", "טיסה"],
+        (_, _, "תחנת") => &["רכבת", "אוטובוס"],
+        (_, _, "כתובת") => &["מייל", "דואר"],
+        (_, _, "ארוחת") => &["בוקר", "צהריים", "ערב"],
+        (_, _, "שדה") => &["תעופה"],
+        (_, _, "מחר") => &["בבוקר", "בערב", "בצהריים"],
+        (_, _, "שיהיה") => &["בהצלחה", "יום", "שבוע"],
+        ("fill" | "filled" | "filling", "in", "the" | "this" | "that") => {
+            return Continuations {
+                targets: &["field", "form"],
+                determiner: if last == "the" {
+                    Determiner::Any
+                } else {
+                    Determiner::Singular
+                },
+            };
+        }
+        (_, _, "required" | "empty" | "input" | "soccer" | "football") => &["field"],
+        _ => &[],
+    };
+    if !exact.is_empty() {
+        return Continuations {
+            targets: exact,
+            ..Default::default()
+        };
+    }
+    // Parse from the object backwards. Consume at most one modifier,
+    // one determiner and one recipient, in that order. Never skip an
+    // arbitrary intervening word or a negation.
+    let modifier = request.next_if(|word| {
+        matches!(
+            *word,
+            "latest"
+                | "new"
+                | "updated"
+                | "original"
+                | "correct"
+                | "direct"
+                | "final"
+                | "missing"
+                | "previous"
+        )
+    });
+    // In "checked her mail" her is possessive. In "sent her the link"
+    // the article is consumed first, leaving her as the recipient.
+    let determiner = request.next_if(|word| {
+        matches!(
+            *word,
+            "a" | "an"
+                | "the"
+                | "my"
+                | "his"
+                | "her"
+                | "your"
+                | "our"
+                | "their"
+                | "this"
+                | "that"
+                | "these"
+                | "those"
+                | "both"
+                | "some"
+                | "את"
+        )
+    });
+    if modifier.is_some() && determiner.is_none() {
+        return Continuations::default();
+    }
+    let indirect = request
+        .next_if(|word| {
+            matches!(
+                *word,
+                "me" | "you"
+                    | "us"
+                    | "him"
+                    | "her"
+                    | "them"
+                    | "לי"
+                    | "לך"
+                    | "לנו"
+                    | "לו"
+                    | "לה"
+                    | "לכם"
+                    | "לכן"
+                    | "להם"
+                    | "להן"
+            )
+        })
+        .is_some();
+    let anchor = request_verb(request.next().unwrap_or_default());
+    let targets: &[&str] = match anchor {
+        "share" | "נקבע" if indirect => &[],
+        "send" | "share" | "forward" => &[
+            "link", "file", "email", "message", "photo", "details", "address",
+        ],
+        "fill" | "filled" | "filling" if !indirect => &["field", "form"],
+        "click" | "follow" if !indirect => &["link"],
+        "attach" | "upload" | "download" if !indirect => &["file", "photo", "document"],
+        "open" | "save" | "close" if !indirect => &["file", "window", "document", "tab"],
+        "give" => &["call", "minute", "chance"],
+        "make" if !indirect => &["call", "payment", "decision", "change"],
+        "take" if !indirect => &["look", "break", "photo", "care"],
+        "book" => &["flight", "room", "table", "ticket"],
+        "schedule" | "join" | "start" if !indirect => &["meeting", "call"],
+        "play" if !indirect => &["game", "music", "video"],
+        "read" | "write" => &["book", "email", "message", "code"],
+        "check" if !indirect => &["mail", "email", "inbox", "calendar"],
+        "שלח" => &["קישור", "הודעה", "תמונה", "כתובת", "מספר", "קובץ"],
+        "לקבוע" | "נקבע" => &["פגישה", "שיחה", "תור"],
+        _ => &[],
+    };
+    Continuations {
+        targets,
+        determiner: match determiner {
+            Some("a" | "an" | "this" | "that") => Determiner::Singular,
+            Some("both" | "those" | "these") => Determiner::Plural,
+            Some("את") => Determiner::Definite,
+            _ => Determiner::Any,
+        },
+    }
 }
 
 impl Default for Context {
@@ -107,6 +409,8 @@ impl Default for Context {
             model: Model::bundled(),
             likelihoods: HashMap::new(),
             backoff: 1.0,
+            repeated: Repetition::None,
+            continuations: Continuations::default(),
             phrase_priors: HashMap::new(),
         }
     }
@@ -119,6 +423,8 @@ impl Context {
 
     pub(crate) fn clear(&mut self) {
         self.words.clear();
+        self.repeated = Repetition::None;
+        self.continuations = Continuations::default();
         self.suffixes.clear();
         self.total = 0;
         self.likelihoods.clear();
@@ -161,6 +467,8 @@ impl Context {
                 }
             }
         }
+        self.repeated = repeated_continuation(&self.words);
+        self.continuations = conversational_targets(&self.words);
         self.prepare_phrase_priors();
         self.prepare_factors();
     }
@@ -191,6 +499,64 @@ impl Context {
                 self.phrase_priors.clear();
                 return;
             }
+        }
+    }
+
+    pub(crate) fn has_continuations(&self) -> bool {
+        !self.continuations.targets.is_empty()
+    }
+
+    pub(crate) fn supports_continuation(&self, word: &str) -> bool {
+        self.continuations.supports(word)
+    }
+
+    /// Prefer an eligible continuation or a nearby content word when the
+    /// measured model is neutral. Never multiply correlated evidence.
+    pub(crate) fn refine(&self, word: &str, weight: f64) -> f64 {
+        if self.continuations.supports(word) {
+            return weight.max(2.0);
+        }
+        self.refine_repetition(word, weight)
+    }
+
+    pub(crate) fn refine_repetition(&self, word: &str, weight: f64) -> f64 {
+        if weight != 1.0 || self.words.len() < 2 || word.chars().take(4).count() < 4 {
+            return weight;
+        }
+        // A repeated phrase is more specific than a recent mention.
+        // Don't boost competing words merely because both appeared nearby.
+        match self.repeated {
+            Repetition::Conflicting => return weight,
+            Repetition::Unique(next) if self.words[next] != word => return weight,
+            _ => {}
+        }
+        // An immediate repetition is often a restart. Stop at a language
+        // boundary and don't treat common function words as topic evidence.
+        let distance = self
+            .words
+            .iter()
+            .rev()
+            .take_while(|earlier| earlier.is_ascii() == word.is_ascii())
+            .position(|earlier| earlier == word);
+        let Some(distance @ 1..) = distance else {
+            return weight;
+        };
+        let freq = if word.is_ascii() {
+            crate::dictionary::en_freq()
+        } else {
+            crate::dictionary::he_freq()
+        };
+        if freq.rank(word).is_none_or(|rank| rank <= 250) {
+            return weight;
+        }
+        if matches!(self.repeated, Repetition::Unique(_)) {
+            return 1.5;
+        }
+        // At most five cost points, falling to two at the memory boundary.
+        if distance <= 6 {
+            1.28
+        } else {
+            1.10
         }
     }
 
@@ -348,6 +714,52 @@ mod tests {
     use super::*;
 
     const MODEL: &str = "at\t100\t1000\nat the\t100\t100\nat the bank\t12\t100\nband\t20\t1000\nbank\t20\t1000\njoined\t100\t1000\njoined the\t100\t100\njoined the band\t12\t100\nthe\t100\t1000\nthe band\t12\t100\nthe bank\t12\t100\n";
+
+    #[test]
+    fn repeated_phrases_use_longest_consistent_same_language_match() {
+        let recall = |text: &str| {
+            let words = text.split_whitespace().map(String::from).collect();
+            repeated_continuation(&words)
+        };
+        assert_eq!(
+            recall("we need a link they need a file we need a"),
+            Repetition::Unique(3)
+        );
+        assert_eq!(
+            recall("need a link need a file need a"),
+            Repetition::Conflicting
+        );
+        assert_eq!(recall("need a link שלום need a"), Repetition::None);
+        assert_eq!(recall("one two one two"), Repetition::None);
+        let mut c = Context::default();
+        for word in "we need a link and we need a".split_whitespace() {
+            c.observe(word.into());
+        }
+        assert!(c.refine("link", 1.0) > 1.4);
+        for _ in 0..MEMORY {
+            c.observe("unused".into());
+        }
+        assert_eq!(c.refine("link", 1.0), 1.0);
+        c.clear();
+        assert_eq!(c.repeated, Repetition::None);
+    }
+
+    #[test]
+    fn request_agreement_respects_number_and_hebrew_definite_objects() {
+        let supports = |text: &str, target: &str| {
+            let words = text.split_whitespace().map(String::from).collect();
+            conversational_targets(&words).supports(target)
+        };
+        assert!(supports("sent us those", "files"));
+        assert!(!supports("sent us those", "file"));
+        assert!(!supports("send a new", "links"));
+        assert!(supports("שלחתי לך את", "הקבצים"));
+        assert!(supports("שלחו לי את", "ההודעה"));
+        assert!(!supports("שלחו לי את", "הודעה"));
+        assert!(supports("שלחו לי", "הודעה"));
+        assert!(!supports("sent me the wrong", "link"));
+        assert!(!supports("sent me the", "line"));
+    }
 
     #[test]
     fn longer_context_distinguishes_the_same_prefix_and_previous_word() {

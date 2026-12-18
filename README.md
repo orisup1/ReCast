@@ -781,8 +781,24 @@ offers also use 560 additional English pairs from `src/intent_counts.tsv`, with
 the same evidence thresholds and raw dictionary/top-20,000 frequency trust.
 For example, `for` after `task` ranks `force` ahead of `forget`. Eligible weights
 are prepared at build time and cached for the previous finished word; overlapping
-phrase sources use their maximum weight. Automatic rewriting keeps its existing
-phrase evidence policy. Personalization additionally boosts pairs retained at least
+phrase sources use their maximum weight.
+
+Automatic spelling and explicit suggestions also recognize common English and
+Hebrew requests. For example, `send me the lnik` can become `send me the link`
+and `שלחתי לך קישיר` can become `שלחתי לך קישור`. For supported requests,
+ReCast considers verb forms, recipients, modifiers and singular or plural
+wording. The same typo `fiels` can resolve to `files` after `send me those`
+or `field` after `fill in this`. These cues rank eligible words without
+relaxing short-word or layout safeguards.
+
+When the statistical model is neutral, a nearby word in the same language
+can break a close tie. Repeating a two- or three-word phrase favors its
+previous continuation over a more recent mention. If the longest matching
+examples disagree, ReCast skips this history bonus. The bonus excludes the
+250 most frequent words in each language and ignores immediate repetition.
+It uses the existing in-memory history. No additional text is saved.
+
+Personalization additionally boosts pairs retained at least
 twice in the current typing context; these pair counts remain in memory. Focus changes, cursor
 moves, deletion, undo, and Enter clear phrase context; punctuation ends the
 previous-word link. Disabling personalization discards learned pair counts while
@@ -814,7 +830,10 @@ longer prefix completions do not.
 
 Same-layout automatic English spelling applies context to every eligible candidate
 before deciding, allowing sentence evidence to reconsider a previously confident guess.
-Context adjusts each candidate's cost by at most eight units in either direction.
+Ordinary context adjusts cost by at most eight units in either direction.
+A recognized English or Hebrew continuation gets a 32-point discount instead.
+For example, after `we booked a`, `fliht` favors `flight` over `flint`.
+Typing `flint` itself leaves the word intact.
 The winner must still lead both keeping the original and the next candidate by
 at least four units. Context never widens edit-distance or frequency limits.
 Word protection, ALL CAPS, ignored words, and undo exceptions still apply. This
@@ -835,8 +854,8 @@ minimum stem length. For example, `אינטררנטט` becomes `אינטרנט` 
 becomes `מערכות`. Conservative spelling keeps one-edit search; explicit correction
 requests can offer these long-stem repairs regardless of automatic settings.
 Automatic Hebrew corrections require at least four letters and a 20-point lead
-over both the next candidate and keeping the original; phrase context contributes
-at most eight points to candidate ranking. Neighboring physical keys and repeated
+over both the next candidate and keeping the original. Hebrew uses the same
+context limits as English. Neighboring physical keys and repeated
 letters receive lower costs. A stray key after an otherwise exact word of at
 least four letters also receives a lower one-edit cost. These cheap repairs use
 the configured spelling rank ceiling; speculative single edits retain a ceiling
@@ -1118,6 +1137,15 @@ selection undo, and mixed-language text, are documented in
 simulate physical keyboard capture.
 
 ### Offline correction calibration
+
+Run `cargo test --release --bin recast continuation_report -- --ignored --nocapture`
+to compare phrase discounts on single omissions and adjacent transpositions.
+The report separates expected continuations from other plausible endings and
+checks intact words in both groups. The 32-point setting corrected 222 of 340
+simulated slips in expected continuations, up from 204 at eight points. Wrong
+replacements fell from 22 to 17. Increasing to 36 gave no further improvement.
+At 40, four additional slips were fixed. We chose 32 to limit how far a phrase
+can override typing evidence. These results measure the tuning set only.
 
 Run `make calibrate > /tmp/recast-calibration.txt` to replay the bundled synthetic
 corpora through the automatic correction pipeline. This is an ignored Rust test,

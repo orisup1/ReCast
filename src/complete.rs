@@ -145,22 +145,48 @@ impl PhraseContext {
         (self.previous_word_boost(word) * self.history.factor(word)).clamp(0.25, 16.0)
     }
 
+    // A conversational cue can settle a close score but cannot waive the
+    // short-token protection or establish the language of a layout switch.
+    pub(crate) fn spelling_weight(&self, word: &str) -> f64 {
+        self.history.refine(word, self.boost(word))
+    }
+
     /// Explicit offers can use all eligible measured bigrams. Overlapping
     /// one-word evidence is combined once before applying longer history.
     pub(crate) fn offer_boost(&self, word: &str) -> f64 {
-        (self
+        let weight = (self
             .previous_word_boost(word)
             .max(self.history.phrase_prior(word))
             * self.history.factor(word))
-        .clamp(0.25, 16.0)
+        .clamp(0.25, 16.0);
+        self.history.refine(word, weight)
+    }
+
+    // Search must allow the same discount used when scoring, including in
+    // calibration runs. Keep the ordinary pruning bound outside known phrases.
+    pub(crate) fn max_context_discount(&self) -> f32 {
+        if self.history.has_continuations() {
+            crate::intent::threshold("continuation", CONTINUATION_DISCOUNT)
+        } else {
+            CONTEXT_LIMIT
+        }
     }
 
     /// Bounded context cost shared by both automatic spelling models. Context
     /// may oppose a confident guess as well as support an ambiguous one.
     pub(crate) fn automatic_discount(&self, word: &str) -> f32 {
-        (20.0 * self.boost(word).ln() as f32).clamp(-8.0, 8.0)
+        if self.history.supports_continuation(word) {
+            return self.max_context_discount();
+        }
+        let weight = self.history.refine_repetition(word, self.boost(word));
+        (20.0 * weight.ln() as f32).clamp(-CONTEXT_LIMIT, CONTEXT_LIMIT)
     }
 }
+
+const CONTEXT_LIMIT: f32 = 8.0;
+// A recognized continuation replaces ordinary evidence, never stacks with it.
+// See continuation_report for the omission and transposition sweep.
+pub(crate) const CONTINUATION_DISCOUNT: f32 = 32.0;
 
 /// Curated and measured public phrase priors require no personal word pairs.
 fn phrase_boost(previous: &str, word: &str) -> f64 {

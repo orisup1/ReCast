@@ -195,6 +195,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn conversation_resolves_close_spellings_only_in_matching_context() {
+        for (layout, context, typo, expected) in [
+            (Language::English, "please send me the", "lnik", "link"),
+            (Language::English, "sent me the latest", "lnik", "link"),
+            (Language::English, "sending you a direct", "lnik", "link"),
+            (Language::Hebrew, "שלחתי לך", "קישיר", "קישור"),
+            (Language::Hebrew, "קבענו", "פוישה", "פגישה"),
+            (Language::English, "check your", "mial", "mail"),
+            (Language::English, "she checked her", "mial", "mail"),
+            (Language::English, "he checked his", "mial", "mail"),
+            (Language::English, "sent her the", "lnik", "link"),
+            (Language::English, "credit", "caed", "card"),
+            (Language::Hebrew, "שלח לי", "קישיר", "קישור"),
+            (Language::Hebrew, "תחנת", "רבכת", "רכבת"),
+            (Language::Hebrew, "תודה על", "הזערה", "העזרה"),
+        ] {
+            assert_eq!(preview(typo, layout, None).unwrap().0, typo);
+            assert_eq!(
+                preview(typo, layout, Some(context)).unwrap().0,
+                expected,
+                "{context} {typo}"
+            );
+        }
+        for (context, word) in [
+            ("send. me the", "lnik"),
+            ("send לי", "lnik"),
+            ("send me a different", "lnik"),
+            ("credit the", "caed"),
+            ("send me the", "LNIK"),
+            ("send me the", "line"),
+        ] {
+            assert_eq!(
+                preview(word, Language::English, Some(context)).unwrap().0,
+                word
+            );
+        }
+    }
+
+    #[test]
+    fn phrase_evidence_can_overrule_a_cheaper_edit_or_stop_a_bad_guess() {
+        for (layout, context, typed, expected) in [
+            (Language::English, "we booked a", "fliht", "flight"),
+            (Language::English, "we booked a", "tickt", "ticket"),
+            (Language::English, "we booked a", "flint", "flint"),
+            (Language::English, "we booked a", "tick", "tick"),
+            (Language::Hebrew, "שלחתי לך", "קשיור", "קשיור"),
+        ] {
+            assert_eq!(
+                preview(typed, layout, Some(context)).unwrap().0,
+                expected,
+                "{context} {typed}"
+            );
+        }
+        let isolated = preview("fliht", Language::English, None).unwrap().0;
+        assert_ne!(isolated, "flight");
+        assert_eq!(
+            preview("fliht", Language::English, Some("we booked a."))
+                .unwrap()
+                .0,
+            isolated
+        );
+    }
+
+    #[test]
+    fn same_typo_can_mean_different_things_in_different_requests() {
+        for (context, expected) in [
+            ("send me the", "files"),
+            ("upload both", "files"),
+            ("fill in this", "field"),
+            ("we walked across the soccer", "field"),
+            ("send a", "fiels"),
+            ("send me the wrong", "fiels"),
+        ] {
+            assert_eq!(
+                preview("fiels", Language::English, Some(context))
+                    .unwrap()
+                    .0,
+                expected,
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
+    fn earlier_word_breaks_a_tie_without_crossing_a_boundary() {
+        for (context, expected) in [
+            (
+                "they saw whoever and i said however then they saw",
+                "whoever",
+            ),
+            ("they saw whoever and i said however then i said", "however"),
+            (
+                "they saw whoever and they saw however then they saw",
+                "hwoever",
+            ),
+            ("however and another", "however"),
+            ("whoever and another", "whoever"),
+            ("whoever. and another", "hwoever"),
+            ("whoever שלום and another", "hwoever"),
+            ("whoever\nand another", "hwoever"),
+        ] {
+            assert_eq!(
+                preview("hwoever", Language::English, Some(context))
+                    .unwrap()
+                    .0,
+                expected,
+                "{context}"
+            );
+        }
+    }
+
+    #[test]
     fn preview_rejects_inputs_outside_one_tracked_word() {
         for word in ["", "hello world", "🙂"] {
             assert!(preview(word, Language::English, None).is_err());

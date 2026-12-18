@@ -1095,14 +1095,20 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> SessionWithPolicy<QUEUE_UNDO, V
             .recv_timeout(Duration::from_secs(seconds))
             .expect("no correction scheduled");
     }
+    #[track_caller]
     fn finish(&self) {
         self.proceed.send(()).unwrap();
         self.idle();
     }
+    #[track_caller]
     fn idle(&self) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while self.engine.lock().is_replacing {
-            assert!(Instant::now() < deadline, "replacement did not finish");
+            assert!(
+                Instant::now() < deadline,
+                "replacement did not finish {:?}",
+                self.text()
+            );
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -9367,7 +9373,13 @@ fn first_suggestion_tap_survives_an_automatic_replacement() {
     assert_eq!(s.text(), "receive keyboad ");
     s.type_text(" ");
     s.pending();
+    assert!(
+        s.engine.lock().word_checks.is_empty(),
+        "accepted word still queued"
+    );
     s.finish();
+    s.checks_ready();
+    assert!(s.ready.try_recv().is_err(), "duplicate automatic edit");
     assert_eq!(s.text(), "receive keyboard  ");
     std::env::remove_var("RECAST_PREVIEW_TEST");
 }
@@ -9454,6 +9466,48 @@ fn queued_words_use_the_preceding_words_context() {
             String::from_utf8_lossy(&output.stderr)
         );
         return;
+    }
+    {
+        let s = Session::new();
+        let (ready, reached) = mpsc::sync_channel(0);
+        let (proceed, resume) = mpsc::channel();
+        *CHECK_GATE.lock().unwrap() = Some(FocusGate {
+            ready,
+            proceed: resume,
+        });
+        s.type_while_checking("isnt ");
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        s.type_while_checking("sutisfying ");
+        proceed.send(()).unwrap();
+        s.pending();
+        // The next queued edit can start before we observe an idle worker.
+        s.proceed.send(()).unwrap();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), "isn't satisfying ");
+    }
+    // The recipient and article may finish before the first lookup returns.
+    // Undo must restore just the typo, leaving the request and punctuation intact.
+    {
+        let s = Session::new();
+        let (ready, reached) = mpsc::sync_channel(0);
+        let (proceed, resume) = mpsc::channel();
+        *CHECK_GATE.lock().unwrap() = Some(FocusGate {
+            ready,
+            proceed: resume,
+        });
+        s.type_while_checking("send ");
+        reached.recv_timeout(Duration::from_secs(3)).unwrap();
+        s.type_while_checking("me the lnik! ");
+        proceed.send(()).unwrap();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), "send me the link! ");
+        s.undo();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), "send me the lnik! ");
+        crate::complete::unlist("lnik");
     }
     for reset in ["none", "enter", "click", "focus"] {
         let s = Session::new();

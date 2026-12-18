@@ -1186,6 +1186,17 @@ impl<P: Platform> Engine<P> {
             P::show_preview(Arc::clone(self), generation, choices);
             return;
         };
+        // A finished word replayed behind an earlier correction may still
+        // have a Space-triggered check waiting behind this explicit choice.
+        // Match its first separator by position, even for repeated words.
+        // Merely displaying a preview above must leave that check available.
+        if !trailing_spaces.is_empty() {
+            let boundary = st
+                .text_presses
+                .wrapping_sub((trailing_spaces.len() - 1) as u64);
+            st.word_checks
+                .retain(|check| check.text_presses != boundary);
+        }
         if accept && index >= candidates.len() {
             // Choosing the original is not an edit, undo, exception or learning event.
             if !st.keys.is_empty() {

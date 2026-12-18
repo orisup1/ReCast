@@ -183,8 +183,6 @@ const MIN_SCORE_GAP: f32 = 4.0;
 /// runners-up throughout that range rather than treating unsearched words as
 /// evidence of strong confidence.
 const CONFIDENCE_WINDOW: f32 = 4.0 * MIN_SCORE_GAP;
-/// Bound contextual influence without widening the edit or frequency gates.
-const MAX_AUTOMATIC_CONTEXT_DISCOUNT: f32 = 8.0;
 /// A wider candidate pool must not make the literal token less plausible solely
 /// because more target words are admitted to the search.
 const KEEP_ORIGINAL_MAX_RANK: u32 = 50_000;
@@ -801,8 +799,8 @@ fn assess_with_visible_context(
         search.best.as_ref(),
     ) {
         context_details = format!(
-            "\nPhrase context reconsidered all eligible candidates before deciding; maximum cost adjustment +/-{MAX_AUTOMATIC_CONTEXT_DISCOUNT:.2}.\nPrevious word: {:?}; context weight for {winner}: {:.2}; score discount: {:.2}.",
-            context.previous_word().unwrap_or_default(), context.boost(winner), search.context_discount(winner)
+            "\nPhrase context reconsidered all eligible candidates before deciding; maximum context discount {:.2}.\nPrevious word: {:?}; context weight for {winner}: {:.2}; score discount: {:.2}.",
+            context.max_context_discount(), context.previous_word().unwrap_or_default(), context.spelling_weight(winner), search.context_discount(winner)
         );
     }
 
@@ -1138,11 +1136,9 @@ impl<'a> Search<'a> {
             MAX_PERSONAL_DISCOUNT + MAX_TYPO_DISCOUNT
         } else {
             0.0
-        } + if self.context.is_some() {
-            MAX_AUTOMATIC_CONTEXT_DISCOUNT
-        } else {
-            0.0
-        };
+        } + self
+            .context
+            .map_or(0.0, |context| context.max_context_discount());
         let budget = self.best.as_ref().map_or(self.budget, |(best, ..)| {
             self.budget.min(
                 (best + CONFIDENCE_WINDOW + discount - PRIOR_WEIGHT * PRIOR_SMOOTHING.ln()).ceil()

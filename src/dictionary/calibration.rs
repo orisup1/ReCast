@@ -391,3 +391,97 @@ fn replay_preserves_case_layout_mode_and_sequence_boundaries() {
         assert_eq!(results, replay(&cases, context));
     }
 }
+
+/// Replay omissions and adjacent swaps, including plausible alternatives
+/// outside the phrase model. Keep real words separate from simulated slips.
+#[test]
+#[ignore = "offline conversational tuning sweep"]
+fn continuation_report() {
+    let phrases = [
+        (
+            "she sent me the",
+            "link file message email photo address details",
+        ),
+        ("upload both", "files documents photos"),
+        ("i am sending you the updated", "files links documents"),
+        ("he checked his", "mail email inbox calendar"),
+        ("she checked her", "mail email inbox calendar"),
+        ("checking my", "mail email inbox calendar"),
+        ("fill in this", "field form"),
+        ("we booked a", "room flight ticket table"),
+        ("שלחתי לך", "הודעה תמונה קובץ קישור כתובת מספר"),
+        ("שלחו לנו את", "התמונה ההודעה הכתובת הקישור הקבצים הקישורים"),
+        ("קבענו", "פגישה שיחה תור"),
+        ("שולחת לכם", "הודעות תמונות קישורים קבצים"),
+    ];
+    let alternatives = [
+        ("she sent me the", "dress line bill list flowers money"),
+        ("upload both", "lists forms movies albums reports"),
+        (
+            "we booked a",
+            "tour visit cabin train hotel suite car guide",
+        ),
+        ("he checked his", "watch pulse balance messages"),
+        ("fill in this", "blank space survey"),
+        ("שלחתי לך", "מכתב שאלה סרטון תשובה"),
+        ("קבענו", "מקום מועד תאריך"),
+    ];
+    for (name, group) in [
+        ("expected", phrases.as_slice()),
+        ("other", alternatives.as_slice()),
+    ] {
+        for points in [8, 12, 16, 20, 24, 28, 32, 36, 40] {
+            with_policy(
+                "continuation",
+                points as f32 / crate::complete::CONTINUATION_DISCOUNT,
+                || {
+                    let mut counts = [0usize; 5];
+                    for &(context, targets) in group {
+                        let (language, dict) = if context.is_ascii() {
+                            (Language::English, en_dict())
+                        } else {
+                            (Language::Hebrew, he_dict())
+                        };
+                        for target in targets.split_whitespace() {
+                            let chars: Vec<_> = target.chars().collect();
+                            let mut variants =
+                                std::collections::BTreeSet::from([target.to_owned()]);
+                            for i in 0..chars.len() {
+                                let mut typo = chars.clone();
+                                typo.remove(i);
+                                variants.insert(typo.into_iter().collect());
+                                if i > 0 {
+                                    let mut typo = chars.clone();
+                                    typo.swap(i - 1, i);
+                                    variants.insert(typo.into_iter().collect());
+                                }
+                            }
+                            for typed in variants {
+                                if typed != target
+                                    && (typed.chars().count() < 4 || dict.contains(&typed))
+                                {
+                                    continue;
+                                }
+                                let after =
+                                    crate::explain::preview(&typed, language, Some(context))
+                                        .unwrap()
+                                        .0;
+                                let bucket = if typed == target {
+                                    3 + usize::from(after != target)
+                                } else if after == target {
+                                    0
+                                } else if after == typed {
+                                    1
+                                } else {
+                                    2
+                                };
+                                counts[bucket] += 1;
+                            }
+                        }
+                    }
+                    println!("{name} discount {points}, correct/missed/wrong/unchanged/unwanted {counts:?}");
+                },
+            );
+        }
+    }
+}
