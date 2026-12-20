@@ -401,6 +401,7 @@ recast -w              # Control window (Linux only)
 recast --stop          # Linux/macOS; on Windows, quit from the tray
 recast --status        # Running state and configuration diagnostics
 recast --explain "recieve" --layout en  # Preview a correction without typing
+recast --explain=--quiet --layout en    # Preview text beginning with two hyphens
 recast --explain "יקךךם" --layout he    # Preview visible Hebrew-layout text
 recast --explain "baye" --layout en --context "data" # Preview with preceding text
 recast --write-config  # Create a commented config without overwriting one
@@ -436,6 +437,14 @@ words stay in memory for that invocation and never train personalization.
 Punctuation and newlines end the supplied context just as they do while typing.
 Without `--context`, the preview has no prior-word history. Live application
 checks are unavailable; unsupported characters produce an error.
+Use synthetic examples when sharing results. Shell history and process listings
+can expose command-line arguments.
+
+A capitalized word can be a name. ReCast skips merged-word repairs that
+would discard a capitalized prefix based on just two or three remaining
+letters. Automatic spelling still applies. Request spelling suggestions to
+review alternatives.
+Use **Ignore this word** to protect a particular spelling across restarts.
 
 In the terminal dashboard, `e`/Space toggles correction, `p` pauses for 30 minutes,
 `r` reloads lists, and `q` quits. Closing the control window or quitting the dashboard
@@ -448,6 +457,14 @@ immediately restart the old copy, ReCast explains how to stop that service first
 active application mode, and pause/disabled reason, including on Windows. An older
 or unresponsive copy is reported as running with live status unavailable. If no
 copy is running, it prints clearly labeled offline configuration diagnostics.
+For a missed edit, look for **last automatic check** in the live report. This
+shows the most recent recorded outcome across applications without the word.
+A keyboard submission has no editor confirmation. If delivery is unconfirmed,
+inspect the field before trying another edit. An earlier result can remain
+visible when a shortcut, Enter or a disabled feature bypasses checking.
+The report also lists the configured spelling and undo gestures. To avoid
+accidental conversion, assign one Ctrl key to the double tap and the other
+to single-tap undo in Settings.
 
 ## Configuration and files
 
@@ -706,8 +723,9 @@ responses contain configuration and application identity, never typed words or
 recent corrections. Nothing is sent to a remote service.
 
 On macOS, ReCast suspends processing while the OS reports **Secure Input**.
-ReCast also skips protected native Windows edit controls and refuses Linux native
-edits when AT-SPI reports a password field. For browsers and custom controls
+ReCast also skips protected native Windows edit controls and blocks capture at
+focus checks when Linux AT-SPI reports a password field. AT-SPI may be missing,
+busy or unable to identify a field. For browsers and custom controls
 that do not expose these protections, add the application to the Off list.
 
 `RECAST_DEBUG=1` prints checked words and may expose sensitive text in service logs.
@@ -743,7 +761,9 @@ terminal dashboard, or use `recast --stop` on Linux or macOS. A forced shutdown
 can still lose changes since the last save.
 
 `RECAST_PERSONAL=1` saves word/correction data and aggregate key timings under
-`personal/`. On Linux and in Windows controls without supported password-field
+`personal/`. With this option enabled ReCast checks focus before sampling
+each press and release, which can add latency on slow desktops. On Linux and
+in Windows controls without supported password-field
 detection, the word data can include sensitive text. Personal files are user-only
 on Unix. Pausing or disabling correction stops tracking words and timing samples.
 It also cancels queued corrections and discards pending learning, even if you

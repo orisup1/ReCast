@@ -15,9 +15,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            option if word.is_none() && option.starts_with("--explain=") => {
+                word = option.strip_prefix("--explain=");
+            }
             "--explain" if word.is_none() => {
                 word = Some(
                     args.next()
+                        .map(String::as_str)
                         .filter(|value| !value.starts_with("--"))
                         .ok_or("--explain requires a word")?,
                 );
@@ -350,6 +354,30 @@ mod tests {
     #[test]
     fn preview_keeps_mixed_case_on_reviewed_typos() {
         for (word, expected) in [("tEh", "tEh"), ("teh", "the")] {
+            assert_eq!(preview(word, Language::English, None).unwrap().0, expected);
+        }
+    }
+
+    #[test]
+    fn short_alternate_readings_do_not_erase_capitalized_prefixes() {
+        for (word, expected) in [
+            ("Regev", "Regev"),
+            ("Regev!", "Regev!"),
+            ("regev", "קה"),
+            ("Reportt", "Report"),
+            ("Recieve!", "Receive!"),
+            ("Updtae", "Update"),
+            ("Welcom", "Welcome"),
+            ("Datxa", "Data"),
+            ("Plaqn", "Plan"),
+            ("Rouxte", "Route"),
+            ("Pagre", "Page"),
+            ("Fieald", "Field"),
+            ("Crexate", "Create"),
+            ("Theakuo", "שלום"),
+            ("Keyakuo", "שלום"),
+            ("helloakuo", "שלום"),
+        ] {
             assert_eq!(preview(word, Language::English, None).unwrap().0, expected);
         }
     }

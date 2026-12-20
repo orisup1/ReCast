@@ -80,11 +80,19 @@ impl<P: Platform> Engine<P> {
         &'a self,
         st: MutexGuard<'a, AppState<P>>,
     ) -> Option<Snapshot<'a, P, Language>> {
+        self.query_unlocked(st, P::current_layout)
+    }
+
+    pub(super) fn query_unlocked<'a, T>(
+        &'a self,
+        st: MutexGuard<'a, AppState<P>>,
+        query: impl FnOnce() -> T,
+    ) -> Option<(MutexGuard<'a, AppState<P>>, T)> {
         let generation = st.generation;
         let revision = st.revision;
         let replacing = st.captures_replacement();
         drop(st);
-        let layout = P::current_layout();
+        let result = query();
         let mut st = self.lock();
         if st.generation != generation {
             return None;
@@ -93,7 +101,7 @@ impl<P: Platform> Engine<P> {
             st.invalidate_text();
             return None;
         }
-        Some((st, layout))
+        Some((st, result))
     }
 
     /// Cancel pending work and discard text whose cursor is no longer known.
@@ -409,8 +417,11 @@ impl<P: Platform> Engine<P> {
         }
         // The worker checks focus and app policy before editing. Keep its suffix
         // accounting independent of accessibility queries on the capture path.
+        // Opt-in timing records key pairs, so a protected field taking focus
+        // mid-word must stop sampling before the next press or release.
         let needs_focus = !st.captures_replacement()
-            && (self.control.has_app_rules()
+            && (config.personal_enabled
+                || self.control.has_app_rules()
                 || self
                     .control
                     .practice_open
@@ -437,12 +448,13 @@ impl<P: Platform> Engine<P> {
             st.phrase.clear();
             st.pending_learning = None;
         } else if !st.captures_replacement() && (is_text || P::is_terminator(key)) {
+            // Pending learning requires a fresh, allowed focus above. A
+            // second OS permission query here would hold the typing lock.
             if let Some(pending) = st.pending_learning.take() {
                 if let Some(from) = &pending.from {
                     if !st.practice
                         && st.mode == crate::config::AppMode::Full
                         && self.control.is_enabled()
-                        && P::input_allowed()
                         && st.focus == focus
                     {
                         if pending.record_pair {
@@ -458,7 +470,7 @@ impl<P: Platform> Engine<P> {
                 } else if st.keys.is_empty() {
                     // A suggestion made after Space was already a finished word.
                     // Advancing to the next word accepts it without another Space.
-                    if self.control.is_enabled() && P::input_allowed() && st.focus == focus {
+                    if self.control.is_enabled() && st.focus == focus {
                         st.accept_offer(&pending.to, pending.manual_pair.as_ref());
                     } else {
                         st.finish_completion_use(false);
@@ -472,7 +484,10 @@ impl<P: Platform> Engine<P> {
             }
         }
 
-        if fresh_press && self.tracks_key_timing(&st, &config) {
+        if fresh_press
+            && self.tracks_key_timing(&st, &config)
+            && (!P::requires_focus() || focus.is_some())
+        {
             crate::personal::record_key_press(&format!("{key:?}"), timestamp);
         }
 
@@ -688,19 +703,20 @@ impl<P: Platform> Engine<P> {
             return;
         }
 
-        if self.control.has_app_rules()
+        if self.tracks_key_timing(&st, &config)
+            || self.control.has_app_rules()
             || self
                 .control
                 .practice_open
                 .load(std::sync::atomic::Ordering::Relaxed)
         {
-            let Some((next, _)) = self.refresh_focus(st) else {
+            let Some((next, focus)) = self.refresh_focus(st) else {
                 return;
             };
             st = next;
-        }
-        if self.tracks_key_timing(&st, &config) {
-            crate::personal::record_key_release(&format!("{key:?}"), timestamp);
+            if self.tracks_key_timing(&st, &config) && (!P::requires_focus() || focus.is_some()) {
+                crate::personal::record_key_release(&format!("{key:?}"), timestamp);
+            }
         }
 
         if is_action {

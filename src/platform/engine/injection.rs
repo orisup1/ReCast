@@ -5,7 +5,7 @@ use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Platform, Typed,
     MAX_SELECTION_BYTES,
 };
-use crate::types::{FixKind, Language, ReplaceGuard};
+use crate::types::{lock_forgiving, AutomaticCheck, FixKind, Language, ReplaceGuard};
 use std::sync::{Arc, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -539,8 +539,14 @@ impl<P: Platform> Engine<P> {
         // leaving the listener shut for the rest of the session.
         let gate = ReplaceGuard::new(&self.state, P::injecting_flag(&self.injector));
         let automatic = matches!(&commit, Some(Commit::Fix { rule: Some(_), .. }));
+        let report = |result| {
+            if automatic {
+                *lock_forgiving(&self.control.last_check) = Some(result);
+            }
+        };
 
         if !self.replacement_valid(generation) {
+            report(AutomaticCheck::Refused);
             self.abort_before_injection(generation, retry, true, gate);
             return;
         }
@@ -575,6 +581,7 @@ impl<P: Platform> Engine<P> {
             prepared = P::prepare_injection(self, &plan, generation, None);
         }
         if !prepared {
+            report(AutomaticCheck::Refused);
             self.abort_before_injection(generation, retry, true, gate);
             return;
         }
@@ -582,6 +589,7 @@ impl<P: Platform> Engine<P> {
             .verify
             .is_some_and(|source| Some(source) != previous_layout)
         {
+            report(AutomaticCheck::Refused);
             self.abort_before_injection(generation, retry, false, gate);
             return;
         }
@@ -590,6 +598,7 @@ impl<P: Platform> Engine<P> {
             || !plan.preserves_buffered_layout(&self.buffered(), previous_layout, target_layout)
         {
             self.restore_unedited_layout(generation, previous_layout, target_layout);
+            report(AutomaticCheck::Refused);
             self.abort_before_injection(generation, retry, layout_stayed, gate);
             return;
         }
@@ -608,9 +617,11 @@ impl<P: Platform> Engine<P> {
         let Some(injected) = P::inject(self, plan, generation) else {
             if !P::injection_started(&self.injector) {
                 self.restore_unedited_layout(generation, previous_layout, target_layout);
+                report(AutomaticCheck::Refused);
                 self.abort_before_injection(generation, retry, layout_stayed, gate);
                 return;
             }
+            report(AutomaticCheck::Uncertain);
             let mut st = self.lock();
             if st.generation == generation {
                 st.invalidate_text();
@@ -618,9 +629,15 @@ impl<P: Platform> Engine<P> {
             return;
         };
         let (mut buffered, may_extend) = match injected {
-            Injection::Verified(keys) => (keys, layout_stayed),
+            Injection::Verified(keys) => {
+                report(AutomaticCheck::Verified);
+                (keys, layout_stayed)
+            }
             #[cfg(any(test, not(target_os = "macos")))]
-            Injection::Queued(keys) => (keys, false),
+            Injection::Queued(keys) => {
+                report(AutomaticCheck::Queued);
+                (keys, false)
+            }
         };
         let (practice, mode) = {
             let mut st = self.lock();

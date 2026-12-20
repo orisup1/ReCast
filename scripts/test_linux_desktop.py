@@ -46,7 +46,11 @@ class CapabilityTests(unittest.TestCase):
         focus = {'id': 'field', 'app': 'editor'}
         self.assertEqual(replacement_target(lambda: focus, lambda: None), focus)
         changes = iter([focus, {'id': 'other', 'app': 'editor'}])
-        self.assertIsNone(replacement_target(lambda: next(changes), lambda: None))
+        self.assertEqual(replacement_target(lambda: next(changes), lambda: None), {'blocked': True})
+        unsupported = Mock(side_effect=ValueError('no editable text'))
+        self.assertEqual(replacement_target(lambda: focus, unsupported), dict(focus, unsupported=True))
+        changes = iter([focus, None])
+        self.assertEqual(replacement_target(lambda: next(changes), unsupported), {'blocked': True})
         self.assertIsNone(replacement_target(lambda: None, lambda: self.fail('no focus')))
 
 
@@ -194,6 +198,124 @@ class SuffixTarget(Target):
         if not super().delete(start, end): return False
         self.position -= end - start
         return True
+
+
+class InterruptedEditTests(unittest.TestCase):
+    def test_same_size_host_edit_during_read_never_duplicates_text(self):
+        for replacement in ['receive Next', 'שָׁלוֹם! 🙂']:
+            target = SuffixTarget()
+            read = target.text
+            started = []
+
+            def stale_read(start, end):
+                value = read(start, end)
+                target.text = read
+                target.value = 'left receive Next'
+                return value
+
+            target.text = stale_read
+            self.assertFalse(replace_suffix(target, 'recieve Next', replacement, lambda: True,
+                                            lambda: started.append(True)))
+            self.assertEqual(target.value, 'left receive Next')
+            self.assertEqual(started, [])
+
+    def test_composition_changes_selection_text_without_moving_offsets(self):
+        target = Target()
+        read = target.text
+
+        def stale_read(start, end):
+            value = read(start, end)
+            target.text = read
+            target.value = 'left אבגד right'
+            return value
+
+        target.text = stale_read
+        self.assertFalse(replace_selection(target, target.selection(), 'שלום', lambda: True))
+        self.assertEqual(target.value, 'left אבגד right')
+        self.assertEqual(target.deleted, [])
+
+
+class SeededSuffixTests(unittest.TestCase):
+    def test_seeded_editor_interleavings(self):
+        # Offset units are Unicode scalars here, including combining marks.
+        # Include adjacent duplicate words and text beyond the caret.
+        from collections import Counter
+        from random import Random
+        rng = Random(0xDEC19)
+        fragments = ['', '🙂', 'זֶה', 'א?!', 'שָׁלוֹם!', 'e\u0301', 'word ']
+        counts = Counter()
+        failures = Counter()
+        first = None
+        for trial in range(100_000):
+            case = rng.choice(['apply', 'host', 'lost-focus', 'selection', 'stale',
+                               'refuse-insert', 'refuse-delete', 'lost-ack', 'typing'])
+            size = rng.choice([0, 1, 31, 32, 33])
+            suffix = (rng.choice(fragments[1:]) * size)[:size]
+            old, new = rng.choice([('recieve ', 'receive '), ('akuo ', 'שלום '),
+                                   ('שלוום ', 'שלום '), ('keyboad ', 'keyboard ')])
+            prefix = rng.choice(fragments) + old * rng.randrange(3)
+            tail = rng.choice(fragments)
+            old += suffix
+            new += suffix
+            original = prefix + old
+            target = SuffixTarget(original + tail)
+            target.position = len(original)
+            expected = original
+            if case == 'host':
+                # Return a stale read exactly once while the host commits
+                # a different spelling of the same scalar length.
+                expected = prefix + 'X' + old[1:]
+                read = target.text
+
+                def stale(start, end):
+                    value = read(start, end)
+                    target.text = read
+                    target.value = expected + tail
+                    return value
+
+                target.text = stale
+            elif case == 'stale':
+                old = 'X' + old[1:]
+            elif case == 'selection':
+                target.selected = (0, 1, target.value[0])
+            elif case == 'refuse-insert':
+                target.fail_insert = True
+            elif case == 'refuse-delete':
+                target.fail_delete = True
+            elif case == 'typing':
+                insert = target.insert
+
+                def typing(start, text):
+                    insert(start, text)
+                    pos = target.position
+                    target.value = target.value[:pos] + '!' + target.value[pos:]
+                    target.position += 1
+                    return True
+
+                target.insert = typing
+                expected += '!'
+            elif case in ('apply', 'lost-ack'):
+                expected = prefix + new
+                if case == 'lost-ack':
+                    delete = target.delete
+
+                    def unconfirmed(start, end):
+                        delete(start, end)
+                        return False
+
+                    target.delete = unconfirmed
+
+            writes = []
+            applied = replace_suffix(target, old, new, lambda: case != 'lost-focus',
+                                     lambda: writes.append(True))
+            counts[case] += 1
+            if (target.value != expected + tail or target.caret() != len(expected)
+                    or applied != (case == 'apply') or len(writes) > 1
+                    or (case == 'lost-ack' and len(target.deleted) != 1)):
+                failures[case] += 1
+                if first is None:
+                    first = (trial, case, original, target.value, expected + tail)
+        self.assertFalse(failures, (counts, failures, first))
 
 
 class RepeatedTextTests(unittest.TestCase):

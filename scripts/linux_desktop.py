@@ -24,7 +24,10 @@ def replacement_target(snapshot, target):
         target()
     except PermissionError:
         return {'blocked': True}
-    return before if snapshot() == before else None
+    except ValueError:
+        # Only a stable, explicitly unsupported control allows keyboard replay.
+        return dict(before, unsupported=True) if snapshot() == before else {'blocked': True}
+    return before if snapshot() == before else {'blocked': True}
 
 
 def range_matches(target, start, expected, valid):
@@ -66,6 +69,10 @@ def replace_selection(target, expected, replacement, valid):
         return False
     count = target.character_count()
     if end > count or not selection_matches(target, expected, valid):
+        return False
+    # A provider may have returned the old selection even though composition
+    # replaced it in place. Offsets and character count alone cannot detect it.
+    if not selection_matches(target, expected, valid):
         return False
     if not target.insert(start, replacement):
         return False
@@ -146,6 +153,11 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
     if target.character_count() != count:
         return False
     if target.caret() != caret or target.has_selection() or not valid():
+        return False
+    # Host autocorrection can finish during the first read without changing
+    # the caret or length. Recheck the same bounded range before any write.
+    if (not range_matches(target, start, expected, valid)
+            or target.caret() != caret or target.has_selection() or not valid()):
         return False
     begin()
     if not target.insert(start, replacement):
@@ -255,7 +267,8 @@ def main():
             return None
         pid = node.get_process_id()
         app = os.path.basename(os.readlink(f'/proc/{pid}/exe'))
-        return {'id': f'a11y:{session}:{revision}', 'app': app}
+        return {'id': f'a11y:{session}:{revision}', 'app': app,
+                'blocked': node.get_role() == Atspi.Role.PASSWORD_TEXT}
 
     class Target:
         def __init__(self, node):

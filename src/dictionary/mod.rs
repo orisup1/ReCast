@@ -2812,9 +2812,8 @@ fn check_merged_suffix<K: Copy>(
         }
         // The prefix is erased on a merged-token repair. Preserve acronym
         // and identifier casing without counting capitals in the suffix.
-        if current == Language::English
-            && matches!(Case::of(&shifted_en[..start]), Case::Upper | Case::Mixed)
-        {
+        let prefix_case = (current == Language::English).then(|| Case::of(&shifted_en[..start]));
+        if matches!(prefix_case, Some(Case::Upper | Case::Mixed)) {
             return None;
         }
         let suffix = &visible.word[offsets[start]..];
@@ -2851,6 +2850,11 @@ fn check_merged_suffix<K: Copy>(
         let Some(fix) = outcome.fix.take() else {
             continue;
         };
+        // A short alternate reading is too little evidence to erase a
+        // capitalized prefix, which could be part of a name.
+        if prefix_case == Some(Case::Title) && word_keys - start <= SHORT_MAX {
+            return None;
+        }
         outcome.fix = Some(match fix {
             Fix::Layout { text, lang, .. } => Fix::Suffix {
                 text: format!("{text}{}", visible.tail),

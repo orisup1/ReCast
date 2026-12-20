@@ -229,6 +229,7 @@ fn calibration_report() {
     );
     println!("summary\tcorpus\tcontext\tgate\tscale\tlayout\tcorrect\tunwanted\twrong\tmissed\tunchanged\tprecision_pct\trecall_pct\trecovered\tintroduced\tlost");
     for (name, data) in [
+        ("moonshot", include_str!("../../tests/data/moonshot.tsv")),
         (
             "development",
             include_str!("../../tests/data/corrections.tsv"),
@@ -483,5 +484,55 @@ fn continuation_report() {
                 },
             );
         }
+    }
+}
+
+#[test]
+fn moonshot_challenge() {
+    let cases = parse(include_str!("../../tests/data/moonshot.tsv")).unwrap();
+    let results = replay(&cases, true);
+    // These are current errors, kept separately from the frozen desired outputs.
+    let errors: Vec<_> = cases
+        .iter()
+        .zip(&results)
+        .filter(|(case, result)| result.after != case.expected)
+        .map(|(case, result)| (case.line, result.after.as_str()))
+        .collect();
+    assert_eq!(cases.len(), 79);
+    assert_eq!(
+        errors,
+        [
+            (4, "Nixon"),
+            (5, "Shake"),
+            (65, "invitation"),
+            (69, "חבריים"),
+            (72, "מקוום"),
+            (73, "איחורם"),
+            (79, "מקוום")
+        ]
+    );
+}
+
+#[test]
+#[ignore = "offline previews of synthetic names and capitalized typo controls"]
+fn moonshot_titles() {
+    let panels = include_str!("../../tests/data/moonshot-titles.txt");
+    assert_eq!(panels.lines().count(), 4);
+    for (rows, (name, count)) in panels.lines().zip([
+        ("development", 60),
+        ("typos", 34),
+        ("independent", 50),
+        ("insertions", 200),
+    ]) {
+        let mut errors = vec![];
+        assert_eq!(rows.split_whitespace().count(), count);
+        for row in rows.split_whitespace() {
+            let (word, expected) = row.split_once('=').unwrap_or((row, row));
+            let (actual, _, _) = crate::explain::preview(word, Language::English, None).unwrap();
+            if actual != expected {
+                errors.push((word, actual));
+            }
+        }
+        eprintln!("{name}: {}/{count} mismatches {errors:?}", errors.len());
     }
 }

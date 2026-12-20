@@ -59,7 +59,8 @@ Options:
       --keep-others Don't stop instances that are already running (by default a
                     new ReCast replaces the old one — two at once correct every
                     word twice)
-      --status      Print what is running and what is configured, then exit
+      --status      Show settings and the last automatic check without typed text
+      --explain=--flag --layout en   Preview a literal command-line flag
       --explain WORD --layout en|he [--context 'prior visible words']
                     Preview one visible word using an explicit layout, then exit
                     (no keyboard capture, layout changes, or typing)
@@ -192,10 +193,10 @@ fn main() {
         eprintln!("Command-line arguments must be valid Unicode.");
         process::exit(2);
     };
-    if args
-        .iter()
-        .any(|arg| matches!(arg.as_str(), "--explain" | "--layout" | "--context"))
-    {
+    if args.iter().any(|arg| {
+        arg.starts_with("--explain=")
+            || matches!(arg.as_str(), "--explain" | "--layout" | "--context")
+    }) {
         if let Err(error) = explain::run(&args) {
             eprintln!("{error}");
             process::exit(2);

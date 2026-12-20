@@ -112,7 +112,7 @@ impl Platform for Windows {
             .copied()
             .is_some_and(super::windows_selection::input_allowed)
     }
-    fn input_block_reason() -> &'static str {
+    fn input_block_reason(_focus: Option<&Self::Focus>) -> &'static str {
         "Protected or unavailable text field — correction resumes in an editable field."
     }
     fn focus() -> Option<Focus> {

@@ -124,7 +124,7 @@ impl Platform for Mac {
     fn replacement_allowed() -> bool {
         !secure_input_active() && mapping_supported()
     }
-    fn input_block_reason() -> &'static str {
+    fn input_block_reason(_focus: Option<&Self::Focus>) -> &'static str {
         if secure_input_active() {
             "Secure Input — correction resumes when secure entry ends."
         } else {

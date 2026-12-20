@@ -32,6 +32,7 @@ struct FocusGate {
     ready: mpsc::SyncSender<()>,
     proceed: mpsc::Receiver<()>,
 }
+static PERMISSION_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static FOCUS_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static EMPTY_INPUT_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static LAYOUT_READ_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
@@ -57,6 +58,7 @@ struct Screen {
     erasures: Mutex<Vec<usize>>,
     injecting: std::sync::atomic::AtomicBool,
     replay_pending: std::sync::atomic::AtomicBool,
+    lose_ack: std::sync::atomic::AtomicBool,
     ready: mpsc::SyncSender<()>,
     proceed: Mutex<mpsc::Receiver<()>>,
 }
@@ -166,6 +168,11 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
         *focus == 3
     }
     fn input_allowed() -> bool {
+        let gate = PERMISSION_GATE.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.ready.send(()).unwrap();
+            gate.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
         INPUT_ALLOWED.load(Ordering::SeqCst)
     }
     fn replacement_allowed() -> bool {
@@ -327,6 +334,9 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
         if let Some(gate) = gate {
             gate.ready.send(()).unwrap();
             gate.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        if engine.injector.lose_ack.load(Ordering::SeqCst) {
+            return None;
         }
         Some(if VERIFY {
             Injection::Verified(buffered)
@@ -1015,6 +1025,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> SessionWithPolicy<QUEUE_UNDO, V
                 erasures: Mutex::new(Vec::new()),
                 injecting: std::sync::atomic::AtomicBool::new(false),
                 replay_pending: std::sync::atomic::AtomicBool::new(false),
+                lose_ack: std::sync::atomic::AtomicBool::new(false),
                 ready: ready_tx,
                 proceed: Mutex::new(proceed_rx),
             },
@@ -9667,3 +9678,5 @@ fn preview_keeps_original_on_its_page_until_the_next_tap() {
     assert_eq!(last.selected, 2);
     assert_eq!(preview(0, 0).words, first.words);
 }
+
+mod moonshot;

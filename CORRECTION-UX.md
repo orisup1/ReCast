@@ -25,7 +25,9 @@ without preparing an example or waiting for correction.
   word. That overload remains a discovery cost. Existing help leads with undo;
   a separate undo-only key remains optional. Undo preserves tracked spaces and,
   in supported native fields, up to 32 following characters. One rejection
-  suppresses the word for the session; two occasions can save an exception.
+  suppresses the word for the session. Repeated undo does not write a permanent
+  exception. Choose Ignore to save one. With personalization enabled, rejecting
+  a learned correction also reduces the evidence for that pair.
   Continued typing while a verified undo is queued is preserved in that edit.
   If a tracked Space has already finished the word, the next word needs no warmup.
   Recent corrections provides inspection, Ignore word, and Allow again.
@@ -55,9 +57,9 @@ without preparing an example or waiting for correction.
 
 ## Continuous typing changes
 
-Automatic dictionary work uses one worker and at most one waiting word. Capture
-continues tracking text and cancellation while search runs. A newer finished word
-replaces waiting work that can no longer safely target the caret. The tracked
+Automatic dictionary work uses one reusable worker and up to 32 queued checks.
+Capture continues tracking text and cancellation while search runs. Checks expire
+when they can no longer safely target the caret. The tracked
 unchanged word is available immediately for explicit gestures, without waiting
 for dictionary search.
 
@@ -155,7 +157,7 @@ It now covers English and Hebrew, delayed search and final focus replies, extra
 spaces, the 32-character bound, suffix-preserving undo, and correction of the next
 word. Capture returns while a search is deliberately stalled. Companion cases
 exercise stale-result cancellation, native text mismatch, an unverified backend,
-and replacement of queued work by the latest finished word.
+and expiration of queued work beyond the tracked suffix.
 
 The follow-up regressions also failed before their fixes: queued typing prevented
 a correction, and the first fresh typo after undo was left unchanged despite a
@@ -222,9 +224,11 @@ therefore compile for every OS. The missing parity was in native adapters:
   `Atspi.Text.get_text` fixes suffix reads and existing selection rescue. Startup
   now seeds the already-focused control, and synchronous validation refreshes its
   state rather than relying on undispatched focus events.
-- Combining independently queried compositor/control identities caused transient
-  helper contention to resemble a focus change. Compositor-aware sessions keep
-  their native identity; AT-SPI edits independently verify the exact control.
+- The compositor identifies the window and application. A known AT-SPI control
+  is also part of the capture identity. A missing or changed control can cancel
+  the edit even if the same word appears in both fields. Helper contention can
+  therefore cost a correction. With no control at either check, ordinary keyboard
+  delivery still depends on window focus and input events.
 - Concurrent layout refreshes could turn a confirmed layout into an unknown
   answer while a correction was switching layouts. Refreshes retain the last
   confirmed cache entry; overlapping fresh queries can return their own native
@@ -237,7 +241,10 @@ therefore compile for every OS. The missing parity was in native adapters:
 - Windows keyboard fallback now rejects native selections and password/read-only
   controls, and checks that its replay suffix has not grown before `SendInput`.
 
-AT-SPI has no atomic replace-range operation. Insertion precedes deletion, with
+AT-SPI has no atomic replace-range operation. A second read of the bounded
+selection or suffix catches same-length changes during the first read, such as
+host autocorrection. A race after the final check remains possible.
+Insertion precedes deletion, with
 range, caret, and focus checks; a verified rollback removes an inserted prefix
 when continued typing interrupts the edit. An uncertain native edit never falls
 back to counted key deletion. Keyboard-only Linux controls still cannot promise

@@ -207,7 +207,7 @@ impl<P: Platform> Engine<P> {
             }
             return;
         }
-        if (P::requires_focus() && st.focus.is_none()) || st.focus != focus || !P::input_allowed() {
+        if (P::requires_focus() && st.focus.is_none()) || st.focus != focus {
             st.invalidate_text();
             return;
         }

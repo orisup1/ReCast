@@ -107,7 +107,7 @@ pub trait Platform: Sized + Send + Sync + 'static {
     fn replacement_allowed() -> bool {
         Self::input_allowed()
     }
-    fn input_block_reason() -> &'static str {
+    fn input_block_reason(_focus: Option<&Self::Focus>) -> &'static str {
         "Secure Input — correction resumes when secure entry ends."
     }
     /// Confirm an empty text field; unavailable context must remain suppressed.

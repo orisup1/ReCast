@@ -81,14 +81,21 @@ remove the helper setting.
 GNOME/KDE app rules match the focused application's executable basename. Existing
 Hyprland/Sway/X11 identifiers remain intact. With the helper, pending changes also
 track accessibility focus revisions so moving between controls cancels them.
+A missing reply after a control was identified cancels the edit. A busy helper
+can therefore cost a correction. When neither capture nor preparation identifies
+a control, keyboard delivery can still operate with window-level safeguards.
+It cannot reliably distinguish two fields in the same window. Hyprland and
+Sway require a successful compositor focus query even with the helper running.
 GNOME/KDE Wayland requires focus information even without per-app rules; without
 it, corrections pause. Supported controls must expose a focused editable AT-SPI
 text object with an active ancestor window. Flatpak restrictions or incomplete
 accessibility implementations can prevent access.
 
 Selection rescue requires one nonempty selection, at most 64 KiB, in a writable
-non-password control. Offsets use Unicode characters, not UTF-8 bytes. Replacement
-inserts first, verifies the affected text, then removes the original. If insertion
+non-password control. Offsets use Unicode characters, not UTF-8 bytes. ReCast
+checks the selected text or captured suffix twice before writing to detect host
+corrections and composition changes during a slow read. Replacement inserts
+first, verifies the affected text, then removes the original. If insertion
 fails, the original is never deleted. If deletion fails, the helper attempts to
 remove only the verified insertion. Focus changes, concurrent editing, process
 failure, or timeout can leave both texts; AT-SPI has no atomic replace-selection

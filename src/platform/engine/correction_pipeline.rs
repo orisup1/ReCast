@@ -12,7 +12,7 @@ use crate::dictionary::{
     all_completion_candidates, check_and_correct_in_context, correction_candidates,
     declined_by_list, Fix,
 };
-use crate::types::{FixKind, Language};
+use crate::types::{lock_forgiving, AutomaticCheck, FixKind, Language};
 use std::collections::HashSet;
 use std::sync::{Arc, MutexGuard};
 
@@ -202,18 +202,29 @@ impl<P: Platform> Engine<P> {
         } else {
             !st.keys.is_empty() || matches!(st.last_action, Some(LastAction::Fixed(_)))
         };
-        let layout = if needs_layout {
-            let Some((next, layout)) = self.refresh_layout(st) else {
+        // Checking permission can query the foreground native control.
+        // Let releases, clicks and newer input cancel both OS reads.
+        let needs_permission = !st.keys.is_empty()
+            || (!line_break
+                && (st.last_action.is_some()
+                    || matches!(st.spelling_edit, Some(SpellingEdit::Restored(_)))));
+        let (layout, allowed) = if needs_permission {
+            let Some((next, result)) = self.query_unlocked(st, || {
+                (
+                    needs_layout.then(P::current_layout).flatten(),
+                    P::input_allowed(),
+                )
+            }) else {
                 return;
             };
             st = next;
-            if !line_break {
-                st.push_fix_suffix_key(Typed { key, shift }, layout);
-            }
-            layout
+            result
         } else {
-            None
+            (None, true)
         };
+        if needs_layout && !line_break {
+            st.push_fix_suffix_key(Typed { key, shift }, layout);
+        }
         if st.keys.is_empty() {
             // An overlong token empties the buffer but keeps its give-up flag.
             st.keys.clear();
@@ -226,7 +237,7 @@ impl<P: Platform> Engine<P> {
             } else if st.last_action.is_some()
                 || matches!(st.spelling_edit, Some(SpellingEdit::Restored(_)))
             {
-                if st.focus != focus || !P::input_allowed() {
+                if st.focus != focus || !allowed {
                     st.invalidate_text();
                     st.no_fix = false;
                 } else if let Some(spaces) = st
@@ -255,7 +266,7 @@ impl<P: Platform> Engine<P> {
             // explicit opportunity to convert the freshly tracked word.
             if !P::is_line_break(key)
                 && self.control.is_enabled()
-                && P::input_allowed()
+                && allowed
                 && st.focus == focus
                 && (!P::requires_focus() || focus.is_some())
             {
@@ -275,7 +286,7 @@ impl<P: Platform> Engine<P> {
             }
             return;
         }
-        if !P::input_allowed() || (P::requires_focus() && st.focus.is_none()) || st.focus != focus {
+        if !allowed || (P::requires_focus() && st.focus.is_none()) || st.focus != focus {
             st.invalidate_text();
             // This terminator already ended the untrusted word.
             st.no_fix = false;
@@ -384,9 +395,31 @@ impl<P: Platform> Engine<P> {
         }
         st.word_check_worker = true;
         drop(st);
-        let engine = Arc::clone(self);
-        std::thread::spawn(move || loop {
-            let mut st = engine.lock();
+        // One sleeping receiver per active listener. Only the transition from
+        // idle to working sends a wakeup, so even a burst needs one slot.
+        let worker = self.word_worker.get_or_init(|| {
+            let (wake, requests) = std::sync::mpsc::sync_channel(1);
+            let listener = Arc::downgrade(self);
+            std::thread::spawn(move || {
+                while requests.recv().is_ok() {
+                    let Some(engine) = listener.upgrade() else {
+                        break;
+                    };
+                    engine.drain_word_checks();
+                }
+            });
+            wake
+        });
+        if worker.send(()).is_err() {
+            let mut st = self.lock();
+            st.word_check_worker = false;
+            st.invalidate_text();
+        }
+    }
+
+    fn drain_word_checks(self: &Arc<Self>) {
+        loop {
+            let mut st = self.lock();
             if st.is_replacing
                 || st.suggestion_worker
                 || !st.suggestion_requests.is_empty()
@@ -409,8 +442,8 @@ impl<P: Platform> Engine<P> {
             let run = st.history.run();
             let phrase = st.phrase.clone();
             drop(st);
-            engine.check_word(check, run, phrase);
-        });
+            self.check_word(check, run, phrase);
+        }
     }
 
     fn check_word(
@@ -583,8 +616,15 @@ impl<P: Platform> Engine<P> {
             st.invalidate_text();
             return;
         }
-        if st.focus != current_focus
-            || current_focus.as_ref() != focus.as_deref()
+        // A confirmed departure retires the old action as well as this
+        // search. Returning to the same field must not revive conversion,
+        // undo, or phrase context from before the switch.
+        if st.focus != current_focus {
+            *lock_forgiving(&self.control.last_check) = Some(AutomaticCheck::FocusChanged);
+            st.interrupt_capture();
+            return;
+        }
+        if current_focus.as_ref() != focus.as_deref()
             || st.mode != mode
             || current_layout != layout
             || !self.control.is_enabled()
@@ -608,13 +648,10 @@ impl<P: Platform> Engine<P> {
         let extended = following.iter().any(|typed| !P::is_terminator(typed.key));
         let note = outcome.fix.as_ref().map(|fix| note_of::<P>(&keys, fix));
         let rep = replacement::<P>(&keys, outcome.fix);
-        if extended && rep.is_some() && !P::VERIFIED_REPLACEMENT {
-            return;
-        }
-
         // A proposed replacement only supplies evidence after delivery. An
         // unsupported retype cannot establish a run or teach the proposed word.
-        if note.is_some() && rep.is_none() {
+        if note.is_some() && (rep.is_none() || (extended && !P::VERIFIED_REPLACEMENT)) {
+            *lock_forgiving(&self.control.last_check) = Some(AutomaticCheck::Unsupported);
             return;
         }
         let details = format!("Reason: {}\n{}", outcome.reason, outcome.details);
@@ -705,6 +742,11 @@ impl<P: Platform> Engine<P> {
             return;
         }
 
+        *lock_forgiving(&self.control.last_check) = Some(if abstain.is_some() {
+            AutomaticCheck::Ambiguous
+        } else {
+            AutomaticCheck::Kept
+        });
         if let Some(lang) = outcome.lang {
             st.history.push(lang);
         }
@@ -801,7 +843,7 @@ impl<P: Platform> Engine<P> {
             }
             (st, focus)
         };
-        if (P::requires_focus() && st.focus.is_none()) || st.focus != focus || !P::input_allowed() {
+        if (P::requires_focus() && st.focus.is_none()) || st.focus != focus {
             st.invalidate_text();
             return;
         }
@@ -827,7 +869,7 @@ impl<P: Platform> Engine<P> {
         let Some((mut st, focus)) = self.refresh_focus(st) else {
             return;
         };
-        if st.focus != focus || !self.control.is_enabled() || !P::input_allowed() {
+        if st.focus != focus || !self.control.is_enabled() {
             st.invalidate_text();
             return;
         }

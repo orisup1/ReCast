@@ -327,19 +327,25 @@ impl Platform for Linux {
     fn input_allowed() -> bool {
         crate::layout::current_layout().is_some()
     }
+    fn input_allowed_in(focus: Option<&Self::Focus>) -> bool {
+        !focus.is_some_and(|f| f.blocked) && Self::input_allowed()
+    }
     fn replacement_allowed() -> bool {
         crate::layout::fresh_layout().is_some()
     }
-    fn input_block_reason() -> &'static str {
+    fn input_block_reason(focus: Option<&Self::Focus>) -> &'static str {
+        if focus.is_some_and(|field| field.blocked) {
+            return "Protected text field — correction resumes in an ordinary editable field.";
+        }
         "Keyboard mapping unavailable or unsupported — use standard US and Hebrew layouts; GNOME Wayland also needs the ReCast Shell extension."
     }
     fn selection(focus: &Self::Focus) -> Option<engine::Selection> {
-        let target = crate::layout::desktop::focus()?;
+        let target = focus.control.as_deref()?;
         if Self::focus().as_ref() != Some(focus) {
             return None;
         }
         let value = crate::layout::desktop::request(
-            serde_json::json!({"action":"selection","focus":target.id}),
+            serde_json::json!({"action":"selection","focus":target}),
         )?;
         desktop_selection(value)
     }
@@ -350,12 +356,12 @@ impl Platform for Linux {
         text: &str,
         generation: u64,
     ) -> Option<engine::Selection> {
-        let target = crate::layout::desktop::focus()?;
+        let target = focus.control.as_deref()?;
         if !engine.replacement_valid(generation) || Self::focus().as_ref() != Some(focus) {
             return None;
         }
         let value = crate::layout::desktop::request(
-            serde_json::json!({"action":"replace", "focus":target.id,
+            serde_json::json!({"action":"replace", "focus":target,
             "expected":{"start":expected.start,"length":expected.length,"text":expected.text}, "text":text}),
         )?;
         desktop_selection(value)
@@ -385,7 +391,11 @@ impl Platform for Linux {
         if !engine.wait_for_capture(generation, crate::timing::injection().held_release_timeout) {
             return false;
         }
-        if let Some(target) = crate::layout::desktop::replacement_target() {
+        let Some(focus) = engine.replacement_focus(generation) else {
+            return false;
+        };
+        let control = focus.as_ref().and_then(|f| f.control.as_deref());
+        if let Some(target) = crate::layout::desktop::replacement_target(control) {
             let crate::layout::desktop::ReplacementTarget::Native(target) = target else {
                 return false;
             };

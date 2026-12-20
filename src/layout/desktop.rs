@@ -1,10 +1,25 @@
 //! Optional AT-SPI adapter, isolated from the keyboard process and bounded by deadlines.
+use nix::poll::{poll, PollFd, PollFlags};
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+// Wait for the pipe instead of charging a 1 ms sleep to every focus query.
+// The outer nonblocking loop checks the absolute deadline after each wakeup.
+fn wait_ready(fd: &impl std::os::fd::AsFd, events: PollFlags, deadline: Instant) -> Option<()> {
+    let millis = deadline
+        .saturating_duration_since(Instant::now())
+        .as_nanos()
+        .div_ceil(1_000_000);
+    match poll(&mut [PollFd::new(fd, events)], millis.try_into().ok()?) {
+        Ok(0) => None,
+        Ok(_) | Err(nix::errno::Errno::EINTR) => Some(()),
+        Err(_) => None,
+    }
+}
 
 struct Helper {
     child: Child,
@@ -20,13 +35,12 @@ impl Drop for Helper {
 }
 impl Helper {
     fn start() -> Option<Self> {
+        Self::start_with(include_str!("../../scripts/linux_desktop.py"))
+    }
+
+    fn start_with(script: &str) -> Option<Self> {
         let mut child = Command::new("python3")
-            .args([
-                "-I",
-                "-u",
-                "-c",
-                include_str!("../../scripts/linux_desktop.py"),
-            ])
+            .args(["-I", "-u", "-c", script])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -73,7 +87,7 @@ impl Helper {
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1))
+                    wait_ready(&self.output, PollFlags::POLLIN, deadline)?
                 }
                 Err(_) => return None,
             }
@@ -102,7 +116,7 @@ impl Helper {
                 Ok(0) => return None,
                 Ok(count) => remaining = &remaining[count..],
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(1))
+                    wait_ready(&self.input, PollFlags::POLLOUT, deadline)?
                 }
                 Err(_) => return None,
             }
@@ -154,6 +168,8 @@ pub fn focus() -> Option<super::Focus> {
     let value = request(json!({"action":"focus"}))?;
     Some(super::Focus {
         id: value["id"].as_str()?.into(),
+        control: Some(value["id"].as_str()?.into()),
+        blocked: value["blocked"].as_bool()?,
         app: Some(value["app"].as_str()?.into()),
     })
 }
@@ -165,10 +181,77 @@ pub enum ReplacementTarget {
     Blocked,
 }
 
-pub fn replacement_target() -> Option<ReplacementTarget> {
-    let value = request(json!({"action":"replacement_target"}))?;
-    if value["blocked"].as_bool() == Some(true) {
-        return Some(ReplacementTarget::Blocked);
+pub fn replacement_target(control: Option<&str>) -> Option<ReplacementTarget> {
+    classify_target(
+        control,
+        request(json!({"action":"replacement_target"})).as_ref(),
+    )
+}
+
+fn classify_target(control: Option<&str>, reply: Option<&Value>) -> Option<ReplacementTarget> {
+    use ReplacementTarget::*;
+    // A lost reply must never downgrade a known native field to blind replay.
+    let Some(reply) = reply else {
+        return control.map(|_| Blocked);
+    };
+    let Some(id) = reply["id"].as_str() else {
+        return Some(Blocked);
+    };
+    if reply["blocked"] != false || Some(id) != control {
+        return Some(Blocked);
     }
-    Some(ReplacementTarget::Native(value["id"].as_str()?.to_owned()))
+    if reply["unsupported"] == true {
+        return None;
+    }
+    Some(Native(id.to_owned()))
+}
+
+#[test]
+fn native_target_cannot_be_retargeted_or_downgraded() {
+    use ReplacementTarget::*;
+    let field = json!({"id":"a", "blocked":false});
+    let fallback = json!({"id":"a", "blocked":false, "unsupported":true});
+    for reply in [
+        None,
+        Some(&field),
+        Some(&fallback),
+        Some(&json!({"blocked":true})),
+    ] {
+        assert!(matches!(classify_target(Some("b"), reply), Some(Blocked)));
+    }
+    assert!(matches!(classify_target(None, Some(&field)), Some(Blocked)));
+    assert!(matches!(classify_target(Some("a"), Some(&field)), Some(Native(id)) if id == "a"));
+    assert!(classify_target(Some("a"), Some(&fallback)).is_none());
+    assert!(classify_target(None, None).is_none());
+}
+
+#[test]
+#[ignore = "synthetic helper IPC without AT-SPI or a desktop"]
+fn benchmark_helper_roundtrip() {
+    let mut helper = Helper::start_with(
+        r#"
+import json, sys
+print('{"ready":true}')
+for line in sys.stdin:
+    request = json.loads(line)
+    print(json.dumps(dict(sequence=request['sequence'], answer='ok')))
+"#,
+    )
+    .unwrap();
+    let mut samples = Vec::new();
+    for _ in 0..1000 {
+        let start = Instant::now();
+        assert_eq!(
+            helper
+                .request(json!({"action":"focus"}), Duration::from_millis(30))
+                .unwrap(),
+            "ok"
+        );
+        samples.push(start.elapsed());
+    }
+    samples.sort_unstable();
+    eprintln!(
+        "helper IPC n=1000 p50 {:?} p95 {:?} p99 {:?} max {:?}",
+        samples[499], samples[949], samples[989], samples[999]
+    );
 }

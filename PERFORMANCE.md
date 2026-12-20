@@ -161,7 +161,9 @@ Apple describes [executable paging and virtual memory](https://developer.apple.c
 Automatic correction starts only on Space, after a word is finished. Enter clears
 context without an automatic rewrite. Continued typing during replacement is
 buffered and replayed, with cancellation for stale focus or cursor context.
-Automatic search uses one worker with a queue of up to 32 word checks. It skips
+Automatic search lazily starts one worker with a queue of up to 32 word checks.
+The worker sleeps on a channel between bursts and holds no strong reference to
+the idle listener. It skips
 expired checks and gives explicit requests priority. Supported native fields can
 verify edits across up to 32 following characters. Native macOS
 and Windows replacement includes tracked buffered text when it matches, avoiding
@@ -174,7 +176,20 @@ and layout races. No debounce or injection delay was added in the module split.
 
 Focus queries still run on the capture path at word boundaries and the start of
 a new word. Measure their desktop latency before changing validation or adding a
-cache that could weaken focus and application-exclusion guarantees.
+cache that could weaken focus and application-exclusion guarantees. Linux now
+checks the accessible control alongside the compositor window when available.
+The helper pipe waits for readiness with a deadline, avoiding a fixed sleep for
+each request. The extra control lookup still incurs provider latency.
+
+See the [Moonshot measurements](MOONSHOT-REPORT.md) for the synthetic editor,
+helper pipe and idle worker results. Run `make bench` for the gated Space-to-edit
+test and helper echo test. Run the following separately for the simulated held
+Space and continued typing cases, and for a two-second Linux idle sample.
+
+```sh
+cargo test --release --locked --bin recast moonshot_continuation -- --ignored --nocapture
+cargo test --release --locked --bin recast moonshot_idle -- --ignored --nocapture
+```
 
 ## Correctness checks
 

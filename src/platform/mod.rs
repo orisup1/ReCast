@@ -219,12 +219,7 @@ fn status_for<P: engine::Platform>(
         .filter(|(_, id)| app_id.is_some_and(|app| app.eq_ignore_ascii_case(id)))
         .map(|(name, _)| name.as_str())
         .or(app_id);
-    let summary = status_summary::<P>(
-        control,
-        mode,
-        P::requires_focus() && !focus.as_ref().is_some_and(P::has_text_focus),
-        app_name,
-    );
+    let summary = status_summary::<P>(control, mode, focus.as_ref(), app_name);
     let app = focused_app.or_else(|| fallback_app.map(str::to_owned));
     (summary, app.filter(|_| !own_focus))
 }
@@ -232,7 +227,7 @@ fn status_for<P: engine::Platform>(
 fn status_summary<P: engine::Platform>(
     control: &crate::types::AppControl,
     mode: Option<crate::config::AppMode>,
-    waiting_for_focus: bool,
+    focus: Option<&P::Focus>,
     app_name: Option<&str>,
 ) -> String {
     if !control.is_switched_on() {
@@ -250,12 +245,13 @@ fn status_summary<P: engine::Platform>(
     {
         return "Keyboard listener unavailable — check permissions and connected keyboards, then reopen ReCast if needed.".into();
     }
-    if !P::input_allowed() {
-        return P::input_block_reason().into();
+    if !P::input_allowed_in(focus) {
+        return P::input_block_reason(focus).into();
     }
     if let Some(id) = control.paused_app() {
         return format!("Paused in {id} — switch to another application or choose Resume in {id}.");
     }
+    let waiting_for_focus = P::requires_focus() && !focus.is_some_and(P::has_text_focus);
     if waiting_for_focus && app_name.is_none() {
         return "Text focus unavailable — click a text field. If this persists, check ReCast's Accessibility permission. Correction waits for identifiable focus.".into();
     }

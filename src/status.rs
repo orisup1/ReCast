@@ -338,6 +338,23 @@ fn report(control: &AppControl, summary: &str, app: Option<&str>) -> String {
         control.undo_count()
     )
     .unwrap();
+    if let Some(check) = *crate::types::lock_forgiving(&control.last_check) {
+        use crate::types::AutomaticCheck::*;
+        let message = match check {
+            Kept => "Kept the original. Use spelling suggestions to review alternatives.",
+            Ambiguous => "Too little evidence. Use spelling suggestions to review alternatives.",
+            FocusChanged => "Focus changed. Type a fresh word in the intended field.",
+            Unsupported => "Cannot safely reproduce the edit. Try an accessible plain-text field.",
+            Refused => {
+                "Edit canceled before writing. Check focus, keyboard layouts and field support."
+            }
+            Uncertain => "Delivery unconfirmed. Inspect the text before editing again.",
+            Verified => "Editor confirmed the edit.",
+            #[cfg(any(test, not(target_os = "macos")))]
+            Queued => "Sent keyboard input. The editor did not confirm the result.",
+        };
+        writeln!(text, "  last automatic check: {message}").unwrap();
+    }
     #[cfg(target_os = "macos")]
     writeln!(
         text,
@@ -408,6 +425,42 @@ fn diagnostics(control: Option<&AppControl>) -> String {
         || Arc::new(config::Config::from_env()),
         |_| config::Config::global(),
     );
+    if cfg.action_shortcut != "none" {
+        writeln!(
+            out,
+            "  action:         {} to undo an eligible fix. Otherwise it can convert the current word or selection.",
+            cfg.action_gesture()
+        )
+        .unwrap();
+    }
+    if cfg.undo_shortcut == "none" {
+        writeln!(out, "  undo-only:      Choose a separate Ctrl key in Settings > Shortcuts to avoid conversion.").unwrap();
+    } else {
+        let shared = cfg.action_shortcut == "ctrl" || cfg.action_shortcut == cfg.undo_shortcut;
+        writeln!(
+            out,
+            "  undo-only:      Tap {} once{}.",
+            config::modifier_label(&cfg.undo_shortcut),
+            if shared { " and wait 500 ms" } else { "" }
+        )
+        .unwrap();
+    }
+    if !cfg.automatic_spelling_enabled() {
+        writeln!(
+            out,
+            "  spelling off:   Enable spelling and set a nonzero edit distance in Settings."
+        )
+        .unwrap();
+    }
+    if cfg.correction_shortcut == "none" {
+        writeln!(
+            out,
+            "  suggestions:    Assign a spelling shortcut in Settings > Shortcuts."
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "  suggestions:    {}", cfg.correction_gesture()).unwrap();
+    }
     writeln!(out, "\n  settings:").unwrap();
     writeln!(
         out,
@@ -531,6 +584,22 @@ fn on_off(value: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostics_explain_recovery_without_history_text() {
+        let control = AppControl::new_for_test();
+        control.record_fix(
+            "sentinelquartz",
+            "sentineljade",
+            crate::types::FixKind::Spelling,
+        );
+        *control.last_check.lock().unwrap() = Some(crate::types::AutomaticCheck::Uncertain);
+        let text = report(&control, "Active", None);
+        assert!(text.contains("Delivery unconfirmed"));
+        assert!(!text.contains("sentinel"));
+        assert!(text.contains("undo-only"));
+        assert!(text.contains("can convert"));
+    }
 
     #[cfg(unix)]
     #[test]

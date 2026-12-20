@@ -361,6 +361,8 @@ pub fn describe_backend() -> String {
 #[derive(PartialEq)]
 pub struct Focus {
     pub(crate) id: String,
+    pub(crate) control: Option<String>,
+    pub(crate) blocked: bool,
     pub app: Option<String>,
 }
 
@@ -375,10 +377,26 @@ pub fn focus_supported() -> bool {
 }
 
 pub fn focused_target() -> Option<Focus> {
-    // Do not combine identities from independent IPC queries. A busy helper
-    // must not make an unchanged native window appear to change focus.
-    // Native suffix edits separately validate their exact AT-SPI control.
-    native_focused_target().or_else(super::desktop::focus)
+    // Pin the field at capture. Choosing it only when preparing the edit
+    // could target a second field containing the very same word.
+    let window = native_focused_target();
+    if window.is_none() && matches!(backend(), Backend::Hyprland | Backend::Sway) {
+        // A compositor timeout cannot establish the application identity
+        // used for exclusions. Do not substitute a different identity.
+        return None;
+    }
+    resolve_focus(window, super::desktop::focus())
+}
+
+fn resolve_focus(window: Option<Focus>, field: Option<Focus>) -> Option<Focus> {
+    match (window, field) {
+        (Some(mut window), Some(field)) => {
+            window.control = Some(field.id);
+            window.blocked = field.blocked;
+            Some(window)
+        }
+        (window, field) => window.or(field),
+    }
 }
 
 fn native_focused_target() -> Option<Focus> {
@@ -394,6 +412,8 @@ fn native_focused_target() -> Option<Focus> {
                 return None;
             }
             Some(Focus {
+                control: None,
+                blocked: false,
                 id: id.to_string(),
                 app: reply
                     .get("class")
@@ -1103,6 +1123,8 @@ mod sway {
         fn focused(node: &serde_json::Value) -> Option<super::Focus> {
             if node.get("focused").and_then(|v| v.as_bool()) == Some(true) {
                 return Some(super::Focus {
+                    control: None,
+                    blocked: false,
                     id: node.get("id")?.as_u64()?.to_string(),
                     app: node
                         .get("app_id")
@@ -1925,6 +1947,8 @@ mod x11 {
             return None;
         }
         Some(super::Focus {
+            control: None,
+            blocked: false,
             id: window.to_string(),
             app,
         })
@@ -2130,6 +2154,26 @@ mod x11 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_window_field_switch_invalidates_matching_suffix() {
+        let resolve = |id: &str| {
+            let focus = |id: &str| Focus {
+                control: None,
+                blocked: false,
+                id: id.into(),
+                app: Some("editor".into()),
+            };
+            resolve_focus(Some(focus("window")), Some(focus(id)))
+        };
+        // Both controls contain "recieve ". A suffix check alone cannot
+        // distinguish them after a programmatic focus change.
+        assert!(resolve("a11y:session:1") == resolve("a11y:session:1"));
+        assert!(resolve("a11y:session:1") != resolve("a11y:session:2"));
+        let mut missing = resolve("a11y:session:1").unwrap();
+        missing.control = None;
+        assert!(Some(missing) != resolve("a11y:session:1"));
+    }
 
     #[test]
     fn compositor_startup_hints_take_precedence_over_xwayland() {

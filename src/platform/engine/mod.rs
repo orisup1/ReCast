@@ -43,6 +43,9 @@ pub struct Engine<P: Platform> {
     pub en_dict: Dict,
     pub he_dict: Dict,
     pub injector: P::Injector,
+    // Only a wakeup crosses the channel. The bounded queue and cancellation
+    // state stay together under the typing lock.
+    word_worker: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
 }
 
 impl<P: Platform> Engine<P> {
@@ -58,6 +61,7 @@ impl<P: Platform> Engine<P> {
             en_dict,
             he_dict,
             injector,
+            word_worker: std::sync::OnceLock::new(),
         });
         let listener = Arc::downgrade(&engine);
         engine.control.on_capture_change(move |change| {

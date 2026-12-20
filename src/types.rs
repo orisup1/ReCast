@@ -502,6 +502,21 @@ pub(crate) enum CaptureChange {
     CorrectionSettings,
 }
 
+/// Diagnostic categories only. The status endpoint must never receive the
+/// planner's detailed explanation, which can contain the captured word.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AutomaticCheck {
+    Kept,
+    Ambiguous,
+    FocusChanged,
+    Unsupported,
+    Refused,
+    Uncertain,
+    Verified,
+    #[cfg(any(test, not(target_os = "macos")))]
+    Queued,
+}
+
 /// Shared runtime state between the keyboard listener and the optional GUI.
 pub struct AppControl {
     pub excluded_apps: Mutex<Vec<String>>,
@@ -526,6 +541,7 @@ pub struct AppControl {
     paused_app: Mutex<Option<String>>,
     history: Mutex<VecDeque<Correction>>,
     pub live_log: LiveLog,
+    pub(crate) last_check: Mutex<Option<AutomaticCheck>>,
 }
 
 impl AppControl {
@@ -553,6 +569,7 @@ impl AppControl {
             paused_app: Mutex::new(None),
             history: Mutex::new(VecDeque::with_capacity(HISTORY_LEN)),
             live_log: LiveLog::new(),
+            last_check: Mutex::new(None),
         }
     }
 

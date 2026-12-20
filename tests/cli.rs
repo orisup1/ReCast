@@ -341,6 +341,11 @@ impl HeldChild {
         let dir = binary.parent().unwrap().join("peer");
         std::fs::create_dir_all(&dir).unwrap();
         let executable = dir.join(binary.file_name().unwrap());
+        // A parallel fork can inherit the writable copy descriptor until exec,
+        // making this spawn fail with ETXTBSY. Match isolated_binary above.
+        #[cfg(target_os = "linux")]
+        std::fs::hard_link(std::env::current_exe().unwrap(), &executable).unwrap();
+        #[cfg(not(target_os = "linux"))]
         std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
         let mut command = Command::new(executable);
         command
@@ -680,7 +685,16 @@ fn explain_previews_both_layouts_and_rejects_invalid_arguments() {
             );
         }
     }
+    for literal in ["--quiet", "--stop"] {
+        let output = preview(&[&format!("--explain={literal}"), "--layout", "en"]);
+        assert!(output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains(&format!("Replacement: {literal:?}"))
+        );
+    }
     for args in [
+        vec!["--explain=", "--layout", "en"],
+        vec!["--explain=--quiet", "--explain", "word", "--layout", "en"],
         vec!["--explain"],
         vec!["--explain", "hello"],
         vec!["--layout", "en"],
@@ -901,6 +915,24 @@ fn status_reports_numeric_fallbacks_and_application_exclusions() {
         command.arg("--status");
         command
     };
+    for (action, instruction) in [
+        ("left_ctrl", "Tap Right Ctrl once."),
+        ("ctrl", "Tap Right Ctrl once and wait 500 ms."),
+    ] {
+        let output = status()
+            .env("RECAST_ACTION_SHORTCUT", action)
+            .env("RECAST_UNDO_SHORTCUT", "right_ctrl")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.contains("undo-only:") && line.ends_with(instruction)),
+            "{stdout}"
+        );
+    }
     for value in ["4", "256", "-1", "l"] {
         let output = status()
             .env("RECAST_SPELL", "1")

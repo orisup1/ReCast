@@ -12,6 +12,9 @@ ReCast removed raw occurrence counts, preserving the word order as rank in
 en_freq.txt and he_freq.txt. ReCast also added the two-letter and longer words
 consisting solely of Hebrew letters from the Hebrew list to he_dict.txt. The
 rank lists and these dictionary additions are distributed under CC BY-SA 4.0.
+The fourth line of tests/data/moonshot-titles.txt samples English entries,
+capitalizes them and adds synthetic extra-letter variants for testing. This
+derived panel is also distributed under CC BY-SA 4.0.
 The full license text is included in licenses/hebrew-wiktionary.txt.
 
 FrequencyWords generated the lists from the tokenized OpenSubtitles2018 corpus
