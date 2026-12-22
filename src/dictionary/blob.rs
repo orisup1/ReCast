@@ -8,7 +8,9 @@ pub struct Dict {
 
 #[derive(Clone, Copy)]
 pub struct Freq {
-    pub(super) blob: &'static str,
+    words: &'static str,
+    // Each record holds the exclusive UTF-8 end offset and the source rank.
+    records: &'static [[u8; 8]],
     index: PrefixIndex,
 }
 
@@ -80,66 +82,81 @@ impl Dict {
 }
 
 impl Freq {
-    #[cfg(test)]
-    pub const fn new(blob: &'static str) -> Self {
-        Self {
-            blob,
-            index: PrefixIndex::NONE,
+    fn end(self, i: usize) -> usize {
+        u32::from_le_bytes(self.records[i][..4].try_into().unwrap()) as usize
+    }
+
+    fn word(self, i: usize) -> &'static str {
+        let start = if i == 0 { 0 } else { self.end(i - 1) };
+        &self.words[start..self.end(i)]
+    }
+
+    fn rank_at(self, i: usize) -> u32 {
+        u32::from_le_bytes(self.records[i][4..].try_into().unwrap())
+    }
+
+    // One- and two-letter runs already start on the first matching word.
+    // Longer prefixes and unindexed input still need a binary search.
+    fn prefix_run(self, prefix: &str) -> std::ops::Range<usize> {
+        let mut run = self.index.range(prefix, self.records.len());
+        if !run.is_empty() && !self.word(run.start).starts_with(prefix) {
+            let mut high = run.end;
+            while run.start < high {
+                let mid = run.start + (high - run.start) / 2;
+                if self.word(mid) < prefix {
+                    run.start = mid + 1;
+                } else {
+                    high = mid;
+                }
+            }
         }
+        run
     }
 
     pub fn rank(self, word: &str) -> Option<u32> {
         let word = super::quotes::canonical(word);
-        let word = word.as_ref();
-        let range = self.index.range(word, self.blob.len());
-        let line = lookup(&self.blob.as_bytes()[range], word.as_bytes())?;
-        let tab = line.iter().position(|&byte| byte == b'\t')?;
-        parse_rank(&line[tab + 1..])
+        let i = self.prefix_run(&word).next()?;
+        (self.word(i) == word).then(|| self.rank_at(i))
     }
 
     pub fn for_each_with_prefix(self, prefix: &str, mut visit: impl FnMut(&str, u32)) {
         let prefix = super::quotes::canonical(prefix);
-        let prefix = prefix.as_ref();
-        let range = self.index.range(prefix, self.blob.len());
-        let blob = &self.blob.as_bytes()[range];
-        let mut pos = lower_bound(blob, prefix.as_bytes());
-        while pos < blob.len() {
-            let end = pos
-                + blob[pos..]
-                    .iter()
-                    .position(|&byte| byte == b'\n')
-                    .unwrap_or(blob.len() - pos);
-            let line = &blob[pos..end];
-            let key = key_of(line);
-            if !key.starts_with(prefix.as_bytes()) {
-                return;
+        for i in self.prefix_run(&prefix) {
+            let word = self.word(i);
+            if !word.starts_with(prefix.as_ref()) {
+                break;
             }
-            if let (Ok(word), Some(rank)) = (
-                std::str::from_utf8(key),
-                line.get(key.len() + 1..).and_then(parse_rank),
-            ) {
-                visit(word, rank);
-            }
-            pos = end + 1;
+            visit(word, self.rank_at(i));
         }
     }
 }
 
-fn key_of(line: &[u8]) -> &[u8] {
-    match line.iter().position(|&byte| byte == b'\t') {
-        Some(index) => &line[..index],
-        None => line,
-    }
-}
+#[cfg(test)]
+impl Freq {
+    pub(crate) const EMPTY: Self = Self {
+        words: "",
+        records: &[],
+        index: PrefixIndex::NONE,
+    };
 
-fn parse_rank(bytes: &[u8]) -> Option<u32> {
-    let mut rank = 0u32;
-    for &byte in bytes {
-        rank = rank
-            .checked_mul(10)?
-            .checked_add(byte.checked_sub(b'0')? as u32)?;
+    pub(crate) fn of(entries: &[(&str, u32)]) -> Self {
+        let mut entries = entries.to_vec();
+        entries.sort_unstable();
+        let mut words = String::new();
+        let mut records = Vec::new();
+        for (word, rank) in entries {
+            words.push_str(word);
+            let mut record = [0; 8];
+            record[..4].copy_from_slice(&(words.len() as u32).to_le_bytes());
+            record[4..].copy_from_slice(&rank.to_le_bytes());
+            records.push(record);
+        }
+        Self {
+            words: words.leak(),
+            records: records.leak(),
+            index: PrefixIndex::NONE,
+        }
     }
-    Some(rank)
 }
 
 fn lookup<'a>(blob: &'a [u8], needle: &[u8]) -> Option<&'a [u8]> {
@@ -156,7 +173,7 @@ fn lookup<'a>(blob: &'a [u8], needle: &[u8]) -> Option<&'a [u8]> {
                 .position(|&byte| byte == b'\n')
                 .unwrap_or(blob.len() - start);
         let line = &blob[start..end];
-        match key_of(line).cmp(needle) {
+        match line.cmp(needle) {
             std::cmp::Ordering::Less => low = end + 1,
             std::cmp::Ordering::Greater => high = start,
             std::cmp::Ordering::Equal => return Some(line),
@@ -178,7 +195,7 @@ fn lower_bound(blob: &[u8], needle: &[u8]) -> usize {
                 .iter()
                 .position(|&byte| byte == b'\n')
                 .unwrap_or(blob.len() - start);
-        if key_of(&blob[start..end]) < needle {
+        if &blob[start..end] < needle {
             low = end + 1;
         } else {
             high = start;
@@ -211,7 +228,10 @@ pub const fn he_dict() -> Dict {
 
 pub const fn en_freq() -> Freq {
     Freq {
-        blob: include_str!(concat!(env!("OUT_DIR"), "/en_freq.blob")),
+        words: include_str!(concat!(env!("OUT_DIR"), "/en_freq.blob")),
+        records: include_bytes!(concat!(env!("OUT_DIR"), "/en_freq.ranks"))
+            .as_chunks::<8>()
+            .0,
         index: PrefixIndex {
             ranges: include_bytes!(concat!(env!("OUT_DIR"), "/en_freq.prefix")),
             first: 'a',
@@ -222,7 +242,10 @@ pub const fn en_freq() -> Freq {
 
 pub const fn he_freq() -> Freq {
     Freq {
-        blob: include_str!(concat!(env!("OUT_DIR"), "/he_freq.blob")),
+        words: include_str!(concat!(env!("OUT_DIR"), "/he_freq.blob")),
+        records: include_bytes!(concat!(env!("OUT_DIR"), "/he_freq.ranks"))
+            .as_chunks::<8>()
+            .0,
         index: PrefixIndex {
             ranges: include_bytes!(concat!(env!("OUT_DIR"), "/he_freq.prefix")),
             first: 'א',
@@ -284,10 +307,38 @@ mod tests {
                 assert!(!dict.contains(&absent), "{absent:?}");
             }
         }
-        for freq in [en_freq(), he_freq()] {
-            for line in freq.blob.lines() {
-                let (word, rank) = line.split_once('\t').unwrap();
-                assert_eq!(freq.rank(word), Some(rank.parse().unwrap()), "{word}");
+    }
+
+    #[test]
+    fn frequency_records_match_every_source_rank_in_sorted_order() {
+        use std::collections::BTreeMap;
+        for (freq, source, fold) in [
+            (en_freq(), include_str!("../../en_freq.txt"), true),
+            (he_freq(), include_str!("../../he_freq.txt"), false),
+        ] {
+            let mut expected = BTreeMap::new();
+            for (rank, word) in source
+                .lines()
+                .map(str::trim)
+                .filter(|w| !w.is_empty())
+                .enumerate()
+            {
+                let mut word = super::super::quotes::canonical(word).into_owned();
+                if fold {
+                    word.make_ascii_lowercase();
+                }
+                let stripped = word.replace(['\'', '"'], "");
+                if !stripped.is_empty() {
+                    expected.entry(stripped).or_insert(rank as u32);
+                }
+                expected.entry(word).or_insert(rank as u32);
+            }
+            assert_eq!(freq.records.len(), expected.len());
+            assert_eq!(freq.end(freq.records.len() - 1), freq.words.len());
+            for (i, (word, rank)) in expected.into_iter().enumerate() {
+                assert_eq!(freq.word(i), word);
+                assert_eq!(freq.rank_at(i), rank);
+                assert_eq!(freq.rank(&word), Some(rank), "{word}");
             }
         }
     }
@@ -317,7 +368,10 @@ mod tests {
             }
         }
         for freq in [en_freq(), he_freq()] {
-            let plain = Freq::new(freq.blob);
+            let plain = Freq {
+                index: PrefixIndex::NONE,
+                ..freq
+            };
             let collect = |freq: Freq, prefix: &str| {
                 let mut found = Vec::new();
                 freq.for_each_with_prefix(prefix, |word, rank| {

@@ -1902,7 +1902,7 @@ mod tests {
     #[test]
     fn zero_minimum_length_still_rejects_an_empty_word() {
         assert_eq!(
-            correct_with("", Dict::new("hello"), Freq::new("hello\t0"), 0, 100, 3),
+            correct_with("", Dict::new("hello"), Freq::of(&[("hello", 0)]), 0, 100, 3),
             None
         );
     }

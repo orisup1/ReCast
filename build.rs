@@ -9,14 +9,12 @@
 // builds a `HashSet`, so ~100 MB of hash-table heap becomes zero, and the
 // several hundred milliseconds of startup parsing become nothing at all.
 //
-// Output formats (all written to `OUT_DIR`, all `\n`-separated, all sorted by
-// byte order so a binary search over the lines is valid):
-//
+// Sorted output in OUT_DIR, read directly from executable data:
 //   *_dict.blob   one word per line
-//   *_freq.blob   `word\trank` per line, rank = 0-based line index in the
-//                 source file (lower = more common)
-//   *.prefix      little-endian u32 start/end offsets for one- and two-letter
-//                 runs; these indexes remain read-only executable data
+//   *_freq.blob   concatenated UTF-8 words
+//   *_freq.ranks  little-endian u32 pairs (exclusive byte end, source rank)
+//   *.prefix      little-endian u32 ranges for one- and two-letter prefixes,
+//                 in dictionary bytes or frequency records respectively
 //
 // ── Windows resources ───────────────────────────────────────────────────────
 // Turns the Windows binary into a "full app": the executable carries the ReCast
@@ -79,11 +77,25 @@ fn prepare_dictionaries() {
         }
         words.sort_unstable();
         words.dedup();
-        write_blob(&out_dir.join(dst), &words.join("\n"), src);
+        let path = out_dir.join(dst);
+        let blob = words.join("\n");
+        write(&path, &blob);
+        if src != "en_tech.txt" {
+            let mut offset = 0;
+            write_prefix_index(
+                &path,
+                src,
+                blob.split_inclusive('\n').map(|line| {
+                    let start = offset;
+                    offset += line.len();
+                    (line, start, offset)
+                }),
+            );
+        }
     }
 
-    // Frequency lists: the rank *is* the line index, so sorting by word means
-    // the rank has to be written out alongside it.
+    // Preserve the source rank through sorting. A fixed-size record lets
+    // spelling scans step directly to the next word and read its rank.
     for (src, dst, fold) in [
         ("en_freq.txt", "en_freq.blob", true),
         ("he_freq.txt", "he_freq.blob", false),
@@ -113,15 +125,26 @@ fn prepare_dictionaries() {
         }
         let mut entries: Vec<(String, u32)> = best.into_iter().collect();
         entries.sort_unstable();
-        let mut blob = String::with_capacity(entries.len() * 12);
+        let path = out_dir.join(dst);
+        let mut words = String::with_capacity(content.len());
+        let mut records = Vec::with_capacity(entries.len() * 8);
         for (word, rank) in &entries {
-            blob.push_str(word);
-            blob.push('\t');
-            blob.push_str(&rank.to_string());
-            blob.push('\n');
+            words.push_str(word);
+            let end = u32::try_from(words.len()).expect("frequency words exceed 4 GiB");
+            records.extend_from_slice(&end.to_le_bytes());
+            records.extend_from_slice(&rank.to_le_bytes());
         }
-        blob.pop(); // no trailing newline: every line is a real entry
-        write_blob(&out_dir.join(dst), &blob, src);
+        write(&path, &words);
+        std::fs::write(path.with_extension("ranks"), records)
+            .unwrap_or_else(|e| panic!("writing ranks for {src}: {e}"));
+        write_prefix_index(
+            &path,
+            src,
+            entries
+                .iter()
+                .enumerate()
+                .map(|(i, (word, _))| (word.as_str(), i, i + 1)),
+        );
     }
 }
 
@@ -225,11 +248,11 @@ fn write(path: &PathBuf, content: &str) {
 
 /// Index the supported alphabets without changing the sorted text or folding.
 /// Each row contains the whole first-letter run, then its second-letter runs.
-fn write_blob(path: &PathBuf, content: &str, source: &str) {
-    write(path, content);
-    if source == "en_tech.txt" {
-        return;
-    }
+fn write_prefix_index<'a>(
+    path: &std::path::Path,
+    source: &str,
+    entries: impl Iterator<Item = (&'a str, usize, usize)>,
+) {
     let (first, letters) = if source.starts_with("en_") {
         ('a', 26usize)
     } else {
@@ -242,12 +265,11 @@ fn write_blob(path: &PathBuf, content: &str, source: &str) {
             .filter(|&index| index < letters)
     };
     let mut ranges = vec![(0u32, 0u32); letters * (letters + 1)];
-    let mut offset = 0usize;
-    for line in content.split_inclusive('\n') {
-        let mut chars = line.chars();
+    for (word, start, end) in entries {
+        let mut chars = word.chars();
         if let Some(row) = chars.next().and_then(letter_index) {
-            let start = u32::try_from(offset).expect("dictionary exceeds 4 GiB");
-            let end = u32::try_from(offset + line.len()).expect("dictionary exceeds 4 GiB");
+            let start = u32::try_from(start).expect("prefix start exceeds u32");
+            let end = u32::try_from(end).expect("prefix end exceeds u32");
             let mut extend = |slot: usize| {
                 let range = &mut ranges[row * (letters + 1) + slot];
                 if range.1 == 0 {
@@ -260,7 +282,6 @@ fn write_blob(path: &PathBuf, content: &str, source: &str) {
                 extend(column + 1);
             }
         }
-        offset += line.len();
     }
     let bytes: Vec<u8> = ranges
         .into_iter()

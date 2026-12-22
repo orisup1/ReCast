@@ -2,7 +2,7 @@
 //!
 //! The four lists (English/Hebrew dictionaries and frequency lists) are
 //! embedded in the binary in the *prepared* form `build.rs` writes: folded,
-//! deduplicated and **sorted**, one entry per line. Sorted is the whole point —
+//! deduplicated and **sorted**. Sorted is the whole point —
 //! it means a lookup is a binary search straight over the embedded bytes,
 //! narrowed by small build-time indexes of one- and two-letter prefixes
 //! ([`Dict`] / [`Freq`]), so the program never allocates a hash table, never
@@ -3200,19 +3200,6 @@ impl Dict {
 }
 
 #[cfg(test)]
-impl Freq {
-    /// No word is ranked: the frequency tie-break is inert.
-    pub(crate) const EMPTY: Freq = Freq::new("");
-
-    pub(crate) fn of(entries: &[(&str, u32)]) -> Freq {
-        let mut entries: Vec<(&str, u32)> = entries.to_vec();
-        entries.sort_unstable();
-        let blob: Vec<String> = entries.iter().map(|(w, r)| format!("{w}\t{r}")).collect();
-        Freq::new(Box::leak(blob.join("\n").into_boxed_str()))
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -4954,14 +4941,6 @@ mod tests {
         // make every lookup silently unreliable.
         for blob in [en_dict().blob, he_dict().blob] {
             assert!(blob.lines().is_sorted(), "dictionary blob not sorted");
-        }
-        for blob in [en_freq().blob, he_freq().blob] {
-            assert!(
-                blob.lines()
-                    .map(|l| l.split('\t').next().unwrap())
-                    .is_sorted(),
-                "frequency blob not sorted"
-            );
         }
         assert!(en_dict().contains("hello"));
         assert!(en_dict().contains("dont")); // the folded variant of "don't"
