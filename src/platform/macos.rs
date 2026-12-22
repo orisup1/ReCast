@@ -87,7 +87,7 @@ impl Platform for Mac {
         if target_layout.is_none() {
             return true;
         }
-        if begin_injection(engine, generation).is_none() {
+        if begin_injection(engine, generation, None).is_none() {
             return false;
         }
         plan.preserves_buffered_layout(&engine.buffered(), Self::current_layout(), target_layout)
@@ -625,23 +625,31 @@ fn deferred_input() -> &'static Mutex<NativeDeferredInput> {
     INPUT.get_or_init(|| Mutex::new(NativeDeferredInput::default()))
 }
 
-fn begin_injection(engine: &Engine<Mac>, generation: u64) -> Option<()> {
+fn begin_injection(
+    engine: &Engine<Mac>,
+    generation: u64,
+    expected: Option<&[Typed]>,
+) -> Option<()> {
     // Layout changes and Spotlight acceptance already reserved their marker.
     let reserved = crate::types::lock_forgiving(deferred_input()).reserved;
     if reserved {
-        return engine.can_defer_input(generation).then_some(());
+        return engine.can_defer_input(generation, expected).then_some(());
     }
     // A slow AX focus reply must not block the event tap. Serialize just
     // the local cancellation check and the handoff with physical capture.
     if !engine.replacement_valid(generation) {
         return None;
     }
-    dispatch::Queue::main().exec_sync(|| arm_deferred_input(engine, generation))
+    dispatch::Queue::main().exec_sync(|| arm_deferred_input(engine, generation, expected))
 }
 
 /// Main thread only. Retain any acceptance event queued before the worker starts.
-fn arm_deferred_input(engine: &Engine<Mac>, generation: u64) -> Option<()> {
-    if secure_input_active() || !engine.can_defer_input(generation) {
+fn arm_deferred_input(
+    engine: &Engine<Mac>,
+    generation: u64,
+    expected: Option<&[Typed]>,
+) -> Option<()> {
+    if secure_input_active() || !engine.can_defer_input(generation, expected) {
         return None;
     }
     let mut input = crate::types::lock_forgiving(deferred_input());
@@ -883,7 +891,7 @@ unsafe extern "C" fn tap_callback(
         {
             if let Some(generation) = ctx.commit_preview() {
                 if ctx.replacement_valid(generation)
-                    && arm_deferred_input(ctx, generation).is_some()
+                    && arm_deferred_input(ctx, generation, None).is_some()
                 {
                     // Spotlight must not commit its own inline autocomplete first.
                     let event = core_foundation_sys::base::CFRetain(cg_event.cast()).cast_mut();
@@ -1445,7 +1453,7 @@ fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Inje
     let stage = std::cell::Cell::new("editor unavailable");
     let result = if app.as_deref() == Some("com.apple.Spotlight") {
         // Spotlight's inline completion can change with each keystroke.
-        begin_injection(engine, generation)?;
+        begin_injection(engine, generation, None)?;
         let edit = capture()?;
         stage.set("Spotlight query could not be verified");
         replace_spotlight_query(
@@ -1638,7 +1646,7 @@ fn replace_selected_text(
         string::CFString,
     };
     use core_foundation_sys::base::CFRange;
-    begin_injection(engine, generation)?;
+    begin_injection(engine, generation, None)?;
     let text_attribute = CFString::new("AXSelectedText");
     let range_attribute = CFString::new("AXSelectedTextRange");
     unsafe {
@@ -2203,12 +2211,22 @@ mod setup_tests {
             Arc::new(AppControl::new_for_test()),
             AtomicBool::new(false),
         );
-        assert!(!engine.can_defer_input(0));
+        assert!(!engine.can_defer_input(0, None));
         crate::types::lock_forgiving(&engine.state).is_replacing = true;
-        assert!(engine.can_defer_input(0));
+        assert!(engine.can_defer_input(0, Some(&[])));
+        let typed = Typed {
+            key: Key::KeyN,
+            shift: true,
+        };
+        crate::types::lock_forgiving(&engine.state)
+            .buffered_keys
+            .push(typed);
+        assert!(!engine.can_defer_input(0, Some(&[])));
+        assert!(engine.can_defer_input(0, Some(&[typed])));
+        assert!(engine.can_defer_input(0, None));
         engine.mouse_click();
-        assert!(!engine.can_defer_input(0));
-        assert!(!engine.can_defer_input(1));
+        assert!(!engine.can_defer_input(0, None));
+        assert!(!engine.can_defer_input(1, None));
     }
 
     #[test]

@@ -113,9 +113,12 @@ impl<P: Platform> Engine<P> {
     /// Last local check on the event-tap thread. The worker validates the
     /// native focus and layout before dispatch and again before writing.
     #[cfg(target_os = "macos")]
-    pub fn can_defer_input(&self, generation: u64) -> bool {
+    pub fn can_defer_input(&self, generation: u64, expected: Option<&[Typed<P::Key>]>) -> bool {
         let st = self.lock();
-        st.generation == generation && st.captures_replacement() && self.control.is_enabled()
+        st.generation == generation
+            && st.captures_replacement()
+            && self.control.is_enabled()
+            && expected.is_none_or(|keys| keys == &*st.buffered_keys)
     }
 
     #[cfg(target_os = "macos")]

@@ -845,29 +845,30 @@ fn exposes_dom_attributes(focus: &Focus) -> bool {
     })
 }
 
-// Let the first editor read overlap ordinary typing. Freeze once, before
-// selection, then discard both text and offsets if the user typed meanwhile.
-// No read after the freeze can cause another attempt at a write.
+// Keep typing live while the editor catches up. The event tap arms the
+// hold only if the keys still match, including keys typed while dispatching
+// to the main queue. Each retry consumes at least one more buffered key.
 fn freeze_edit<T>(
     capture: impl Fn() -> Option<WordEdit>,
     mut read: impl FnMut(&WordEdit) -> Option<T>,
-    freeze: impl FnOnce() -> Option<()>,
+    mut freeze: impl FnMut(&[Typed]) -> Option<()>,
 ) -> Option<(WordEdit, T)> {
-    let before = capture()?;
-    let first = read(&before);
-    if first.is_none() && before.buffered == capture()?.buffered {
-        return None;
+    let mut edit = capture()?;
+    loop {
+        if let Some(matched) = read(&edit) {
+            if freeze(&edit.buffered).is_some() {
+                return Some((edit, matched));
+            }
+        }
+        let next = capture()?;
+        if next.buffered.len() <= edit.buffered.len()
+            || next.buffered.len() > crate::types::MAX_WORD_KEYS
+            || !next.buffered.starts_with(&edit.buffered)
+        {
+            return None;
+        }
+        edit = next;
     }
-    freeze()?;
-    let after = capture()?;
-    if before.buffered == after.buffered {
-        return Some((before, first?));
-    }
-    if !after.buffered.starts_with(&before.buffered) {
-        return None;
-    }
-    let fresh = read(&after)?;
-    Some((after, fresh))
 }
 
 /// Confirm the exact selection before writing through accessibility or keyboard input.
@@ -904,7 +905,7 @@ pub(super) fn replace_expected_suffix(
             source.set(None);
             match_suffix(&edit.expected, || {
                 // Stop waiting for an obsolete caret as soon as typing advances.
-                if engine.buffered() != edit.buffered {
+                if !engine.can_defer_input(generation, Some(&edit.buffered)) {
                     return None;
                 }
                 let value = text_snapshot(
@@ -918,7 +919,7 @@ pub(super) fn replace_expected_suffix(
                 Some(value)
             })
         },
-        || begin_injection(engine, generation),
+        |keys| begin_injection(engine, generation, Some(keys)),
     )?;
     let expected = edit.expected.as_str();
     let replacement = edit.replacement.as_str();
@@ -1402,23 +1403,35 @@ mod suffix_edit_tests {
             let (edit, latest) = freeze_edit(
                 || WordEdit::capture(&plan, Language::English, buffer.borrow().clone()),
                 |edit| {
-                    if held.get() {
-                        assert_eq!(edit.expected, format!("{before} No"));
-                        return Some("new offsets");
+                    assert!(!held.get(), "waiting for editor with input held");
+                    match edit.buffered.len() {
+                        0 => {
+                            assert_eq!(edit.expected, plan.expected);
+                            buffer.borrow_mut().push(Typed {
+                                key: Key::KeyN,
+                                shift: true,
+                            });
+                            None // The editor has already advanced past the first read.
+                        }
+                        1 => Some("stale offsets"),
+                        2 => {
+                            assert_eq!(edit.expected, format!("{before} No"));
+                            Some("new offsets")
+                        }
+                        _ => unreachable!(),
                     }
-                    assert_eq!(edit.expected, plan.expected);
-                    buffer.borrow_mut().push(Typed {
-                        key: Key::KeyN,
-                        shift: true,
-                    });
-                    Some("stale offsets")
                 },
-                || {
+                |expected| {
                     // A second event can arrive while the main queue is busy.
-                    buffer.borrow_mut().push(Typed {
-                        key: Key::KeyO,
-                        shift: false,
-                    });
+                    if expected.len() == 1 {
+                        buffer.borrow_mut().push(Typed {
+                            key: Key::KeyO,
+                            shift: false,
+                        });
+                    }
+                    if expected != buffer.borrow().as_slice() {
+                        return None;
+                    }
                     assert!(!held.replace(true));
                     Some(())
                 },
@@ -1495,7 +1508,8 @@ mod suffix_edit_tests {
                         ))
                     })
                 },
-                || {
+                |keys| {
+                    assert!(keys.is_empty());
                     assert!(!cancel);
                     assert_eq!(reads.get(), 3);
                     held.set(true);
@@ -1527,21 +1541,21 @@ mod suffix_edit_tests {
                 }],
             )
         };
-        let (_, first) = freeze_edit(capture, |_| Some("current"), || Some(())).unwrap();
+        let (_, first) = freeze_edit(capture, |_| Some("current"), |_| Some(())).unwrap();
         assert_eq!(first, "current");
         assert!(freeze_edit(
             capture,
             |_| None::<()>,
-            || panic!("held input for an unavailable editor")
+            |_| panic!("held input for an unavailable editor")
         )
         .is_none());
-        assert!(freeze_edit(capture, |_| Some(()), || None).is_none());
+        assert!(freeze_edit(capture, |_| Some(()), |_| None).is_none());
         assert!(freeze_edit(
             capture,
             |_| Some(()),
-            || {
+            |_| {
                 key.set(Key::KeyB);
-                Some(())
+                None
             }
         )
         .is_none());
