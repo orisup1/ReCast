@@ -1,5 +1,72 @@
 # Correction performance
 
+## Correction latency on Apple Silicon
+
+The search tests compared `eb67981` and `6a248a4` on an Apple M1 running
+macOS 14.8.9. The table gives the median of six release runs per revision.
+The order alternated between pairs. These benchmarks call the search
+functions directly, excluding scheduling, editor response and display refresh.
+
+| Workload | Samples per run | Before | After |
+| --- | ---: | ---: | ---: |
+| Mixed English spelling, p50 | 1,000 | 0.529 ms | 0.215 ms |
+| Mixed English spelling, p95 | 1,000 | 2.723 ms | 1.276 ms |
+| English spelling with phrase context, p95 | 200 | 5.497 ms | 1.881 ms |
+| Hebrew spelling with phrase context, p95 | 200 | 0.332 ms | 0.182 ms |
+| Explicit dictionary correction, English and Hebrew, mean | 30 | 7.543 ms | 4.485 ms |
+
+The frequency lists now store UTF-8 word boundaries and ranks as pairs of
+32-bit integers. This adds 122,299 bytes of read-only data across both
+languages. Tests reconstruct all 100,059 sorted entries from the source lists
+and check rank lookup. English search skips alignments that cannot meet the
+existing cost and rank limits. Hebrew search reuses strings and candidate
+buffers. The calibration reports matched across the three corpora, with and
+without phrase context, including the threshold variations.
+
+Run these commands on each revision with the same compiler and settings.
+
+```sh
+for test in benchmark_spelling_latency_distribution benchmark_intent_latency_distribution \
+            benchmark_explicit_dictionary_correction benchmark_moonshot_delivery
+do
+    cargo test --locked --release --bin recast "$test" -- --ignored --nocapture --test-threads=1
+done
+make calibrate
+```
+
+### Editor delivery
+
+The simulated editor measured Space press to buffer mutation for `recieve `.
+Across 18 paired runs of 500 warm trials per revision, median p50 fell from
+487 to 193 µs, p95 from 669 to 311 µs and p99 from 851 to 390 µs. The slowest
+individual trials were 15.17 ms before and 11.02 ms after. The latter spent
+10.80 ms in the search interval, which includes thread scheduling. The
+measurements cannot isolate the cause of an individual stall.
+
+A separate offscreen probe compared macOS delivery in `eb67981` and `02eaab9`.
+It used hidden plain and rich `NSTextView` controls, supplied the fixture's
+focused element and ran the event-tap handoff inline. Any keyboard fallback
+would have failed the trial. The probe used optimization level 2. Each
+run used ten spelling, undo, layout and completion edits in both controls,
+with four warmup rounds and 60 measured rounds. All 21,600 measured edits
+per revision produced one text change and the expected surrounding text and
+caret. The first six pairs showed slower p99 edits (812 to 918 µs). A repeat
+with 12 additional pairs showed faster p99 edits (797 to 676 µs). Across all
+18 pairs, median p50 fell from 665 to 566 µs, p95 from 723 to 609 µs and p99
+from 804 to 678 µs.
+
+For the 840 edits per run with a nonempty selection, the median interval
+between AppKit's selection and text-change notifications fell from 220 to
+163 µs. Live keyboard mapping checks fell from 3.88 to 2.00 µs at the median
+over 2,000 checks per run. ReCast reuses individual key translations only
+while the layout bytes and keyboard type match. It still checks the active
+source and the adapter's expected characters each time.
+
+This probe measures local accessibility work. It excludes real focus
+resolution, event-tap scheduling, cross-process delays and screen painting.
+Use the [native acceptance checks](tests/native-ui.md) for separate apps,
+keyboard-driven composers and other desktops.
+
 ## Linux replacement delivery
 
 Linux first checks whether the focused control supports a verified AT-SPI suffix
@@ -92,7 +159,7 @@ evidence for desktop latency.
 Run `make bench` for release microbenchmarks. The original benchmarks measure
 means over five repeated inputs. The mixed dictionary benchmark samples both
 corpora and compares indexed and unindexed searches within the same binary.
-The spelling distribution benchmark warms its ten inputs, then reports p50, p95,
+The spelling distribution benchmark warms its twelve inputs, then reports p50, p95,
 and maximum over 1,000 samples, including changed openings and long unknown words.
 No benchmark asserts a wall-clock threshold.
 

@@ -19,28 +19,32 @@ completion and undo. The original text remains available for undo.
   tail is too short to distinguish the old and new caret positions, or only
   Shift and arrows can select text, ReCast edits through the caret.
 - During an ordinary same-layout macOS correction, typing continues while
-  ReCast checks the field and waits for the word and Space to appear. If
-  more characters arrive, ReCast checks the extended text before selecting.
-  Input waits during the actual edit. Layout changes and Spotlight acceptance
-  still hold keys earlier to preserve their meaning. A host selection outside
-  the edit is left alone, even when the corrected text has appeared.
+  ReCast waits for the word and Space to appear and prepares the replacement
+  and expected text. The event tap starts holding keys only if the prepared
+  edit includes every key already delivered. When typing advances, ReCast
+  checks the longer text with input still live. It verifies focus, text and
+  caret again before editing. Layout changes and Spotlight acceptance still
+  hold keys earlier to preserve their meaning. An unrelated selection cancels
+  the edit as soon as ReCast observes it.
 - When a correction must end at the caret, keeping the matching prefix still
   helps. Completing `keyb` to `keyboard` can insert just `oard`. Windows
   Unicode Edit and RichEdit controls and keyboard replay on Windows and Linux
   also keep the prefix. For `recieve ` this cuts keyboard replay from eight
   Backspaces and eight typed characters to five of each, including Space.
+- Windows prepares the expected result before selecting text. For single-line
+  Unicode fields, it reads enough to detect an unexpected extra character,
+  then checks the reported length. Multiline text and ANSI controls keep
+  the general readback path.
 - Linux AT-SPI leaves matching letters, spaces and later words in place.
   Correcting `keyboad` inserts only `r`. Undo deletes only that letter.
   For `recieve` it inserts one `e`, verifies the entire captured span, then
   removes the old `e`. A focus change between those calls can leave the
-  extra letter. The helper never deletes against a changed target.
+  extra letter. The helper stops if it detects a change to the target.
 
-An offscreen macOS check applied seven edits to both plain and rich
-`NSTextView` controls through AppKit accessibility setters. All 14 cases
-preserved the surrounding text and finished at the intended caret. For
-`keyboad Next`, AppKit initially left the caret after the inserted `r`, so
-the final caret restoration matters. This checks the edit ranges locally.
-It cannot establish visible flicker or timing in a separate application.
+The [offscreen macOS measurements](PERFORMANCE.md#correction-latency-on-apple-silicon)
+cover plain and rich AppKit text views. Inserting the missing `r` in
+`keyboad Next` can leave the caret just after the `r`. Restoring it to the
+end of `Next` keeps subsequent typing in the right place.
 
 ## Experience and decisions
 
