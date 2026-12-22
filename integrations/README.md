@@ -94,12 +94,13 @@ accessibility implementations can prevent access.
 Selection rescue requires one nonempty selection, at most 64 KiB, in a writable
 non-password control. Offsets use Unicode characters, not UTF-8 bytes. ReCast
 checks the selected text or captured suffix twice before writing to detect host
-corrections and composition changes during a slow read. Replacement inserts
-first, verifies the affected text, then removes the original. If insertion
-fails, the original is never deleted. If deletion fails, the helper attempts to
-remove only the verified insertion. Focus changes, concurrent editing, process
-failure, or timeout can leave both texts; AT-SPI has no atomic replace-selection
-operation. Do not repeat blindly after an interrupted edit. Native undo grouping
+corrections and composition changes during a slow read. A missing or extra run
+of letters requires a single insertion or deletion. For substitutions, ReCast
+inserts first, verifies the affected text, then removes the obsolete characters.
+If insertion fails, the original is never deleted. If deletion fails, the helper
+attempts to remove only the verified insertion. AT-SPI has no atomic replacement
+operation. A focus change, concurrent edit, process failure or timeout can leave
+extra characters in the word. Never retry an interrupted edit blindly. Native undo grouping
 and rich formatting depend on the application. ReCast's second gesture restores
 exact text only after a successfully verified edit.
 

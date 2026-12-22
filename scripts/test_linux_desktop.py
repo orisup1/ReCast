@@ -253,6 +253,10 @@ class SeededSuffixTests(unittest.TestCase):
             suffix = (rng.choice(fragments[1:]) * size)[:size]
             old, new = rng.choice([('recieve ', 'receive '), ('akuo ', 'שלום '),
                                    ('שלוום ', 'שלום '), ('keyboad ', 'keyboard ')])
+            # Fail the operation that actually changes this word. Single edits
+            # no longer insert a copy of the word and then delete the original.
+            add_only = old == 'keyboad '
+            remove_only = old == 'שלוום '
             prefix = rng.choice(fragments) + old * rng.randrange(3)
             tail = rng.choice(fragments)
             old += suffix
@@ -278,32 +282,37 @@ class SeededSuffixTests(unittest.TestCase):
                 old = 'X' + old[1:]
             elif case == 'selection':
                 target.selected = (0, 1, target.value[0])
-            elif case == 'refuse-insert':
-                target.fail_insert = True
-            elif case == 'refuse-delete':
-                target.fail_delete = True
+            elif case in ('refuse-insert', 'refuse-delete'):
+                if remove_only or (case == 'refuse-delete' and not add_only):
+                    target.fail_delete = True
+                else:
+                    target.fail_insert = True
             elif case == 'typing':
-                insert = target.insert
+                operation = 'delete' if remove_only else 'insert'
+                mutate = getattr(target, operation)
 
-                def typing(start, text):
-                    insert(start, text)
+                def typing(*args):
+                    mutate(*args)
                     pos = target.position
                     target.value = target.value[:pos] + '!' + target.value[pos:]
                     target.position += 1
                     return True
 
-                target.insert = typing
+                setattr(target, operation, typing)
+                if remove_only:
+                    expected = prefix + new
                 expected += '!'
             elif case in ('apply', 'lost-ack'):
                 expected = prefix + new
                 if case == 'lost-ack':
-                    delete = target.delete
+                    operation = 'insert' if add_only else 'delete'
+                    mutate = getattr(target, operation)
 
-                    def unconfirmed(start, end):
-                        delete(start, end)
+                    def unconfirmed(*args):
+                        mutate(*args)
                         return False
 
-                    target.delete = unconfirmed
+                    setattr(target, operation, unconfirmed)
 
             writes = []
             applied = replace_suffix(target, old, new, lambda: case != 'lost-focus',
@@ -311,7 +320,7 @@ class SeededSuffixTests(unittest.TestCase):
             counts[case] += 1
             if (target.value != expected + tail or target.caret() != len(expected)
                     or applied != (case == 'apply') or len(writes) > 1
-                    or (case == 'lost-ack' and len(target.deleted) != 1)):
+                    or (case == 'lost-ack' and len(target.deleted) != int(not add_only))):
                 failures[case] += 1
                 if first is None:
                     first = (trial, case, original, target.value, expected + tail)
@@ -423,16 +432,32 @@ class SuffixTests(unittest.TestCase):
             self.assertTrue(replace_suffix(target, replacement, expected, lambda: True))
             self.assertEqual(target.value, 'left ' + expected)
 
-    def test_following_text_is_verified_but_never_inserted_or_deleted(self):
-        for old, new in [('recieve', 'receive'), ('akuo', 'שלום'), ('keyb', 'keyboard')]:
-            for suffix in [' ', '   שלום🙂', ' Next word ']:
-                target = SuffixTarget('left ' + old + suffix)
-                with patch.object(target, 'insert', wraps=target.insert) as insert:
-                    self.assertTrue(replace_suffix(target, old + suffix, new + suffix, lambda: True))
-                    insert.assert_called_once_with(5, new)
-                self.assertEqual(target.deleted, [(5 + len(new), 5 + len(new) + len(old))])
-                self.assertEqual(target.value, 'left ' + new + suffix)
-                self.assertEqual(target.caret(), len(target.value))
+    def test_only_changed_characters_are_written_and_following_text_stays_put(self):
+        for old, new, added, deleted in [
+                ('recieve', 'receive', (3, 'e'), (5, 6)),
+                ('receive', 'recieve', (3, 'i'), (5, 6)),
+                ('akuo', 'שלום', (0, 'שלום'), (4, 8)),
+                ('keyb', 'keyboard', (4, 'oard'), None),
+                ('keyboard', 'keyb', None, (4, 8)),
+                ('keyboad', 'keyboard', (6, 'r'), None),
+                ('תודדה', 'תודה', None, (3, 4)),
+                ('🙂abc', '🙂axc', (2, 'x'), (3, 4)),
+                ('abc', 'abc', None, None)]:
+            for suffix in ['', ' ', '   שלום🙂', ' Next word ']:
+                with self.subTest(old=old, suffix=suffix):
+                    target = SuffixTarget('left ' + old + suffix + '|')
+                    target.position -= 1
+                    with patch.object(target, 'insert', wraps=target.insert) as insert:
+                        self.assertTrue(replace_suffix(target, old + suffix, new + suffix,
+                                                       lambda: True))
+                        if added:
+                            insert.assert_called_once_with(5 + added[0], added[1])
+                        else:
+                            insert.assert_not_called()
+                    self.assertEqual(target.deleted, [] if not deleted else
+                                     [(5 + deleted[0], 5 + deleted[1])])
+                    self.assertEqual(target.value, 'left ' + new + suffix + '|')
+                    self.assertEqual(target.caret(), len(target.value) - 1)
 
     def test_changed_following_text_after_insert_blocks_deletion(self):
         target = SuffixTarget()
@@ -446,7 +471,31 @@ class SuffixTests(unittest.TestCase):
         target.insert = change_suffix
         self.assertFalse(replace_suffix(target, 'recieve Next', 'receive Next', lambda: True))
         self.assertEqual(target.deleted, [])
-        self.assertEqual(target.value, 'left receiverecieve Else')
+        self.assertEqual(target.value, 'left receieve Else')
+
+    def test_changed_prefix_prevents_deletion_and_rollback(self):
+        target = SuffixTarget()
+        insert = target.insert
+
+        def change_prefix(start, text):
+            insert(start, text)
+            target.value = target.value.replace('rec', 'REC')
+            return True
+
+        target.insert = change_prefix
+        self.assertFalse(replace_suffix(target, 'recieve Next', 'receive Next', lambda: True))
+        self.assertEqual(target.deleted, [])
+        self.assertEqual(target.value, 'left RECeieve Next')
+
+    def test_stationary_caret_providers_repair_only_the_verified_final_position(self):
+        for old, new in [('keyboad', 'keyboard'), ('keyboard', 'keyboad'),
+                         ('recieve', 'receive'), ('akuo', 'שלום🙂')]:
+            target = SuffixTarget(old + ' Next')
+            target.insert = Target.insert.__get__(target)
+            target.delete = Target.delete.__get__(target)
+            self.assertTrue(replace_suffix(target, old + ' Next', new + ' Next', lambda: True))
+            self.assertEqual(target.value, new + ' Next')
+            self.assertEqual(target.caret(), len(target.value))
 
     def test_middle_of_document_preserves_trailing_text(self):
         target = SuffixTarget('left recieve right')
@@ -462,21 +511,21 @@ class SuffixTests(unittest.TestCase):
 
         def slow_read(start, end):
             nonlocal focused
-            if 'receive' in target.value:
+            if target.value != 'left recieve Next':
                 focused = False
             return read(start, end)
 
         target.text = slow_read
         self.assertFalse(replace_suffix(target, 'recieve Next', 'receive Next', lambda: focused))
         self.assertEqual(target.deleted, [])
-        self.assertIn('recieve Next', target.value)
+        self.assertEqual(target.value, 'left receieve Next')
 
     def test_selection_changed_during_provider_read_preserves_original(self):
         target = SuffixTarget()
         read = target.text
 
         def select_during_read(start, end):
-            if 'receive' in target.value:
+            if target.value != 'left recieve Next':
                 target.select(0, 4)
             return read(start, end)
 

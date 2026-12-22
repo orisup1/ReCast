@@ -29,9 +29,11 @@ completion and undo. The original text remains available for undo.
   Unicode Edit and RichEdit controls and keyboard replay on Windows and Linux
   also keep the prefix. For `recieve ` this cuts keyboard replay from eight
   Backspaces and eight typed characters to five of each, including Space.
-- Linux AT-SPI keeps the original word intact until it verifies the insertion.
-  It leaves shared spaces and subsequent words in place throughout. The editor
-  may briefly show both words because insertion and deletion are separate.
+- Linux AT-SPI leaves matching letters, spaces and later words in place.
+  Correcting `keyboad` inserts only `r`. Undo deletes only that letter.
+  For `recieve` it inserts one `e`, verifies the entire captured span, then
+  removes the old `e`. A focus change between those calls can leave the
+  extra letter. The helper never deletes against a changed target.
 
 An offscreen macOS check applied seven edits to both plain and rich
 `NSTextView` controls through AppKit accessibility setters. All 14 cases
@@ -278,8 +280,8 @@ therefore compile for every OS. The missing parity was in native adapters:
 AT-SPI has no atomic replace-range operation. A second read of the bounded
 selection or suffix catches same-length changes during the first read, such as
 host autocorrection. A race after the final check remains possible.
-Insertion precedes deletion, with
-range, caret, and focus checks; a verified rollback removes an inserted prefix
+When both operations are needed, insertion precedes deletion, with
+range, caret, and focus checks. A verified rollback removes the inserted text
 when continued typing interrupts the edit. An uncertain native edit never falls
 back to counted key deletion. Keyboard-only Linux controls still cannot promise
 atomic replacement during simultaneous physical input. GNOME Wayland still needs
