@@ -304,7 +304,8 @@ fn search(
     } else {
         24
     };
-    if letters.len() < min_len || word.chars().count() > max_len {
+    let word_len = word.chars().count();
+    if letters.len() < min_len || word_len > max_len {
         result.protection = Some("The word is outside the Hebrew spelling length limits (at most 24 characters automatically, or the tracked word limit for explicit correction).");
         return result;
     }
@@ -324,20 +325,21 @@ fn search(
     }
     let mut candidates = HashMap::<String, RankedCandidate>::new();
     let typo_counts = crate::personal::hebrew_typo_counts();
-    let mut consider = |candidate: Vec<(char, String)>, cost: u32, edits: u8| {
-        let chars: Vec<char> = candidate.iter().map(|(letter, _)| *letter).collect();
-        let text: String = chars.iter().collect();
-        if text == plain
-            || !valid_finals(&chars)
-            || candidate
-                .iter()
-                .map(|(_, marks)| 1 + marks.chars().count())
-                .sum::<usize>()
-                > max_len
-        {
+    // Every edit preserves all attached marks. Reuse the lookup string for the
+    // hundreds of one-letter variants, allocating a display word only on a hit.
+    let decorations = word_len - letters.len();
+    let mut text = String::with_capacity(plain.len() + 2);
+    let mut consider = |candidate: &[(char, String)], cost: u32, edits: u8| {
+        if candidate.len() + decorations > max_len || !valid_finals(candidate) {
             return;
         }
-        let direct_rank = dict.contains(&text).then(|| freq.rank(&text)).flatten();
+        text.clear();
+        text.extend(candidate.iter().map(|(letter, _)| *letter));
+        if text == plain {
+            return;
+        }
+        let known = dict.contains(&text);
+        let direct_rank = known.then(|| freq.rank(&text)).flatten();
         let stem = if direct_rank.is_some() {
             None
         } else {
@@ -353,7 +355,7 @@ fn search(
         };
         let Some(rank) = direct_rank
             .or_else(|| stem.as_ref().map(|(_, rank)| *rank))
-            .or_else(|| (explicit && dict.contains(&text)).then_some(100_000))
+            .or_else(|| (explicit && known).then_some(100_000))
         else {
             return;
         };
@@ -366,7 +368,7 @@ fn search(
         };
         if rank > max_rank {
             if !result.rejected_rank.iter().any(|(word, ..)| word == &text) {
-                result.rejected_rank.push((text, rank, cost));
+                result.rejected_rank.push((text.clone(), rank, cost));
                 result
                     .rejected_rank
                     .sort_by(|a, b| (a.1, a.2, &a.0).cmp(&(b.1, b.2, &b.0)));
@@ -389,10 +391,16 @@ fn search(
             };
         let learned_discount = super::class_discount(typo_class(&plain, &text), typo_counts);
         let score = super::score(cost, rank, &text) - discount - learned_discount;
-        let visible: String = candidate
-            .into_iter()
-            .map(|(letter, marks)| format!("{letter}{marks}"))
-            .collect();
+        let visible = if decorations == 0 {
+            text.clone()
+        } else {
+            let mut visible = String::with_capacity(word.len() + 2);
+            for (letter, marks) in candidate {
+                visible.push(*letter);
+                visible.push_str(marks);
+            }
+            visible
+        };
         let candidate = RankedCandidate {
             evidence: super::Candidate {
                 text: visible.clone(),
@@ -412,6 +420,7 @@ fn search(
             candidates.insert(visible, candidate);
         }
     };
+    let mut replaced = letters.clone();
     for index in 0..letters.len() {
         // Never delete an attached mark or quote along with its letter.
         if letters[index].1.is_empty() {
@@ -423,17 +432,20 @@ fn search(
             if index == deleted.len() && deleted.len() >= min_len.max(4) {
                 cost = cost.min(super::COST_STRAY_KEY);
             }
-            consider(deleted, cost, 1);
+            consider(&deleted, cost, 1);
         }
         for letter in 'א'..='ת' {
-            let mut replaced = letters.clone();
+            if letter == letters[index].0 {
+                continue;
+            }
             replaced[index].0 = letter;
-            consider(replaced, substitution_cost(letters[index].0, letter), 1);
+            consider(&replaced, substitution_cost(letters[index].0, letter), 1);
         }
+        replaced[index].0 = letters[index].0;
         if index + 1 < letters.len() {
             let mut swapped = letters.clone();
             swapped.swap(index, index + 1);
-            consider(swapped.clone(), super::COST_TRANSPOSE, 1);
+            consider(&swapped, super::COST_TRANSPOSE, 1);
             // A swap at the end can put a final letter inside the word.
             if (explicit || config.spell_max_dist >= 2)
                 && letters.len() >= FINAL_FORM_TRANSPOSE_MIN_LEN
@@ -441,7 +453,7 @@ fn search(
                 if index + 2 == letters.len() && medial(swapped[index].0) != swapped[index].0 {
                     let mut repaired = swapped.clone();
                     repaired[index].0 = medial(repaired[index].0);
-                    consider(repaired, super::COST_TRANSPOSE + FINAL_FORM_COST, 2);
+                    consider(&repaired, super::COST_TRANSPOSE + FINAL_FORM_COST, 2);
                 }
                 // A letter at the end can also need its final form.
                 let last = swapped.last_mut().unwrap();
@@ -455,19 +467,25 @@ fn search(
                 };
                 if last.0 != final_letter {
                     last.0 = final_letter;
-                    consider(swapped, super::COST_TRANSPOSE + FINAL_FORM_COST, 2);
+                    consider(&swapped, super::COST_TRANSPOSE + FINAL_FORM_COST, 2);
                 }
             }
         }
     }
+    // Move one empty slot along the word. The attached marks travel with
+    // their original letters, even when inserting next to a decorated letter.
+    let mut inserted = replaced;
+    inserted.insert(0, ('א', String::new()));
     for index in 0..=letters.len() {
+        if index > 0 {
+            inserted.swap(index - 1, index);
+        }
         for letter in 'א'..='ת' {
-            let mut inserted = letters.clone();
-            inserted.insert(index, (letter, String::new()));
+            inserted[index].0 = letter;
             let repeated = index.checked_sub(1).is_some_and(|i| letters[i].0 == letter)
                 || letters.get(index).is_some_and(|next| next.0 == letter);
             consider(
-                inserted,
+                &inserted,
                 if repeated {
                     super::COST_DOUBLE
                 } else {
@@ -479,18 +497,18 @@ fn search(
     }
     if (explicit || config.spell_max_dist >= 2) && letters.iter().all(|(_, marks)| marks.is_empty())
     {
-        let max_rank = if explicit {
-            50_000
-        } else {
-            config.spell_max_rank
-        };
-        search_two_edits(&plain, dict, freq, max_rank, explicit, |text, cost| {
-            consider(
-                text.chars().map(|letter| (letter, String::new())).collect(),
-                cost,
-                2,
-            );
-        });
+        search_two_edits(
+            &plain,
+            dict,
+            freq,
+            config.spell_max_rank,
+            explicit,
+            |text, cost| {
+                inserted.clear();
+                inserted.extend(text.chars().map(|letter| (letter, String::new())));
+                consider(&inserted, cost, 2);
+            },
+        );
     }
     result.candidates = candidates.into_values().collect();
     result.candidates.sort_by(|a, b| {
@@ -512,11 +530,7 @@ fn search_two_edits(
     explicit: bool,
     mut consider: impl FnMut(String, u32),
 ) {
-    let max_rank = if explicit {
-        u32::MAX
-    } else {
-        two_edit_rank_limit(max_rank)
-    };
+    let max_rank = two_edit_rank_limit(max_rank);
     for (prefix, stem) in
         std::iter::once(("", word)).chain(crate::dictionary::hebrew_prefix_splits(word))
     {
@@ -525,32 +539,34 @@ fn search_two_edits(
             continue;
         }
         let anchor: String = typed.iter().take(2).map(|(letter, _)| letter).collect();
-        let mut visit = |candidate: &str, rank: u32| {
-            if rank > max_rank || !dict.contains(candidate) {
+        let limit = if explicit {
+            crate::types::MAX_WORD_KEYS
+        } else {
+            24
+        };
+        let stem_limit = limit.saturating_sub(prefix.chars().count());
+        let mut intended = Vec::with_capacity(typed.len() + 2);
+        let mut visit = |candidate: &str| {
+            let len = candidate.chars().count();
+            if len < TWO_EDIT_MIN_LEN || len > stem_limit || len.abs_diff(typed.len()) > 2 {
                 return;
             }
-            let intended: Vec<_> = candidate.chars().collect();
-            if intended.len() < TWO_EDIT_MIN_LEN
-                || intended.len() + prefix.chars().count()
-                    > if explicit {
-                        crate::types::MAX_WORD_KEYS
-                    } else {
-                        24
-                    }
-                || intended.len().abs_diff(typed.len()) > 2
-            {
-                return;
-            }
+            intended.clear();
+            intended.extend(candidate.chars());
             if let Some(cost) = two_edit_cost(&typed, &intended) {
                 consider(format!("{prefix}{candidate}"), cost);
             }
         };
         if explicit {
-            dict.for_each_with_prefix(&anchor, |candidate| {
-                visit(candidate, freq.rank(candidate).unwrap_or(100_000));
-            });
+            // Dictionary traversal already guarantees membership. Explicit
+            // requests have no rank cutoff, and hits are ranked by consider.
+            dict.for_each_with_prefix(&anchor, visit);
         } else {
-            freq.for_each_with_prefix(&anchor, visit);
+            freq.for_each_with_prefix(&anchor, |candidate, rank| {
+                if rank <= max_rank && dict.contains(candidate) {
+                    visit(candidate);
+                }
+            });
         }
     }
 }
@@ -736,8 +752,8 @@ fn medial(letter: char) -> char {
     }
 }
 
-fn valid_finals(word: &[char]) -> bool {
-    word.iter().enumerate().all(|(index, &letter)| {
+fn valid_finals(word: &[(char, String)]) -> bool {
+    word.iter().enumerate().all(|(index, &(letter, _))| {
         if index + 1 == word.len() {
             !matches!(letter, 'כ' | 'מ' | 'נ' | 'פ' | 'צ')
         } else {
@@ -1087,6 +1103,10 @@ mod tests {
         let freq = Freq::of(&[("שלום", 10), ("מחשב", 20)]);
         for (typed, expected) in [
             ("שָׁלוֹמ", "שָׁלוֹם"),
+            ("לָוֹם", "שלָוֹם"),
+            ("שָׁוֹם", "שָׁלוֹם"),
+            ("שָׁלֹם", "שָׁלֹום"),
+            ("שָׁלוֹ", "שָׁלוֹם"),
             ("שלו״מ", "שלו״ם"),
             ("שלו׳מ", "שלו׳ם"),
             ("שלו'מ", "שלו'ם"),
@@ -1393,9 +1413,9 @@ mod tests {
 
     #[test]
     fn final_letters_are_only_offered_at_word_end() {
-        assert!(valid_finals(&['ש', 'ל', 'ו', 'ם']));
-        assert!(!valid_finals(&['ש', 'ם', 'ו', 'ם']));
-        assert!(!valid_finals(&['ש', 'ל', 'ו', 'מ']));
+        assert!(valid_finals(&spelling_letters("שלום", false).unwrap()));
+        assert!(!valid_finals(&spelling_letters("שםום", false).unwrap()));
+        assert!(!valid_finals(&spelling_letters("שלומ", false).unwrap()));
     }
 
     #[test]
