@@ -62,42 +62,103 @@ extern "C" {
     fn CFRelease(cf: CFTypeRef);
 }
 
+// Only translations are reusable. Re-read the live source, language, layout
+// bytes and hardware type on every check, including each physical key press.
+struct KeyTranslations {
+    layout: Vec<u8>,
+    keyboard: u8,
+    keys: [[Option<char>; 2]; 51],
+}
+
+impl KeyTranslations {
+    const fn new() -> Self {
+        Self {
+            layout: Vec::new(),
+            keyboard: 0,
+            keys: [[None; 2]; 51],
+        }
+    }
+
+    fn matches(
+        &mut self,
+        layout: &[u8],
+        keyboard: u8,
+        expected: impl Fn(u16, bool) -> Option<char>,
+        translate: impl Fn(u16, bool) -> Option<char>,
+    ) -> bool {
+        if layout.is_empty() {
+            return false;
+        }
+        if self.keyboard != keyboard || self.layout != layout {
+            self.layout.clear();
+            self.layout.extend_from_slice(layout);
+            self.keyboard = keyboard;
+            self.keys.fill([None; 2]);
+        }
+        for (key, variants) in self.keys.iter_mut().enumerate() {
+            for shift in [false, true] {
+                let Some(wanted) = expected(key as u16, shift) else {
+                    continue;
+                };
+                let slot = &mut variants[usize::from(shift)];
+                if slot.is_none() {
+                    *slot = translate(key as u16, shift);
+                }
+                if *slot != Some(wanted) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// Compare the live layout's physical keys with the capture adapter's mapping.
 /// Dead keys and multi-character outputs cannot be represented by the word buffer.
 pub fn mapping_matches(expected: impl Fn(u16, bool, Language) -> Option<char> + Send) -> bool {
+    thread_local! {
+        static KEYS: std::cell::RefCell<KeyTranslations> =
+            const { std::cell::RefCell::new(KeyTranslations::new()) };
+    }
     on_main(move || unsafe {
-        use core_foundation_sys::data::{CFDataGetBytePtr, CFDataGetLength, CFDataRef};
+        use core_foundation::data::CFData;
         let source = TISCopyCurrentKeyboardInputSource();
         if source.is_null() {
             return false;
         }
-        let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) as CFDataRef;
+        let data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
         let language = source_language(source);
         let matches = !data.is_null()
-            && CFDataGetLength(data) > 0
             && language.is_some_and(|language| {
-                (0..51).all(|key| {
-                    [false, true].into_iter().all(|shift| {
-                        let Some(character) = expected(key, shift, language) else {
-                            return true;
-                        };
-                        let (mut dead, mut length, mut text) = (0, 0, [0u16; 8]);
-                        UCKeyTranslate(
-                            CFDataGetBytePtr(data).cast(),
-                            key,
-                            0,
-                            if shift { 2 } else { 0 },
-                            LMGetKbdType() as u32,
-                            0,
-                            &mut dead,
-                            8,
-                            &mut length,
-                            text.as_mut_ptr(),
-                        ) == 0
-                            && dead == 0
-                            && length == 1
-                            && u32::from(text[0]) == character as u32
-                    })
+                let data = CFData::wrap_under_get_rule(data.cast());
+                let bytes = data.bytes();
+                let keyboard = LMGetKbdType();
+                let translate = |key, shift| {
+                    let (mut dead, mut length, mut text) = (0, 0, [0u16; 8]);
+                    let status = UCKeyTranslate(
+                        bytes.as_ptr().cast(),
+                        key,
+                        0,
+                        if shift { 2 } else { 0 },
+                        u32::from(keyboard),
+                        0,
+                        &mut dead,
+                        8,
+                        &mut length,
+                        text.as_mut_ptr(),
+                    );
+                    if status != 0 || dead != 0 || length != 1 {
+                        return None;
+                    }
+                    char::from_u32(u32::from(text[0]))
+                };
+                KEYS.with_borrow_mut(|keys| {
+                    keys.matches(
+                        bytes,
+                        keyboard,
+                        |key, shift| expected(key, shift, language),
+                        translate,
+                    )
                 })
             });
         CFRelease(source as CFTypeRef);
@@ -220,4 +281,26 @@ unsafe fn source_language(cur: TISInputSourceRef) -> Option<Language> {
         }
         result
     }
+}
+
+#[test]
+fn translations_follow_layout_bytes_keyboard_type_and_expected_mapping() {
+    let mut cache = KeyTranslations::new();
+    let mut layout = [1, 2, 3];
+    let expected = |key, shift| (key == 4).then_some(if shift { 'A' } else { 'a' });
+    let translate = |_, shift: bool| Some(if shift { 'A' } else { 'a' });
+    let cached = |_, _| panic!("unchanged layout was translated again");
+    assert!(cache.matches(&layout, 40, expected, translate));
+    assert!(cache.matches(&layout, 40, expected, cached));
+    // The source language can change which physical keys capture expects.
+    assert!(!cache.matches(&layout, 40, |key, _| (key == 4).then_some('ש'), cached));
+    assert!(!cache.matches(&[], 40, expected, cached));
+    layout[1] = 9;
+    assert!(!cache.matches(&layout, 40, expected, |_, _| Some('z')));
+    assert!(!cache.matches(&layout, 40, expected, cached));
+    // A failed translation (including a dead key) cannot grant permission
+    // or permanently block a later valid reply.
+    assert!(!cache.matches(&layout, 41, expected, |_, _| None));
+    assert!(cache.matches(&layout, 41, expected, translate));
+    assert!(cache.matches(&layout, 41, expected, cached));
 }
