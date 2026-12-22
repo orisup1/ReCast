@@ -1013,8 +1013,20 @@ impl<'a> Search<'a> {
         if rank > self.max_rank || len_gap > self.budget {
             return;
         }
+        // A rare word can qualify only through a cheap edit. Use that
+        // ceiling before computing the letter counts, context and alignment.
+        // Explicit spelling requests accept dictionary-only words at any rank.
+        let budget = if self.manual {
+            self.budget
+        } else {
+            self.budget
+                .min(cost_limit_for_rank(rank, self.max_rank, self.typed.len()))
+        };
+        if len_gap > budget {
+            return;
+        }
         let lower_bound = len_gap.max(self.typed_letters.bound(cb));
-        if lower_bound > self.budget {
+        if lower_bound > budget {
             return;
         }
         if if self.manual {
@@ -1033,19 +1045,16 @@ impl<'a> Search<'a> {
         {
             return;
         }
-        if lexicon::reviewed_misspelling(cand).is_some() {
-            return;
-        }
         if self.manual && !manual_eligible(cand, 1) {
             return;
         }
         // Keep candidates close enough to the winner to establish ambiguity,
         // even when they cannot win themselves.
         let budget = if self.offers.is_some() {
-            self.budget
+            budget
         } else {
-            self.best.as_ref().map_or(self.budget, |(best, ..)| {
-                self.budget.min(
+            self.best.as_ref().map_or(budget, |(best, ..)| {
+                budget.min(
                     (best + CONFIDENCE_WINDOW - score(0, rank, cand) + self.discount(cand)).ceil()
                         as u32,
                 )
@@ -1065,7 +1074,10 @@ impl<'a> Search<'a> {
         if lexicon::contraction_fragment(cand) {
             // A strong fragment can expose an ambiguous typo without being a
             // valid replacement or an option shown to the user.
-            if self.offers.is_none() && en_dict.contains(cand) {
+            if self.offers.is_none()
+                && lexicon::reviewed_misspelling(cand).is_none()
+                && en_dict.contains(cand)
+            {
                 self.consider_runner_up((candidate, cost, rank, cand.to_owned()));
             }
             return;
@@ -1337,6 +1349,20 @@ fn rank_budget(cost: u32, max_rank: u32, len: usize) -> u32 {
         }
     } else {
         max_rank / DIST3_RANK_FACTOR
+    }
+}
+
+/// Upper bound only. With a large configured rank, three edits can have a
+/// wider rank gate than two. Always check the actual cost with rank_budget.
+fn cost_limit_for_rank(rank: u32, max_rank: u32, len: usize) -> u32 {
+    if rank <= rank_budget(2 * COST_EDIT + 1, max_rank, len) {
+        u32::MAX
+    } else if rank <= rank_budget(2 * COST_EDIT, max_rank, len) {
+        2 * COST_EDIT
+    } else if len >= LONG_ENOUGH_FOR_TWO {
+        CHEAPLY_EXPLAINED
+    } else {
+        COST_EDIT
     }
 }
 
@@ -3037,6 +3063,18 @@ mod tests {
         // cheapest candidate at the very bottom of the 50k list still beats a
         // one-edit-dearer candidate at the very top.
         assert!(score(COST_EDIT, 0, "") > score(0, 50_000, ""));
+    }
+
+    #[test]
+    fn early_rank_ceiling_keeps_every_admissible_cost() {
+        for max_rank in [0, 1, 1_000, 20_000, 75_000, 250_000, u32::MAX] {
+            for len in [3, LONG_ENOUGH_FOR_TWO - 1, LONG_ENOUGH_FOR_TWO, MAX_LEN] {
+                for cost in 0..=3 * COST_EDIT {
+                    let last_allowed = rank_budget(cost, max_rank, len);
+                    assert!(cost_limit_for_rank(last_allowed, max_rank, len) >= cost);
+                }
+            }
+        }
     }
 
     #[test]
