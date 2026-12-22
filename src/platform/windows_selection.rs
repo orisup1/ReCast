@@ -101,6 +101,27 @@ fn edit_text(focus: usize) -> Option<Vec<u16>> {
     Some(text)
 }
 
+// A known, single-line Unicode value needs no size probe before WM_GETTEXT.
+// Leave room for one unexpected unit plus the terminator so even a longer
+// field with an identical prefix cannot look like an exact match. Recheck
+// length after the read in case the control changed while replying.
+fn matches_edit_text(focus: usize, expected: &[u16], scratch: &mut [u16]) -> bool {
+    if scratch.is_empty() {
+        return edit_text(focus).as_deref() == Some(expected);
+    }
+    let Some(buffer) = scratch.get_mut(..expected.len() + 2) else {
+        return false;
+    };
+    message(
+        focus,
+        WM_GETTEXT,
+        buffer.len(),
+        buffer.as_mut_ptr() as isize,
+    ) == Some(expected.len())
+        && &buffer[..expected.len()] == expected
+        && message(focus, WM_GETTEXTLENGTH, 0, 0) == Some(expected.len())
+}
+
 fn space_inserted(before: &[u16], after: &[u16], caret: usize) -> bool {
     let Some((left, right)) = before.split_at_checked(caret) else {
         return false;
@@ -193,10 +214,7 @@ pub(super) fn replace_expected_suffix(
         return None;
     }
     let unicode = unsafe { IsWindowUnicode(focus as _) } != 0;
-    if (caret < text.len() && !unicode)
-        || selection_offsets(focus)? != (caret as u32, caret as u32)
-        || !valid()
-    {
+    if caret < text.len() && !unicode {
         return None;
     }
     // End the edit at the caret so the control puts it back in one operation.
@@ -209,11 +227,32 @@ pub(super) fn replace_expected_suffix(
         0
     };
     let begin = begin + skip;
+    // Prepare both comparisons before exposing a selection. Keep ANSI and
+    // multiline controls on the general reader due to newline/size conversion.
+    let mut expected_text = Vec::with_capacity(new_caret + text.len() - caret);
+    expected_text.extend_from_slice(&text[..begin]);
+    expected_text.extend_from_slice(&replacement_wide[skip..replacement_len]);
+    expected_text.extend_from_slice(&text[caret..]);
+    let mut scratch = if unicode
+        && !text
+            .iter()
+            .chain(&replacement_wide)
+            .any(|u| matches!(u, 10 | 13))
+    {
+        vec![0; text.len().max(expected_text.len()) + 2]
+    } else {
+        Vec::new()
+    };
+    // A control can block while answering EM_GETSEL. Check cancellation
+    // after each reply, as close as possible to the next mutation.
+    if selection_offsets(focus)? != (caret as u32, caret as u32) || !valid() {
+        return None;
+    }
     start_edit();
     if begin != caret {
         message(focus, EM_SETSEL as u32, begin, caret as isize)?;
     }
-    let text_matches = writable(focus) && edit_text(focus).as_ref() == Some(&text);
+    let text_matches = writable(focus) && matches_edit_text(focus, &text, &mut scratch);
     let (selected_start, selected_end) = selection_offsets(focus)?;
     if !text_matches
         || !valid()
@@ -221,19 +260,16 @@ pub(super) fn replace_expected_suffix(
         || selected_start as usize != begin
         || selected_end as usize != caret
     {
-        if Windows::focus() == Some(focus)
+        if begin != caret
             && selected_start as usize == begin
             && selected_end as usize == caret
+            && selection_offsets(focus) == Some((selected_start, selected_end))
+            && Windows::focus() == Some(focus)
         {
             message(focus, EM_SETSEL as u32, caret, caret as isize)?;
         }
         return None;
     }
-    let mut expected_text = text;
-    expected_text.splice(
-        begin..caret,
-        replacement_wide[skip..replacement_len].iter().copied(),
-    );
     message(
         focus,
         EM_REPLACESEL as u32,
@@ -244,7 +280,7 @@ pub(super) fn replace_expected_suffix(
     // the expected offset. Verify the text before recording a successful edit.
     (Windows::focus() == Some(focus)
         && writable(focus)
-        && edit_text(focus).as_ref() == Some(&expected_text)
+        && matches_edit_text(focus, &expected_text, &mut scratch)
         && selection_offsets(focus)? == (new_caret as u32, new_caret as u32)
         && valid())
     .then_some(())
@@ -381,6 +417,43 @@ mod tests {
             "🙂 recieve  next",
         ] {
             assert!(!space_inserted(&before, &wide(changed), caret), "{changed}");
+        }
+    }
+
+    #[test]
+    fn unicode_readback_rejects_growth_truncation_and_same_length_changes() {
+        unsafe {
+            let class: Vec<_> = "EDIT\0".encode_utf16().collect();
+            let text: Vec<_> = "🙂 recieve Next\0".encode_utf16().collect();
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                text.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                winapi::um::libloaderapi::GetModuleHandleW(std::ptr::null()),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let mut scratch = [0; 32];
+            for (value, matches) in [
+                ("🙂 recieve Next", true),
+                ("🙂 recieve Nex", false),
+                ("🙂 recieve Next!", false),
+                ("🙂 receive Next", false),
+            ] {
+                let expected: Vec<_> = value.encode_utf16().collect();
+                assert_eq!(
+                    matches_edit_text(hwnd as usize, &expected, &mut scratch),
+                    matches
+                );
+            }
+            DestroyWindow(hwnd);
         }
     }
 
