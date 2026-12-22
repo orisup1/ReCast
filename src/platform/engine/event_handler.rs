@@ -13,7 +13,13 @@ type Snapshot<'a, P, T> = (MutexGuard<'a, AppState<P>>, Option<T>);
 
 impl<P: Platform> Engine<P> {
     pub(super) fn read_focus(&self) -> (Option<P::Focus>, Option<crate::config::AppMode>) {
-        let focus = P::focus();
+        self.check_focus(P::focus())
+    }
+
+    pub(super) fn check_focus(
+        &self,
+        focus: Option<P::Focus>,
+    ) -> (Option<P::Focus>, Option<crate::config::AppMode>) {
         let mode = P::input_allowed_in(focus.as_ref())
             .then(|| self.focus_mode(focus.as_ref()))
             .flatten();

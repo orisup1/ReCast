@@ -405,11 +405,22 @@ impl<P: Platform> Engine<P> {
     /// Backends that already have the edit target can verify it in the same focus read.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub fn replacement_valid_for(&self, generation: u64, target: &P::Focus) -> bool {
-        self.replacement_focus(generation).flatten().as_ref() == Some(target)
+        self.validate_replacement(generation, Some(target))
+            .flatten()
+            .as_ref()
+            == Some(target)
     }
 
     /// A validated replacement may have no native focus on backends that don't require it.
     pub fn replacement_focus(&self, generation: u64) -> Option<Option<P::Focus>> {
+        self.validate_replacement(generation, None)
+    }
+
+    fn validate_replacement(
+        &self,
+        generation: u64,
+        target: Option<&P::Focus>,
+    ) -> Option<Option<P::Focus>> {
         let current_generation = self.lock().generation;
         if current_generation != generation
             || !self.control.is_enabled()
@@ -417,7 +428,8 @@ impl<P: Platform> Engine<P> {
         {
             return None;
         }
-        let (focus, mode) = self.read_focus();
+        let (focus, mode) =
+            self.check_focus(target.map_or_else(P::focus, P::focus_for_replacement));
         let completion_layout = self.lock().cycle.as_ref().map(|cycle| cycle.lang);
         let layout_matches = completion_layout.is_none_or(|lang| P::current_layout() == Some(lang));
         let st = self.lock();

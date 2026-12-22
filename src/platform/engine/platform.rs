@@ -78,6 +78,10 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Stable identity of the focused target, without reading its text.
     /// None where the desktop cannot expose focus; input events still cancel.
     fn focus() -> Option<Self::Focus>;
+    /// Recheck a resolved editor. Implementations must still query live focus.
+    fn focus_for_replacement(_target: &Self::Focus) -> Option<Self::Focus> {
+        Self::focus()
+    }
     /// For diagnostics only. A focused window may not expose a text caret.
     fn has_text_focus(_focus: &Self::Focus) -> bool {
         true

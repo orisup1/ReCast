@@ -148,6 +148,20 @@ impl Platform for Mac {
             enable_editor_accessibility,
         )
     }
+    fn focus_for_replacement(target: &Focus) -> Option<Focus> {
+        // A direct hit needs no AXRole, ancestor walk or accessibility setup.
+        // A browser can focus a new leaf inside the same editor. Resolve that
+        // specific observation rather than querying again and losing a switch.
+        let observed = system_focus_attribute("AXFocusedUIElement");
+        recheck_editor(target, observed, |leaf| {
+            let mut first = Some(leaf);
+            editor_focus(
+                || first.take().map_or_else(focused_target, resolve_target),
+                || system_focus_attribute("AXFocusedApplication"),
+                enable_editor_accessibility,
+            )
+        })
+    }
     fn has_text_focus(focus: &Focus) -> bool {
         selected_range(focus).is_some()
     }
@@ -1876,6 +1890,22 @@ fn focus_pid(node: &Focus) -> Option<i32> {
 }
 
 fn focused_target() -> Option<Focus> {
+    resolve_target(system_focus_attribute("AXFocusedUIElement"))
+}
+
+fn recheck_editor<T: PartialEq>(
+    target: &T,
+    observed: Option<T>,
+    resolve: impl FnOnce(Option<T>) -> Option<T>,
+) -> Option<T> {
+    if observed.as_ref() == Some(target) {
+        observed
+    } else {
+        resolve(observed)
+    }
+}
+
+fn resolve_target(system: Option<Focus>) -> Option<Focus> {
     use core_foundation::string::CFString;
     let role = |node: &Focus| {
         Some(
@@ -1885,7 +1915,7 @@ fn focused_target() -> Option<Focus> {
         )
     };
     let (leaf, initial_role) = resolve_focus(
-        system_focus_attribute("AXFocusedUIElement"),
+        system,
         role,
         || system_focus_attribute("AXFocusedApplication"),
         |app| focus_attribute(app, "AXFocusedUIElement"),
@@ -1965,6 +1995,23 @@ fn focus_attribute(parent: &Focus, attribute: &str) -> Option<Focus> {
 mod setup_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn rechecking_focus_skips_metadata_only_for_the_same_element() {
+        assert_eq!(
+            recheck_editor(&1, Some(1), |_| panic!("redundant editor discovery")),
+            Some(1)
+        );
+        for (leaf, editor) in [(Some(2), Some(1)), (Some(3), Some(3)), (None, None)] {
+            assert_eq!(
+                recheck_editor(&1, leaf, |observed| {
+                    assert_eq!(observed, leaf);
+                    editor
+                }),
+                editor
+            );
+        }
+    }
 
     #[test]
     fn window_focus_uses_only_a_stable_applications_own_focused_child() {

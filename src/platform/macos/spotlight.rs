@@ -185,13 +185,14 @@ fn wait_for_edit(
 fn confirm_selection(
     snapshot: &mut impl FnMut() -> Option<(String, CFRange)>,
     value: &str,
+    previous: CFRange,
     range: CFRange,
 ) -> Option<()> {
-    let (current, _) = wait_for_edit(snapshot, |current, selection| {
-        current != value || same_range(selection, range)
+    let (current, observed) = wait_for_edit(snapshot, |current, selection| {
+        current != value || !same_range(selection, previous) || same_range(selection, range)
     })
     .ok()?;
-    (current == value).then_some(())
+    (current == value && same_range(observed, range)).then_some(())
 }
 
 // Keep the source and coordinate system fixed for the entire transaction.
@@ -362,11 +363,8 @@ extern "C" {
 // Ask the editor for both halves in one message. This reduces the window
 // where a pending keystroke can appear in only one half of a snapshot.
 // Still verify selection, text and focus at every existing edit boundary.
-fn document_snapshot(focus: &Focus) -> Result<(Option<String>, CFRange), i32> {
-    let names = CFArray::from_CFTypes(&[
-        CFString::new("AXValue"),
-        CFString::new("AXSelectedTextRange"),
-    ]);
+fn copy_attributes(focus: &Focus, attributes: &[CFString]) -> Result<CFArray<CFType>, i32> {
+    let names = CFArray::from_CFTypes(attributes);
     let mut values = std::ptr::null();
     const STOP_ON_ERROR: u32 = 1;
     let status = unsafe {
@@ -379,17 +377,55 @@ fn document_snapshot(focus: &Focus) -> Result<(Option<String>, CFRange), i32> {
         )
     };
     match status {
-        0 if !values.is_null() => {
-            let values = unsafe { CFArray::<CFType>::wrap_under_create_rule(values) };
-            decode_snapshot(&values)
-        }
-        // Older controls and range-only editors may lack a bulk reader or AXValue.
-        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE | AX_ERROR_NOT_IMPLEMENTED => {
-            Ok((document_value(focus)?, read_selected_range(focus)?))
-        }
+        0 if !values.is_null() => Ok(unsafe { CFArray::<CFType>::wrap_under_create_rule(values) }),
         0 => Err(AX_ERROR_FAILURE),
         error => Err(error),
     }
+}
+
+fn document_snapshot(focus: &Focus) -> Result<(Option<String>, CFRange), i32> {
+    match copy_attributes(
+        focus,
+        &[
+            CFString::new("AXValue"),
+            CFString::new("AXSelectedTextRange"),
+        ],
+    ) {
+        Ok(values) => decode_snapshot(&values),
+        // Older controls and range-only editors may lack a bulk reader or AXValue.
+        Err(AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NO_VALUE | AX_ERROR_NOT_IMPLEMENTED) => {
+            Ok((document_value(focus)?, read_selected_range(focus)?))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn selected_matches(selected: CFString, original: &str, range: CFRange) -> bool {
+    if selected.char_len() != range.length {
+        return false;
+    }
+    let units: Vec<_> = original
+        .encode_utf16()
+        .skip(range.location as usize)
+        .take(range.length as usize)
+        .collect();
+    matches_typed(
+        &selected.to_string().encode_utf16().collect::<Vec<_>>(),
+        &units,
+    )
+}
+
+// Recheck all three attributes together while the temporary selection is
+// visible. Never use a stale or malformed reply to authorize a second try.
+fn verify_write_snapshot(values: &CFArray<CFType>, original: &str, range: CFRange) -> Option<()> {
+    let selection = values.get(2)?;
+    if values.len() != 3 || !same_range(decode_range(&selection).ok()?, range) {
+        return None;
+    }
+    let selected = values.get(0)?.downcast::<CFString>()?;
+    let value = values.get(1)?.downcast::<CFString>()?;
+    (selected_matches(selected, original, range) && bounded_document(value)? == original)
+        .then_some(())
 }
 
 fn decode_snapshot(values: &CFArray<CFType>) -> Result<(Option<String>, CFRange), i32> {
@@ -507,7 +543,7 @@ fn select_with_arrows(
                         break;
                     }
                     arrow(!right, false)?;
-                    confirm_selection(&mut snapshot, value, caret)?;
+                    confirm_selection(&mut snapshot, value, current, caret)?;
                 }
                 return None;
             };
@@ -528,7 +564,7 @@ fn select_with_arrows(
             // Visual arrow direction can be reversed in right-to-left text.
             // Collapse at the original anchor before trying the other direction.
             arrow(!right, false)?;
-            confirm_selection(&mut snapshot, value, caret)?;
+            confirm_selection(&mut snapshot, value, next, caret)?;
             if next.location != caret.location || next.length == 0 {
                 return None;
             }
@@ -711,7 +747,7 @@ fn apply_suffix(
         };
         requested = Some(selected);
         if !same_range(selected, caret) {
-            confirm_selection(&mut snapshot, &original, selected)?;
+            confirm_selection(&mut snapshot, &original, caret, selected)?;
         }
         write(&original, selected, inserted)?;
         // Confirm the text that actually reached the editor before moving the caret.
@@ -748,7 +784,7 @@ fn apply_suffix(
             return None;
         }
         select(collapsed, collapsed)?;
-        confirm_selection(&mut snapshot, &applied, collapsed)
+        confirm_selection(&mut snapshot, &applied, after, collapsed)
     })();
     if let Some(selected) = requested.filter(|range| result.is_none() && !same_range(*range, caret))
     {
@@ -903,6 +939,36 @@ pub(super) fn replace_expected_suffix(
         text_events(planned_text, composer_keys)?
     };
     let snapshot = || text_snapshot(engine, focus, generation, &source, None);
+    // The previous snapshot already established focus, text and range. Check
+    // them again before writing, without a separate trip for AXSelectedText.
+    let verify_selection = |original: &str, range: CFRange| {
+        if let TextSource::Document = source.get()? {
+            let attributes = [
+                text_attribute.clone(),
+                CFString::new("AXValue"),
+                range_attribute.clone(),
+            ];
+            match copy_attributes(focus, &attributes) {
+                Ok(values) => return verify_write_snapshot(&values, original, range),
+                Err(
+                    AX_ERROR_ATTRIBUTE_UNSUPPORTED
+                    | AX_ERROR_NO_VALUE
+                    | AX_ERROR_NOT_IMPLEMENTED
+                    | AX_ERROR_CANNOT_COMPLETE,
+                ) => {}
+                Err(_) => return None,
+            }
+        }
+        // Range-only controls and older editors may lack a bulk reader or
+        // AXSelectedText. Keep their pinned source and recheck the whole span.
+        if let Some(selected) = ax_attribute(focus, "AXSelectedText") {
+            if !selected_matches(selected.downcast::<CFString>()?, original, range) {
+                return None;
+            }
+        }
+        let (value, selection) = snapshot()?;
+        (value == original && same_range(selection, range)).then_some(())
+    };
     let arrow = |right, shift| {
         if !engine.replacement_valid_for(generation, focus) {
             return None;
@@ -983,24 +1049,7 @@ pub(super) fn replace_expected_suffix(
             Some(if native_range { preferred } else { tail })
         },
         |original, range, inserted| {
-            // Some controls expose only a value and selection range. Use selected
-            // text as an additional check when the control supplies it.
-            if let Some(selected) = ax_attribute(focus, "AXSelectedText") {
-                let selected = selected.downcast::<CFString>()?;
-                let units: Vec<_> = original.encode_utf16().collect();
-                if selected.char_len() != range.length
-                    || !matches_typed(
-                        &selected.to_string().encode_utf16().collect::<Vec<_>>(),
-                        &units[range.location as usize..(range.location + range.length) as usize],
-                    )
-                {
-                    return None;
-                }
-            }
-            let (value, selection) = snapshot()?;
-            if value != original || !same_range(selection, range) {
-                return None;
-            }
+            verify_selection(original, range)?;
             stage.set("editor did not confirm replacement");
             // Check focus once immediately before each write, including the
             // first key pair of a composer edit or an append without selection.
@@ -2330,6 +2379,39 @@ mod suffix_edit_tests {
     }
 
     #[test]
+    fn selection_waits_only_while_the_previous_position_is_still_visible() {
+        let caret = CFRange {
+            location: 8,
+            length: 0,
+        };
+        let requested = CFRange {
+            location: 3,
+            length: 2,
+        };
+        let moved = CFRange {
+            location: 1,
+            length: 0,
+        };
+        for (first, success, count) in [(caret, true, 2), (moved, false, 1), (requested, true, 1)] {
+            let mut reads = 0;
+            let result = confirm_selection(
+                &mut || {
+                    reads += 1;
+                    Some((
+                        "recieve ".into(),
+                        if reads == 1 { first } else { requested },
+                    ))
+                },
+                "recieve ",
+                caret,
+                requested,
+            );
+            assert_eq!(result.is_some(), success);
+            assert_eq!(reads, count);
+        }
+    }
+
+    #[test]
     fn host_edit_during_selection_releases_typing_without_waiting_for_old_text() {
         let range = CFRange {
             location: 3,
@@ -2343,6 +2425,10 @@ mod suffix_edit_tests {
                 Some((value.to_owned(), range))
             },
             "recieve ",
+            CFRange {
+                location: 8,
+                length: 0
+            },
             range
         )
         .is_none());
@@ -2548,6 +2634,41 @@ mod suffix_edit_tests {
         .is_none());
         assert_eq!(selections.get(), 1);
         assert_eq!(writes.get(), 0);
+    }
+}
+
+#[test]
+fn bulk_prewrite_requires_the_original_text_selected_text_and_exact_range() {
+    let range = CFRange {
+        location: 6,
+        length: 2,
+    };
+    let selection = unsafe {
+        CFType::wrap_under_create_rule(AXValueCreate(4, (&range as *const CFRange).cast()))
+    };
+    let original = "🙂 recieve Next";
+    let text = |value| CFString::new(value).as_CFType();
+    let read = |items: &[CFType], range| {
+        verify_write_snapshot(&CFArray::from_CFTypes(items), original, range).is_some()
+    };
+    let good = [text("ie"), text(original), selection.clone()];
+    assert!(read(&good, range));
+    assert!(!read(
+        &good,
+        CFRange {
+            location: 5,
+            length: 2
+        }
+    ));
+    assert!(!read(&good[..2], range));
+    for invalid in [
+        [text("ei"), text(original), selection.clone()],
+        [text("ie"), text("🙂 recieve Else"), selection.clone()],
+        [text("ie"), text(original), text("6,2")],
+        [selection.clone(), text(original), selection.clone()],
+        [text("ie"), selection.clone(), selection],
+    ] {
+        assert!(!read(&invalid, range));
     }
 }
 
