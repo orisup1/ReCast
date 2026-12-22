@@ -192,14 +192,27 @@ pub(super) fn replace_expected_suffix(
     if text.len() - units.len() + replacement_len > MAX_SELECTION_BYTES {
         return None;
     }
-    if (caret < text.len() && unsafe { IsWindowUnicode(focus as _) } == 0)
+    let unicode = unsafe { IsWindowUnicode(focus as _) } != 0;
+    if (caret < text.len() && !unicode)
         || selection_offsets(focus)? != (caret as u32, caret as u32)
         || !valid()
     {
         return None;
     }
+    // End the edit at the caret so the control puts it back in one operation.
+    // Keep validating the entire document, including the untouched prefix.
+    let skip = if unicode {
+        super::shared_prefix(expected, replacement)
+            .encode_utf16()
+            .count()
+    } else {
+        0
+    };
+    let begin = begin + skip;
     start_edit();
-    message(focus, EM_SETSEL as u32, begin, caret as isize)?;
+    if begin != caret {
+        message(focus, EM_SETSEL as u32, begin, caret as isize)?;
+    }
     let text_matches = writable(focus) && edit_text(focus).as_ref() == Some(&text);
     let (selected_start, selected_end) = selection_offsets(focus)?;
     if !text_matches
@@ -219,13 +232,13 @@ pub(super) fn replace_expected_suffix(
     let mut expected_text = text;
     expected_text.splice(
         begin..caret,
-        replacement_wide[..replacement_len].iter().copied(),
+        replacement_wide[skip..replacement_len].iter().copied(),
     );
     message(
         focus,
         EM_REPLACESEL as u32,
         1,
-        replacement_wide.as_ptr() as isize,
+        replacement_wide[skip..].as_ptr() as isize,
     )?;
     // The control can normalize the replacement while leaving the caret at
     // the expected offset. Verify the text before recording a successful edit.
@@ -494,6 +507,24 @@ mod tests {
             let wide: Vec<_> = value.encode_utf16().chain(Some(0)).collect();
             message(focus, WM_SETTEXT, 0, wide.as_ptr() as isize).unwrap();
         };
+        for (before, after) in [
+            ("keyb", "keyboard"),
+            ("keyboard", "keyb"),
+            ("🙂recieve Next", "🙂receive Next"),
+        ] {
+            set_text(&format!("left {before} right"));
+            let caret = 5 + before.encode_utf16().count();
+            message(focus, EM_SETSEL as u32, caret, caret as isize).unwrap();
+            replace_expected_suffix(focus, before, after, || true, || {}).unwrap();
+            assert_eq!(
+                String::from_utf16(&edit_text(focus).unwrap()).unwrap(),
+                format!("left {after} right")
+            );
+            let end = 5 + after.encode_utf16().count() as u32;
+            assert_eq!(selection_offsets(focus), Some((end, end)));
+        }
+        set_text("left akuo right");
+        message(focus, EM_SETSEL as u32, 9, 9).unwrap();
         NORMALIZE_NEXT.store(true, Ordering::Relaxed);
         assert!(replace_expected_suffix(focus, "akuo", "fixd", || true, || {}).is_none());
         assert_eq!(selection_offsets(focus), Some((9, 9)));

@@ -6,6 +6,40 @@ and feedback. It evaluates code paths and simulated interactions, not a live
 usability study. The intended experience is to keep writing in an ordinary app
 without preparing an example or waiting for correction.
 
+## What should move during a correction
+
+A correction should leave you ready to type the next letter. The editor can
+verify the entire word and the text that follows it even when only two letters
+need changing. The same principle applies to spelling, layout conversion,
+completion and undo. The original text remains available for undo.
+
+- In macOS fields with writable ranges, correcting `recieve Next` can change
+  only `ie` to `ei` and return the caret to the end of `Next`. Range-only
+  fields can also fix `keyboad Next` by inserting just `r`. If the unchanged
+  tail is too short to distinguish the old and new caret positions, or only
+  Shift and arrows can select text, ReCast edits through the caret.
+- During an ordinary same-layout macOS correction, typing continues while
+  ReCast checks the field and waits for the word and Space to appear. If
+  more characters arrive, ReCast checks the extended text before selecting.
+  Input waits during the actual edit. Layout changes and Spotlight acceptance
+  still hold keys earlier to preserve their meaning. A host selection outside
+  the edit is left alone, even when the corrected text has appeared.
+- When a correction must end at the caret, keeping the matching prefix still
+  helps. Completing `keyb` to `keyboard` can insert just `oard`. Windows
+  Unicode Edit and RichEdit controls and keyboard replay on Windows and Linux
+  also keep the prefix. For `recieve ` this cuts keyboard replay from eight
+  Backspaces and eight typed characters to five of each, including Space.
+- Linux AT-SPI keeps the original word intact until it verifies the insertion.
+  It leaves shared spaces and subsequent words in place throughout. The editor
+  may briefly show both words because insertion and deletion are separate.
+
+An offscreen macOS check applied seven edits to both plain and rich
+`NSTextView` controls through AppKit accessibility setters. All 14 cases
+preserved the surrounding text and finished at the intended caret. For
+`keyboad Next`, AppKit initially left the caret after the inserted `r`, so
+the final caret restoration matters. This checks the edit ranges locally.
+It cannot establish visible flicker or timing in a separate application.
+
 ## Experience and decisions
 
 - **Ordinary typing:** Space checks a finished word. Confidence protections keep

@@ -82,6 +82,11 @@ impl Platform for Mac {
         generation: u64,
         target_layout: Option<Language>,
     ) -> bool {
+        // Physical keys must not straddle a layout switch. For same-layout
+        // edits they can still reach the editor during accessibility queries.
+        if target_layout.is_none() {
+            return true;
+        }
         if begin_injection(engine, generation).is_none() {
             return false;
         }
@@ -89,7 +94,8 @@ impl Platform for Mac {
     }
     fn injection_finished() {
         // Reserved before editing starts, so releasing input cannot fail to allocate.
-        let input = crate::types::lock_forgiving(deferred_input());
+        let mut input = crate::types::lock_forgiving(deferred_input());
+        input.reserved = false;
         if let Some(marker) = &input.finish {
             unsafe { CGEventPost(KCG_HID_EVENT_TAP, marker.event) };
             // A marker can be lost during an app switch or Secure Input.
@@ -595,6 +601,9 @@ impl<T> DeferredInput<T> {
 struct NativeDeferredInput {
     input: DeferredInput<DeferredEvent>,
     finish: Option<DeferredEvent>,
+    // A posted finish marker can still be in flight after the worker ends.
+    // Only the current replacement can reuse a reservation.
+    reserved: bool,
     replaying: bool,
 }
 fn deferred_input() -> &'static Mutex<NativeDeferredInput> {
@@ -603,19 +612,29 @@ fn deferred_input() -> &'static Mutex<NativeDeferredInput> {
 }
 
 fn begin_injection(engine: &Engine<Mac>, generation: u64) -> Option<()> {
-    // Serialize validation and gating with capture; never dispatch with the state locked.
+    // Layout changes and Spotlight acceptance already reserved their marker.
+    let reserved = crate::types::lock_forgiving(deferred_input()).reserved;
+    if reserved {
+        return engine.can_defer_input(generation).then_some(());
+    }
+    // A slow AX focus reply must not block the event tap. Serialize just
+    // the local cancellation check and the handoff with physical capture.
+    if !engine.replacement_valid(generation) {
+        return None;
+    }
     dispatch::Queue::main().exec_sync(|| arm_deferred_input(engine, generation))
 }
 
 /// Main thread only. Retain any acceptance event queued before the worker starts.
 fn arm_deferred_input(engine: &Engine<Mac>, generation: u64) -> Option<()> {
-    if !engine.replacement_valid(generation) {
+    if secure_input_active() || !engine.can_defer_input(generation) {
         return None;
     }
     let mut input = crate::types::lock_forgiving(deferred_input());
     let tag = FINISH_EVENT | i64::from(input.input.next_ticket());
     let event = keyboard_event_with_tag(0, false, false, tag)?;
     input.input.begin();
+    input.reserved = true;
     input.finish = Some(DeferredEvent { kind: 0, event });
     Some(())
 }
@@ -810,6 +829,7 @@ unsafe extern "C" fn tap_callback(
             let events = input.input.finish(ticket);
             if events.is_some() {
                 input.finish.take();
+                input.reserved = false;
                 input.replaying = true;
             }
             events
@@ -848,7 +868,9 @@ unsafe extern "C" fn tap_callback(
                 == Some("com.apple.Spotlight")
         {
             if let Some(generation) = ctx.commit_preview() {
-                if arm_deferred_input(ctx, generation).is_some() {
+                if ctx.replacement_valid(generation)
+                    && arm_deferred_input(ctx, generation).is_some()
+                {
                     // Spotlight must not commit its own inline autocomplete first.
                     let event = core_foundation_sys::base::CFRetain(cg_event.cast()).cast_mut();
                     crate::types::lock_forgiving(deferred_input())
@@ -1375,39 +1397,60 @@ pub(crate) fn last_edit_status() -> &'static str {
     *crate::types::lock_forgiving(&LAST_EDIT)
 }
 
+/// Text that has already reached the editor belongs to both sides of the
+/// transaction. Later, deferred events belong to neither side.
+struct WordEdit {
+    expected: String,
+    replacement: String,
+    buffered: Vec<Typed>,
+}
+
+impl WordEdit {
+    fn capture(plan: &Plan<Mac>, layout: Language, buffered: Vec<Typed>) -> Option<Self> {
+        let suffix = engine::reading::<Mac>(&buffered, layout);
+        if suffix.chars().count() != buffered.len() {
+            return None;
+        }
+        let space = if plan.terminator.is_some() { " " } else { "" };
+        Some(Self {
+            expected: format!("{}{suffix}", plan.expected),
+            replacement: format!("{}{space}{suffix}", plan.retype),
+            buffered,
+        })
+    }
+}
+
 fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Injection<Key>> {
-    let Plan {
-        expected,
-        erase,
-        retype: text,
-        terminator,
-        verify,
-    } = plan;
-    if terminator == Some(Key::Return) || expected.chars().count() != erase {
+    if plan.terminator == Some(Key::Return) || plan.expected.chars().count() != plan.erase {
         return None;
     }
     let focus = engine.replacement_focus(generation).flatten()?;
-    let buf = engine.buffered();
-    let layout = verify.or_else(Mac::current_layout)?;
-    let suffix = engine::reading::<Mac>(&buf, layout);
-    let replacement = format!(
-        "{text}{}{suffix}",
-        if terminator.is_some() { " " } else { "" }
-    );
-    let expected = format!("{expected}{suffix}");
+    let app = Mac::app_id(&focus);
+    let layout = plan.verify.or_else(Mac::current_layout)?;
+    let capture = || WordEdit::capture(&plan, layout, engine.buffered());
     let stage = std::cell::Cell::new("editor unavailable");
-    let result = if Mac::app_id(&focus).as_deref() == Some("com.apple.Spotlight") {
+    let result = if app.as_deref() == Some("com.apple.Spotlight") {
+        // Spotlight's inline completion can change with each keystroke.
+        begin_injection(engine, generation)?;
+        let edit = capture()?;
         stage.set("Spotlight query could not be verified");
-        replace_spotlight_query(engine, &focus, &expected, &replacement, generation)
+        replace_spotlight_query(
+            engine,
+            &focus,
+            &edit.expected,
+            &edit.replacement,
+            generation,
+        )
+        .map(|()| edit.buffered)
     } else {
-        replace_expected_suffix(engine, &focus, &expected, &replacement, generation, &stage)
+        replace_expected_suffix(engine, &focus, app.as_deref(), capture, generation, &stage)
     };
     *crate::types::lock_forgiving(&LAST_EDIT) = if result.is_some() {
         "replacement verified"
     } else {
         stage.get()
     };
-    result.map(|()| Injection::Verified(buf))
+    result.map(Injection::Verified)
 }
 
 /// An owned accessibility element; identity is compared with CFEqual, never by
@@ -2103,6 +2146,22 @@ mod setup_tests {
             assert!(state.keys.is_empty());
             assert!(state.last_action_tap.is_none());
         }
+    }
+
+    #[test]
+    fn a_click_during_preflight_cancels_the_event_tap_handoff() {
+        let engine = Engine::<Mac>::new(
+            Dict::of(&["receive"]),
+            Dict::of(&["שלום"]),
+            Arc::new(AppControl::new_for_test()),
+            AtomicBool::new(false),
+        );
+        assert!(!engine.can_defer_input(0));
+        crate::types::lock_forgiving(&engine.state).is_replacing = true;
+        assert!(engine.can_defer_input(0));
+        engine.mouse_click();
+        assert!(!engine.can_defer_input(0));
+        assert!(!engine.can_defer_input(1));
     }
 
     #[test]

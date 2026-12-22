@@ -110,6 +110,14 @@ impl<P: Platform> Engine<P> {
         self.ensure_word_check_worker();
     }
 
+    /// Last local check on the event-tap thread. The worker validates the
+    /// native focus and layout before dispatch and again before writing.
+    #[cfg(target_os = "macos")]
+    pub fn can_defer_input(&self, generation: u64) -> bool {
+        let st = self.lock();
+        st.generation == generation && st.captures_replacement() && self.control.is_enabled()
+    }
+
     #[cfg(target_os = "macos")]
     pub fn has_ready_preview(&self) -> bool {
         self.lock()

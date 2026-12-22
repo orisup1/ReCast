@@ -59,6 +59,14 @@ pub struct Retype {
     text: String,
 }
 
+impl Retype {
+    // Preparation and delivery must agree about which physical keys will be pressed.
+    fn replay_keys(&self, expected: &str, erase: usize) -> Option<(usize, &[(KeyCode, bool)])> {
+        let (remaining, _) = super::replay_tail(expected, erase, &self.text)?;
+        Some((remaining, self.keys.get(erase - remaining..)?))
+    }
+}
+
 /// Release a reader's ownership even when it unwinds before normal disconnect.
 pub(super) struct InputDeviceGuard<P: Platform> {
     engine: Arc<Engine<P>>,
@@ -78,6 +86,20 @@ impl<P: Platform> Drop for InputDeviceGuard<P> {
     fn drop(&mut self) {
         self.engine
             .input_device_removed(self.device, &HashSet::new());
+    }
+}
+
+#[test]
+fn physical_replay_uses_the_same_tail_as_literal_text() {
+    for (before, after, lang, erase, inserted) in [
+        ("keyb", "keyboard", Language::English, 0, "oard"),
+        ("תודדה ", "תודה", Language::Hebrew, 3, "ה"),
+        ("akuo ", "שלום", Language::Hebrew, 5, "שלום"),
+    ] {
+        let payload = Linux::retype_completion(after, lang).unwrap();
+        let (count, keys) = payload.replay_keys(before, before.chars().count()).unwrap();
+        assert_eq!(count, erase);
+        assert_eq!(keys, Linux::retype_completion(inserted, lang).unwrap().keys);
     }
 }
 
@@ -433,7 +455,10 @@ impl Platform for Linux {
             return engine.replacement_valid(generation);
         }
         let gaps = crate::timing::injection();
-        let mut keys: Vec<_> = plan.retype.keys.iter().map(|(key, _)| *key).collect();
+        let Some((_, replay)) = plan.retype.replay_keys(&plan.expected, plan.erase) else {
+            return false;
+        };
+        let mut keys: Vec<_> = replay.iter().map(|(key, _)| *key).collect();
         keys.extend([Self::SHIFT_LEFT, Self::SHIFT_RIGHT, Self::BACKSPACE]);
         engine.wait_for_release(&keys, gaps.held_release_timeout);
         let terminators: Vec<_> = plan.terminator.into_iter().collect();
@@ -1101,9 +1126,10 @@ fn inject_once(
             return None;
         }
         let suffix = engine::reading::<Linux>(&buffered, target);
+        let (erase, tail) = super::replay_tail(&expected, erase, &retype.text)?;
         let text = format!(
             "{}{}{suffix}",
-            retype.text,
+            tail,
             if terminator.is_some() { " " } else { "" }
         );
         let held = crate::types::lock_forgiving(&engine.state)
@@ -1158,7 +1184,7 @@ fn inject_once(
     } else if verify.is_some() {
         return None;
     }
-    let retype = retype.keys;
+    let (erase, retype) = retype.replay_keys(&expected, erase)?;
     let syn = || {
         InputEvent::new(
             EventType::SYNCHRONIZATION.0,
@@ -1218,15 +1244,15 @@ fn inject_once(
         }
     };
 
-    // 2. Erase the word + buffered keys.
+    // 2. Erase the changed tail and any buffered keys.
     for _ in 0..delete_count {
         push_char(KC::KEY_BACKSPACE, false);
     }
-    // 3. Type the corrected word.
-    for (key, shift) in &retype {
+    // 3. Type the replacement tail.
+    for (key, shift) in retype {
         push_char(*key, *shift);
     }
-    // 4. Retype the terminator (space/enter) — a completion has none.
+    // 4. Restore the terminating Space when present.
     if let Some(terminator) = terminator {
         push_char(terminator, false);
     }

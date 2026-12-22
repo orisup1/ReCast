@@ -671,7 +671,8 @@ fn inject(
     } else {
         engine::reading::<Windows>(&buffered, source?)
     };
-    let mut inputs = replacement_inputs(plan.erase, &plan.retype, plan.terminator, &suffix);
+    let (erase, text) = super::replay_tail(&plan.expected, plan.erase, &plan.retype)?;
+    let mut inputs = replacement_inputs(erase, text, plan.terminator, &suffix);
     if !engine.replacement_valid_for(generation, &focus)
         || engine.buffered().len() != buffered.len()
     {

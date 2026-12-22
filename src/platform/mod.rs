@@ -12,6 +12,47 @@
 
 pub mod engine;
 
+/// Keep the whole captured word for verification and undo. Only delivery can
+/// skip retyping a shared prefix. Return a slice so adapters can count either
+/// physical keys (scalars) or native selection offsets (UTF-16 units).
+fn shared_prefix<'a>(expected: &str, replacement: &'a str) -> &'a str {
+    let bytes = expected
+        .chars()
+        .zip(replacement.chars())
+        .take_while(|(a, b)| a == b)
+        .map(|(ch, _)| ch.len_utf8())
+        .sum::<usize>();
+    &replacement[..bytes]
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+fn replay_tail<'a>(expected: &str, erase: usize, text: &'a str) -> Option<(usize, &'a str)> {
+    if expected.chars().count() != erase {
+        return None;
+    }
+    let prefix = shared_prefix(expected, text);
+    Some((erase - prefix.chars().count(), &text[prefix.len()..]))
+}
+
+#[test]
+fn replay_keeps_matching_letters_for_correction_completion_and_undo() {
+    for (before, after, erased, typed) in [
+        ("recieve ", "receive", 5, "eive"),
+        ("receive ", "recieve", 5, "ieve"),
+        ("keyb", "keyboard", 0, "oard"),
+        ("keyboard", "keyb", 4, ""),
+        ("🙂תודדה, ", "🙂תודה,", 4, "ה,"),
+        ("akuo ", "שלום", 5, "שלום"),
+        ("ש", "ת", 1, "ת"),
+    ] {
+        assert_eq!(
+            replay_tail(before, before.chars().count(), after),
+            Some((erased, typed))
+        );
+    }
+    assert_eq!(replay_tail("abc ", 3, "abcd"), None);
+}
+
 /// Quartz carries at most 20 UTF-16 units per keyboard event.
 /// Keep surrogate pairs together and give each payload its own press/release pair.
 #[cfg(any(target_os = "macos", test))]

@@ -154,34 +154,47 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
         return False
     if target.caret() != caret or target.has_selection() or not valid():
         return False
+    # Leave following words and spaces in place. Keep the original word
+    # intact until insertion is verified, even if focus is lost mid-edit.
+    # Still verify the entire captured suffix at every transaction boundary.
+    shared = 0
+    for old, new in zip(reversed(expected), reversed(replacement)):
+        if old != new:
+            break
+        shared += 1
+    boundary = expected.find(' ', max(1, len(expected) - shared))
+    keep = len(expected) - boundary if boundary > 0 else 0
+    if keep >= len(replacement):
+        keep = 0
+    change = replacement[:len(replacement) - keep]
     # Host autocorrection can finish during the first read without changing
     # the caret or length. Recheck the same bounded range before any write.
     if (not range_matches(target, start, expected, valid)
             or target.caret() != caret or target.has_selection() or not valid()):
         return False
     begin()
-    if not target.insert(start, replacement):
+    if not target.insert(start, change):
         return False
-    inserted = len(replacement)
+    inserted = len(change)
     # Providers differ in whether programmatic insertion advances the caret.
     # Accept both unchanged and shifted positions, but never a third position.
-    if (not inserted_range_matches(target, start, replacement, expected, count, valid)
+    if (not inserted_range_matches(target, start, change, expected, count, valid)
             or target.has_selection()
             or target.caret() not in (caret, caret + inserted)
             or not valid() or target.character_count() != count + inserted or not valid()):
         # Continued typing can move the caret past the inserted range. Roll
         # back only our still-verifiable prefix, preserving the original and
         # anything the user added. Never delete against a changed focus/range.
-        if inserted_range_matches(target, start, replacement, expected, count, valid,
+        if inserted_range_matches(target, start, change, expected, count, valid,
                                   allow_typing=True):
             target.delete(start, start + inserted)
         return False
-    if not target.delete(start + inserted, caret + inserted):
-        if inserted_range_matches(target, start, replacement, expected, count, valid):
+    if not target.delete(start + inserted, caret + inserted - keep):
+        if inserted_range_matches(target, start, change, expected, count, valid):
             target.delete(start, start + inserted)
         return False
-    end = start + inserted
-    if (not valid() or target.character_count() != count + inserted - len(expected)
+    end = start + len(replacement)
+    if (not valid() or target.character_count() != count + len(replacement) - len(expected)
             or not range_matches(target, start, replacement, valid) or target.has_selection()):
         return False
     position = target.caret()
@@ -190,7 +203,7 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
     # Some providers don't move the caret on deletion. Only repair a
     # known provider position in a document whose size still matches.
     if (position not in (caret, caret + inserted)
-            or target.character_count() != count + inserted - len(expected)
+            or target.character_count() != count + len(replacement) - len(expected)
             or not valid() or not target.set_caret(end)):
         return False
     return target.caret() == end and not target.has_selection() and valid()

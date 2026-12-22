@@ -423,6 +423,31 @@ class SuffixTests(unittest.TestCase):
             self.assertTrue(replace_suffix(target, replacement, expected, lambda: True))
             self.assertEqual(target.value, 'left ' + expected)
 
+    def test_following_text_is_verified_but_never_inserted_or_deleted(self):
+        for old, new in [('recieve', 'receive'), ('akuo', 'שלום'), ('keyb', 'keyboard')]:
+            for suffix in [' ', '   שלום🙂', ' Next word ']:
+                target = SuffixTarget('left ' + old + suffix)
+                with patch.object(target, 'insert', wraps=target.insert) as insert:
+                    self.assertTrue(replace_suffix(target, old + suffix, new + suffix, lambda: True))
+                    insert.assert_called_once_with(5, new)
+                self.assertEqual(target.deleted, [(5 + len(new), 5 + len(new) + len(old))])
+                self.assertEqual(target.value, 'left ' + new + suffix)
+                self.assertEqual(target.caret(), len(target.value))
+
+    def test_changed_following_text_after_insert_blocks_deletion(self):
+        target = SuffixTarget()
+        insert = target.insert
+
+        def change_suffix(start, text):
+            insert(start, text)
+            target.value = target.value[:-4] + 'Else'
+            return True
+
+        target.insert = change_suffix
+        self.assertFalse(replace_suffix(target, 'recieve Next', 'receive Next', lambda: True))
+        self.assertEqual(target.deleted, [])
+        self.assertEqual(target.value, 'left receiverecieve Else')
+
     def test_middle_of_document_preserves_trailing_text(self):
         target = SuffixTarget('left recieve right')
         target.position = len('left recieve')
