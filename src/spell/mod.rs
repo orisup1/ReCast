@@ -1665,20 +1665,33 @@ impl Dp {
     /// different edit. This is optimistic; the complete alignment decides.
     fn align(&mut self, a: &[u8], b: &[u8], budget: u32, prefix: bool) -> Option<u32> {
         let (n, m) = (a.len(), b.len());
+        // Each unit of length change costs at least COST_DOUBLE, including
+        // block edits. Reserve the length difference first. Every excursion
+        // beyond the two endpoint diagonals must also pay to come back.
+        // A prefix may finish on any row, so it has no fixed end diagonal.
+        let (below, above) = if prefix {
+            (n, m)
+        } else {
+            let steps = (budget / COST_DOUBLE) as usize;
+            let spare = steps.checked_sub(n.abs_diff(m))? / 2;
+            (n.saturating_sub(m) + spare, m.saturating_sub(n) + spare)
+        };
         let width = m + 1;
         // Rules look back up to MAX_RULE_LEN rows and columns, so the whole
-        // matrix has to stay addressable — no rolling rows here. Only grown,
-        // never cleared: every cell is written before anything reads it, and
-        // blanking ~200 cells per candidate costs more than the scan it serves.
+        // matrix stays addressable. A jump outside the band must never read
+        // a cheap path left by a previous candidate.
         if self.cells.len() < width * (n + 1) {
             self.cells.resize(width * (n + 1), 0);
+        }
+        if below < n || above < m {
+            self.cells[..width * (n + 1)].fill(u32::MAX);
         }
         let at = |i: usize, j: usize| i * width + j;
 
         self.prepare(a);
 
         self.cells[0] = 0;
-        for j in 1..=m {
+        for j in 1..=m.min(above) {
             // Turning the empty prefix of `a` into `b[..j]` is all insertions,
             // every one of them at the start of the typed word.
             self.cells[j] = self.cells[j - 1]
@@ -1704,7 +1717,7 @@ impl Dp {
         let mut recent = [0u32; LOOKBACK];
         for i in 1..=n {
             let mut row_min = u32::MAX;
-            for j in 0..=m {
+            for j in i.saturating_sub(below)..=m.min(i + above) {
                 let mut best = if j == 0 {
                     // All deletions: the typed word has a prefix the intended
                     // word doesn't.
@@ -3024,6 +3037,46 @@ mod tests {
         // cheapest candidate at the very bottom of the 50k list still beats a
         // one-edit-dearer candidate at the very top.
         assert!(score(COST_EDIT, 0, "") > score(0, 50_000, ""));
+    }
+
+    #[test]
+    fn bounded_alignment_matches_full_matrix_across_budgets_and_reused_storage() {
+        for rule in RULES {
+            assert!(rule.cost >= rule.from.len().abs_diff(rule.to.len()) as u32 * COST_DOUBLE);
+        }
+        let mut dp = Dp::default();
+        let mut check = |typed: &[u8], intended: &[u8]| {
+            // This budget admits every cell, even at opposite corners.
+            let full = dp.distance(typed, intended, u32::MAX).unwrap();
+            for budget in [0, 55, 100, 150, 200, 300, full.saturating_sub(1), full] {
+                assert_eq!(
+                    dp.distance(typed, intended, budget),
+                    (full <= budget).then_some(full),
+                    "{typed:?} / {intended:?} at {budget}",
+                );
+            }
+        };
+        for rule in RULES {
+            for (left, right) in [("", "word"), ("typed", "end"), ("final", "")] {
+                let typed = format!("{left}{}{right}", rule.from);
+                let intended = format!("{left}{}{right}", rule.to);
+                check(typed.as_bytes(), intended.as_bytes());
+                check(intended.as_bytes(), typed.as_bytes());
+            }
+        }
+        for word in [
+            "keyboad",
+            "phph",
+            "xx",
+            "recieve",
+            "computerx",
+            "compuuter",
+            "abacaba",
+        ] {
+            for other in ["keyboard", "ff", "ksks", "receive", "computer", "baaacba"] {
+                check(word.as_bytes(), other.as_bytes());
+            }
+        }
     }
 
     #[test]
