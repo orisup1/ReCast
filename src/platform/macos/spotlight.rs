@@ -689,47 +689,92 @@ fn match_suffix(
     })
 }
 
-fn apply_suffix(
+// Prepare the expected document and literal input before delaying physical
+// keys. A fresh snapshot still has to match after the event-tap handoff.
+struct PreparedSuffix {
     matched: MatchedSuffix,
+    preferred: CFRange,
+    tail: CFRange,
+    inserted: std::ops::Range<usize>,
+    wanted: (String, Vec<u16>),
+}
+
+impl MatchedSuffix {
+    fn prepare(
+        self,
+        expected: &str,
+        replacement: &str,
+        source: TextSource,
+        native_range: bool,
+    ) -> Option<PreparedSuffix> {
+        let change = SuffixChange::between(expected, replacement);
+        let tail = change.tail(self.full);
+        let preferred = if native_range {
+            source.edit_range(change.range(self.full), tail)
+        } else {
+            tail
+        };
+        let start = change.leading.len();
+        let end = if same_range(preferred, tail) {
+            replacement.len()
+        } else {
+            start + change.inserted.len()
+        };
+        let wanted = wanted_text(&self.original, preferred, &replacement[start..end])?;
+        Some(PreparedSuffix {
+            matched: self,
+            preferred,
+            tail,
+            inserted: start..end,
+            wanted,
+        })
+    }
+}
+
+// Preserve rich-text spaces and smart apostrophes outside the selected range.
+fn wanted_text(original: &str, range: CFRange, inserted: &str) -> Option<(String, Vec<u16>)> {
+    let mut units: Vec<_> = original.encode_utf16().collect();
+    units.splice(
+        range.location as usize..(range.location + range.length) as usize,
+        inserted.encode_utf16(),
+    );
+    let wanted = String::from_utf16(&units).ok()?;
+    (wanted.len() <= engine::MAX_SELECTION_BYTES).then_some((wanted, units))
+}
+
+fn apply_suffix(
+    prepared: PreparedSuffix,
     expected: &str,
     replacement: &str,
     mut snapshot: impl FnMut() -> Option<(String, CFRange)>,
     mut select: impl FnMut(CFRange, CFRange) -> Option<CFRange>,
     write: impl FnOnce(&str, CFRange, &str) -> Option<()>,
 ) -> Option<()> {
-    let MatchedSuffix {
-        original,
-        caret,
-        full,
-    } = matched;
+    let PreparedSuffix {
+        matched:
+            MatchedSuffix {
+                original,
+                caret,
+                full,
+            },
+        preferred,
+        tail,
+        inserted,
+        wanted,
+    } = prepared;
     if expected == replacement {
         return Some(());
     }
-    let change = SuffixChange::between(expected, replacement);
-    let preferred = change.range(full);
     let collapsed = CFRange {
         location: full.location + replacement.encode_utf16().count() as isize,
         length: 0,
     };
-    // Reject oversized writes before changing the selection, including rich-text
-    // spaces and apostrophes retained on either side of a narrow edit.
-    let wanted_text = |range: CFRange, inserted: &str| {
-        let mut units: Vec<_> = original.encode_utf16().collect();
-        units.splice(
-            range.location as usize..(range.location + range.length) as usize,
-            inserted.encode_utf16(),
-        );
-        let wanted = String::from_utf16(&units).ok()?;
-        (wanted.len() <= engine::MAX_SELECTION_BYTES).then_some((wanted, units))
-    };
-    let narrow = wanted_text(preferred, change.inserted)?;
     let mut requested = None;
     let result = (|| {
         let (current, range) = snapshot()?;
         if current != original || !same_range(range, caret) {
             return None;
         }
-        let tail = change.tail(full);
         requested = Some(preferred);
         let selected = if same_range(preferred, caret) {
             // Completing a prefix already at the caret needs no selection.
@@ -738,10 +783,11 @@ fn apply_suffix(
             select(preferred, tail)?
         };
         let (inserted, (wanted, units)) = if same_range(selected, preferred) {
-            (change.inserted, narrow)
+            (&replacement[inserted], wanted)
         } else if same_range(selected, tail) {
-            let inserted = &replacement[change.leading.len()..];
-            (inserted, wanted_text(tail, inserted)?)
+            // An advertised writable range was explicitly refused.
+            let inserted = &replacement[inserted.start..];
+            (inserted, wanted_text(&original, tail, inserted)?)
         } else {
             return None;
         };
@@ -899,11 +945,15 @@ pub(super) fn replace_expected_suffix(
     let can_write = native_range && settable(&text_attribute);
     let source = Cell::new(None);
     stage.set("could not read editor text and caret");
-    let (edit, matched) = freeze_edit(
+    enum Delivery {
+        Native(CFString),
+        Keyboard(Vec<DeferredEvent>),
+    }
+    let (edit, (prepared, delivery)) = freeze_edit(
         capture,
         |edit| {
             source.set(None);
-            match_suffix(&edit.expected, || {
+            let matched = match_suffix(&edit.expected, || {
                 // Stop waiting for an obsolete caret as soon as typing advances.
                 if !engine.can_defer_input(generation, Some(&edit.buffered)) {
                     return None;
@@ -917,28 +967,30 @@ pub(super) fn replace_expected_suffix(
                 )?;
                 stage.set("typed text or caret did not match");
                 Some(value)
-            })
+            })?;
+            let prepared = matched.prepare(
+                &edit.expected,
+                &edit.replacement,
+                source.get()?,
+                native_range,
+            )?;
+            let planned_text = &edit.replacement[prepared.inserted.clone()];
+            let delivery = if can_write && (!composer || edit.replacement.is_empty()) {
+                Delivery::Native(CFString::new(planned_text))
+            } else if planned_text.is_empty() {
+                return None;
+            } else {
+                Delivery::Keyboard(text_events(planned_text, composer)?)
+            };
+            Some((prepared, delivery))
         },
         |keys| begin_injection(engine, generation, Some(keys)),
     )?;
     let expected = edit.expected.as_str();
     let replacement = edit.replacement.as_str();
-    let composer_keys = composer && !replacement.is_empty();
-    let native_text = can_write && !composer_keys;
-    if replacement.is_empty() && !native_text {
-        return None;
-    }
-    let change = SuffixChange::between(expected, replacement);
-    let planned_text = if native_range {
-        change.inserted
-    } else {
-        &replacement[change.leading.len()..]
-    };
-    let prepared = if native_text {
-        Vec::new()
-    } else {
-        text_events(planned_text, composer_keys)?
-    };
+    let full = prepared.matched.full;
+    let planned_tail = prepared.tail;
+    let planned_range = prepared.preferred;
     let snapshot = || text_snapshot(engine, focus, generation, &source, None);
     // The previous snapshot already established focus, text and range. Check
     // them again before writing, without a separate trip for AXSelectedText.
@@ -1015,7 +1067,9 @@ pub(super) fn replace_expected_suffix(
             }
             return arrow(!selection_direction.take()?, false);
         }
-        if !same_range(change.tail(suffix_range(&value, caret, expected)?), range) {
+        if !same_range(range, planned_tail)
+            || !same_range(suffix_range(&value, caret, expected)?, full)
+        {
             return None;
         }
         // A Hebrew run typically ends at its visual left edge.
@@ -1035,13 +1089,12 @@ pub(super) fn replace_expected_suffix(
         Some(())
     };
     apply_suffix(
-        matched,
+        prepared,
         expected,
         replacement,
         snapshot,
         |preferred, tail| {
             stage.set("could not confirm editor selection or caret");
-            let preferred = source.get()?.edit_range(preferred, tail);
             select_range(
                 &mut native_range,
                 || set_native_range(preferred),
@@ -1061,8 +1114,12 @@ pub(super) fn replace_expected_suffix(
                 engine.injector.store(true, Ordering::Relaxed);
                 true
             };
-            if native_text {
-                let replacement_value = CFString::new(inserted);
+            if let Delivery::Native(ref planned) = delivery {
+                let replacement_value = if same_range(range, planned_range) {
+                    planned.clone()
+                } else {
+                    CFString::new(inserted)
+                };
                 if !begin_write() {
                     return None;
                 }
@@ -1084,17 +1141,18 @@ pub(super) fn replace_expected_suffix(
                     return Some(());
                 }
             }
-            let events = if !native_text && inserted == planned_text {
-                prepared
-            } else {
-                // A native setter explicitly refused. Prepare the literal fallback
-                // for the range actually selected, then revalidate before posting.
-                let fallback = text_events(inserted, composer_keys)?;
-                let (value, selection) = snapshot()?;
-                if value != original || !same_range(selection, range) {
-                    return None;
+            let events = match delivery {
+                Delivery::Keyboard(events) if same_range(range, planned_range) => events,
+                _ => {
+                    // A native setter explicitly refused. Prepare the literal fallback
+                    // for the range actually selected, then revalidate before posting.
+                    let fallback = text_events(inserted, composer)?;
+                    let (value, selection) = snapshot()?;
+                    if value != original || !same_range(selection, range) {
+                        return None;
+                    }
+                    fallback
                 }
-                fallback
             };
             post_key_pairs(&events, begin_write, post_events)?;
             source.set(Some(source.get()?.writing()));
@@ -1381,7 +1439,8 @@ mod suffix_edit_tests {
         write: impl FnOnce(&str, CFRange, &str) -> Option<()>,
     ) -> Option<()> {
         let matched = match_suffix(expected, &mut snapshot)?;
-        apply_suffix(matched, expected, replacement, snapshot, select, write)
+        let prepared = matched.prepare(expected, replacement, TextSource::Document, true)?;
+        apply_suffix(prepared, expected, replacement, snapshot, select, write)
     }
 
     #[test]
@@ -1629,6 +1688,35 @@ mod suffix_edit_tests {
                 start + replacement.encode_utf16().count() as isize
             );
             assert_eq!(selection.get().length, 0);
+        }
+    }
+
+    #[test]
+    fn preflight_prepares_the_text_for_the_range_an_editor_can_select() {
+        for (expected, replacement, writable, window, inserted) in [
+            ("recieve Next", "receive Next", true, false, "ei"),
+            ("recieve Next", "receive Next", false, false, "eive Next"),
+            ("keyboad ", "keyboard ", true, true, "r"),
+            ("keyboad", "keyboard", true, true, "rd"),
+            ("keyboad", "keyboard", true, false, "r"),
+            ("שלום ", "akuo ", false, true, "akuo "),
+        ] {
+            let caret = CFRange {
+                location: expected.encode_utf16().count() as isize,
+                length: 0,
+            };
+            let source = if window {
+                TextSource::suffix(caret, expected, replacement).unwrap()
+            } else {
+                TextSource::Document
+            };
+            let matched = match_suffix(expected, || Some((expected.to_owned(), caret))).unwrap();
+            let prepared = matched
+                .prepare(expected, replacement, source, writable)
+                .unwrap();
+            assert_eq!(&replacement[prepared.inserted], inserted);
+            assert_eq!(prepared.wanted.0, replacement);
+            assert_eq!(String::from_utf16(&prepared.wanted.1).unwrap(), replacement);
         }
     }
 
