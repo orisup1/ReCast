@@ -501,6 +501,7 @@ impl<P: Platform> Engine<P> {
             crate::layout::record_layout_failure();
         }
         // Pure search must not block releases or cancellation on the state lock.
+        let trace = super::trace::Trace::start();
         let outcome = check_and_correct_in_context(
             &keys,
             |t: Typed<P::Key>| P::english_char(t.key, t.shift),
@@ -514,6 +515,9 @@ impl<P: Platform> Engine<P> {
             Some(&phrase),
             |_| crate::layout::LayoutSwitch::Switched,
         );
+        if let Some(trace) = &trace {
+            trace.search(layout, phrase.previous_word().is_some(), &outcome);
+        }
         // Release the snapshot before retaining this word in the live context.
         drop(phrase);
         let Some(mut st) =
@@ -680,6 +684,9 @@ impl<P: Platform> Engine<P> {
         if note.is_some() && (rep.is_none() || (extended && !P::VERIFIED_REPLACEMENT)) {
             *lock_forgiving(&self.control.last_check) = Some(AutomaticCheck::Unsupported);
             return;
+        }
+        if let Some(trace) = trace {
+            trace.validated();
         }
         let details = format!("Reason: {}\n{}", outcome.reason, outcome.details);
         let rule = outcome.rule;

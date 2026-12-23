@@ -562,7 +562,11 @@ impl<P: Platform> Engine<P> {
         // leaving the listener shut for the rest of the session.
         let gate = ReplaceGuard::new(&self.state, P::injecting_flag(&self.injector));
         let automatic = matches!(&commit, Some(Commit::Fix { rule: Some(_), .. }));
-        let report = |result| {
+        let mut trace = automatic.then(super::trace::Trace::start).flatten();
+        let mut report = |result| {
+            if let Some(trace) = &mut trace {
+                trace.delivery(result);
+            }
             if automatic {
                 *lock_forgiving(&self.control.last_check) = Some(result);
             }
@@ -974,6 +978,9 @@ impl<P: Platform> Engine<P> {
                     }
                     LastAction::from_finished_tail(deletion_tail.as_deref()?, finished_layout)
                 });
+            if let Some(trace) = &trace {
+                trace.committed(matches!(st.last_action, Some(LastAction::Fixed(_))));
+            }
             st.deletion_tail = deletion_tail.or_else(|| match &st.last_action {
                 Some(LastAction::Fixed(fix))
                     if finished_word.is_none()

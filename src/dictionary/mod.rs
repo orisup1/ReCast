@@ -11,8 +11,6 @@
 //! than ~100 MB of resident heap.
 
 use std::collections::{HashSet, VecDeque};
-use std::io::Write;
-use std::sync::OnceLock;
 
 mod blob;
 #[cfg(test)]
@@ -24,17 +22,6 @@ pub use blob::{en_dict, en_freq, he_dict, he_freq, Dict, Freq};
 
 use crate::config::{Config, LanguagePreference};
 use crate::types::{Abstain, FixKind, Language};
-
-/// Whether to log every word check and switch decision.
-///
-/// `RECAST_DEBUG=0` used to mean *on* — the flag was presence-only, as an
-/// environment variable can afford to be. It goes through the same reader as
-/// every other switch now, because `debug = false` sitting in a config file and
-/// turning logging on would be indefensible.
-fn debug_enabled() -> bool {
-    static FLAG: OnceLock<bool> = OnceLock::new();
-    *FLAG.get_or_init(|| crate::settings::flag("RECAST_DEBUG", false))
-}
 
 /// Correct only the final word of an unrecognized merged token.
 /// Set `RECAST_SPLIT=0` to disable this fallback.
@@ -1005,38 +992,6 @@ fn is_english_text(text: &str) -> bool {
     letters.next().is_some_and(|first| {
         first.is_ascii_alphabetic() && letters.all(|c| c.is_ascii_alphabetic())
     })
-}
-
-fn debug_log(word_en: &str, word_he: &str, target: Option<Language>, switched: bool) {
-    if !debug_enabled() {
-        return;
-    }
-    // A full or disconnected log must not stop the keyboard listener.
-    let _ = writeln!(std::io::stdout(), "{}", word_en);
-    let _ = writeln!(std::io::stdout(), "{}", word_he);
-    let _ = writeln!(
-        std::io::stdout(),
-        "English: {}",
-        if matches!(target, Some(Language::English)) {
-            "True"
-        } else {
-            "False"
-        }
-    );
-    let _ = writeln!(
-        std::io::stdout(),
-        "Hebrew: {}",
-        if matches!(target, Some(Language::Hebrew)) {
-            "True"
-        } else {
-            "False"
-        }
-    );
-    let _ = writeln!(
-        std::io::stdout(),
-        "Switch: {}",
-        if switched { "True" } else { "False" }
-    );
 }
 
 #[derive(Clone)]
@@ -2634,7 +2589,6 @@ fn check_unwrapped_in_context<K: Copy>(
                 return suffix;
             }
         }
-        debug_log(&full_en, &full_he, None, false);
         return Outcome {
             reason: "Protected word or no confident correction under these settings",
             details,
@@ -2663,10 +2617,6 @@ fn check_unwrapped_in_context<K: Copy>(
     let (fix, lang) = match plan {
         Plan::Switch { lang, start } => {
             let switched = switch_layout_to(lang);
-            if debug_enabled() && start > 0 {
-                let _ = writeln!(std::io::stdout(), "split @ {}", start);
-            }
-            debug_log(&full_en, &full_he, Some(lang), switched.changed());
             // The corrected word, already spelled in the target language, for
             // platforms that insert text instead of replaying keys. A non-zero
             // `start` only ever comes from the split, which only runs when the
@@ -2725,16 +2675,6 @@ fn check_unwrapped_in_context<K: Copy>(
         Plan::Spell { text } => {
             // No layout call at all — the word stays in English, only its
             // letters change.
-            debug_log(&full_en, &full_he, None, false);
-            if debug_enabled() {
-                let _ = writeln!(
-                    std::io::stdout(),
-                    "spell: {} -> {}{}",
-                    full_en,
-                    text,
-                    en.tail
-                );
-            }
             (
                 Some(Fix::Spelling {
                     text: respelled(&text, case, en.tail),
@@ -2745,7 +2685,6 @@ fn check_unwrapped_in_context<K: Copy>(
         }
         Plan::SwitchAndSpell { lang, text } => {
             let switched = switch_layout_to(lang);
-            debug_log(&full_en, &full_he, Some(lang), switched.changed());
             let tail = if lang == Language::Hebrew && text.ends_with('ת') && final_tav(en, he) {
                 &en.tail[1..]
             } else {
@@ -2762,9 +2701,6 @@ fn check_unwrapped_in_context<K: Copy>(
             );
             if lang == Language::English && current == Some(Language::Hebrew) {
                 preserve_layout_punctuation(&mut text, he, en);
-            }
-            if debug_enabled() {
-                let _ = writeln!(std::io::stdout(), "layout+spell: {} -> {}", full_he, text);
             }
             (
                 switched
@@ -3096,14 +3032,6 @@ fn completion_offers<K: Copy>(
             }
             words = combined;
         }
-    }
-    if debug_enabled() && !words.is_empty() {
-        let _ = writeln!(
-            std::io::stdout(),
-            "complete: {} -> {}",
-            prefix,
-            words.join(" | ")
-        );
     }
     let case = if current == Language::Hebrew {
         Case::Lower

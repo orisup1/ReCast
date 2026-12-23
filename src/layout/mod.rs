@@ -136,8 +136,8 @@ impl LayoutSwitch {
         !matches!(self, LayoutSwitch::Failed)
     }
 
-    /// Whether this call is what changed the layout — for the debug log, which
-    /// reports what happened rather than what is now true.
+    /// Whether this call changed the layout.
+    #[cfg(test)]
     pub fn changed(self) -> bool {
         matches!(self, LayoutSwitch::Switched)
     }

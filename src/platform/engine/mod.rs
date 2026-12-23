@@ -23,6 +23,7 @@ mod gesture_detector;
 mod injection;
 mod layout_switching;
 mod platform;
+mod trace;
 mod word_buffer;
 
 pub use gesture_detector::{DOUBLE_TAP_WINDOW, TAP_MAX};

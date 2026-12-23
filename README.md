@@ -735,7 +735,13 @@ focus checks when Linux AT-SPI reports a password field. AT-SPI may be missing,
 busy or unable to identify a field. For browsers and custom controls
 that do not expose these protections, add the application to the Off list.
 
-`RECAST_DEBUG=1` prints checked words and may expose sensitive text in service logs.
+`RECAST_DEBUG=1` prints a text-free trace of automatic search and delivery to
+standard output. It includes elapsed time, layout, whether phrase context was
+available, the selected rule or abstention gate, and delivery status. A score
+lead is a policy margin, not a probability. The trace omits keys, words,
+candidate strings, application names and document identities. Leave it off
+when timing or language information is sensitive. A slow reader can miss
+events. Use `--explain` with a synthetic example to inspect candidate text.
 Set `rule_stats = true` in `config.toml` (or `RECAST_RULE_STATS=1`) to save
 automatic correction and undo counts in `personal/rules.txt`. Rows cover layout,
 missing-space split, spelling or learned replacement, abbreviation, and combined

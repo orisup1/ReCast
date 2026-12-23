@@ -110,3 +110,14 @@ Gates fix the ordering at critical points. Thread scheduling between gates
 is real. The terminal is a manual-only simulated application. The test forbids
 synthetic Enter and any terminal injection. The simulator has no clipboard
 API. This gives no evidence about a desktop clipboard or actual terminal.
+
+## Diagnostics
+
+The old debug stream printed both readings, spelling changes and completion
+candidates. `RECAST_DEBUG=1` now emits worker timing and decision categories,
+including rejection gate and lead when available, cancellation, delivery and
+undo availability. A sleeping writer exists only in debug mode. Its 64-event
+queue drops diagnostics under pressure. No text or focus handles enter it.
+This is a change to the debug output format. The separately activated live
+log and correction history still show text. The privacy test checks both a
+sentinel in a decision and a full diagnostic queue.
