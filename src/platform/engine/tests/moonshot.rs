@@ -571,3 +571,49 @@ fn selection_undo_preserves_utf16_offsets_at_the_utf8_limit() {
         assert_eq!(*SELECTION.lock().unwrap(), Some(selection(&original)));
     }
 }
+
+#[test]
+fn manual_layout_change_during_preparation_retires_automatic_edits() {
+    if !isolated() {
+        return;
+    }
+    for word in ["recieve ", "akuo "] {
+        SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+        let s = Session::new();
+        let (preparing, resume) = gate(&PREPARE_GATE);
+        s.type_text(word);
+        reached(&preparing);
+        SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+        resume.send(()).unwrap();
+        s.idle();
+        assert_eq!(s.text(), word);
+        assert_eq!(INJECT_CALLS.load(Ordering::SeqCst), 0);
+        assert_eq!(Simulated::current_layout(), Some(Language::Hebrew));
+        assert!(s.engine.lock().last_action.is_none());
+        assert!(s.engine.lock().pending_learning.is_none());
+    }
+}
+
+#[test]
+fn late_acknowledgement_cannot_transfer_undo_or_learning() {
+    if !isolated() {
+        return;
+    }
+    let s = Session::new();
+    let (written, acknowledge) = gate(&INJECT_RETURN_GATE);
+    s.type_text("recieve ");
+    s.pending();
+    s.proceed.send(()).unwrap();
+    reached(&written);
+    assert_eq!(s.text(), "receive ");
+    FOCUS.store(5, Ordering::SeqCst);
+    acknowledge.send(()).unwrap();
+    s.idle();
+    FOCUS.store(1, Ordering::SeqCst);
+    assert!(s.engine.lock().last_action.is_none());
+    assert!(s.engine.lock().pending_learning.is_none());
+    assert!(s.engine.control.history().is_empty());
+    s.undo();
+    assert!(s.ready.try_recv().is_err());
+    assert_eq!(s.text(), "receive ");
+}

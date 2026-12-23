@@ -568,11 +568,11 @@ impl<P: Platform> Engine<P> {
             }
         };
 
-        if !self.replacement_valid(generation) {
+        let Some(target) = self.replacement_focus(generation) else {
             report(AutomaticCheck::Refused);
             self.abort_before_injection(generation, retry, true, gate);
             return;
-        }
+        };
         let mut target_layout = match &commit {
             Some(Commit::Fix {
                 deferred_layout, ..
@@ -582,6 +582,13 @@ impl<P: Platform> Engine<P> {
         };
         let mut prepared = P::prepare_injection(self, &plan, generation, target_layout);
         let previous_layout = P::current_layout();
+        // A layout switch in another application or the system menu need
+        // not generate a physical hotkey. Do not overwrite the user's choice.
+        if automatic && retry.as_ref().is_some_and(|r| r.layout != previous_layout) {
+            report(AutomaticCheck::Refused);
+            self.abort_before_injection(generation, retry, false, gate);
+            return;
+        }
         if let Some(source) = previous_layout.filter(|source| {
             automatic
                 && P::VERIFIED_REPLACEMENT
@@ -651,6 +658,17 @@ impl<P: Platform> Engine<P> {
             }
             return;
         };
+        // A reply describes the write in the original editor. If that
+        // editor lost focus while the reply was in flight, never publish
+        // undo or learning state, retry the write, or roll back its layout.
+        if automatic && self.validate_replacement(generation, target.as_ref()) != Some(target) {
+            let mut st = self.lock();
+            if st.generation == generation {
+                report(AutomaticCheck::Uncertain);
+                st.invalidate_text();
+            }
+            return;
+        }
         let (mut buffered, may_extend) = match injected {
             Injection::Verified(keys) => {
                 report(AutomaticCheck::Verified);

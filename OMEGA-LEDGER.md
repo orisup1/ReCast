@@ -62,3 +62,18 @@ experiment. The baseline calibration rows matched. Unit tests compare index
 contents, rank limits, traversal order and lower bounds against full scans
 and matrix costs. The final implementation carries the index explicitly in
 the frequency view so compiler constant pooling cannot affect its use.
+
+## Delayed editor replies
+
+Two deterministic gate tests failed on the previous shared worker. A manual
+layout change while preparation was blocked still reached injection. A focus
+change after mutation but before acknowledgement left undo attached. Automatic
+edits now compare the prepared layout with the captured source and check the
+original target again before granting undo or learning. A lost target after a
+write has no retry or rollback. Both tests and the other 80 active engine tests
+passed on the simulator.
+
+The extra query after automatic delivery may extend native input deferral.
+Desktop timing remains unverified. An editor that reuses a focus identity for
+a second document with identical surrounding text is still indistinguishable
+unless the backend supplies a document identity or an intervening input event.
