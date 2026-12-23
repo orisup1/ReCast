@@ -384,6 +384,24 @@ impl<P: Platform> Engine<P> {
             && P::injecting_flag(&self.injector)
                 .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
         if key == P::BACKSPACE {
+            if st.can_edit_following_word
+                && st.captures_replacement()
+                && !during_injection
+                && !st.capture_after_verified_write
+                && !chorded_shortcut
+                && !shift
+                && st
+                    .buffered_keys
+                    .last()
+                    .is_some_and(|typed| !P::is_terminator(typed.key))
+            {
+                // This key is still going to the application. Retire the
+                // old press offsets and let the worker rematch the suffix.
+                st.buffered_keys.pop();
+                st.tracked_text.pop_back();
+                st.word_checks.clear();
+                return;
+            }
             if during_injection || st.captures_replacement() || chorded_shortcut {
                 st.invalidate_text();
                 return;

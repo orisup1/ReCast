@@ -167,11 +167,20 @@ fn wait_for_edit(
     snapshot: &mut impl FnMut() -> Option<(String, CFRange)>,
     matches: impl Fn(&str, CFRange) -> bool,
 ) -> Result<(String, CFRange), EditObservationError> {
+    observe_edit(snapshot, |text, range| Some(matches(text, range)))
+}
+
+// A missing result cancels the wait. Only a pending, compatible snapshot
+// may be followed by another read.
+fn observe_edit(
+    snapshot: &mut impl FnMut() -> Option<(String, CFRange)>,
+    mut matches: impl FnMut(&str, CFRange) -> Option<bool>,
+) -> Result<(String, CFRange), EditObservationError> {
     let start = std::time::Instant::now();
     let timing = crate::timing::injection();
     loop {
         let (current, selection) = snapshot().ok_or(EditObservationError::Unavailable)?;
-        if matches(&current, selection) {
+        if matches(&current, selection).ok_or(EditObservationError::Unavailable)? {
             return Ok((current, selection));
         }
         if !crate::timing::pause_for_poll(start, timing.held_release_timeout, timing.held_poll) {
@@ -222,23 +231,33 @@ impl TextSource {
         let start = caret.location.checked_sub(before)?;
         let after = replacement.encode_utf16().count() as isize;
         start.checked_add(before.max(after))?;
-        let trailing = SuffixChange::between(expected, replacement)
-            .trailing
-            .encode_utf16()
-            .count() as isize;
         (start >= 0).then_some(Self::Suffix {
             start,
             before,
             after,
             writing: false,
+            trailing: 0,
+        })
+    }
+
+    fn with_change(mut self, change: &SuffixChange<'_>) -> Self {
+        if let Self::Suffix {
+            before,
+            after,
+            trailing,
+            ..
+        } = &mut self
+        {
             // Both interior endpoints must be distinct from either full
             // caret. Otherwise an old position could look like a new one.
-            trailing: if trailing > (before - after).abs() {
-                trailing
+            let kept = change.trailing.encode_utf16().count() as isize;
+            *trailing = if kept > (*before - *after).abs() {
+                kept
             } else {
                 0
-            },
-        })
+            };
+        }
+        self
     }
 
     fn writing(mut self) -> Self {
@@ -417,15 +436,23 @@ fn selected_matches(selected: CFString, original: &str, range: CFRange) -> bool 
 
 // Recheck all three attributes together while the temporary selection is
 // visible. Never use a stale or malformed reply to authorize a second try.
-fn verify_write_snapshot(values: &CFArray<CFType>, original: &str, range: CFRange) -> Option<()> {
-    let selection = values.get(2)?;
-    if values.len() != 3 || !same_range(decode_range(&selection).ok()?, range) {
-        return None;
-    }
+fn verify_write_snapshot(
+    values: &CFArray<CFType>,
+    original: &str,
+    previous: CFRange,
+    range: CFRange,
+) -> Option<bool> {
+    let observed = decode_range(&*values.get(2)?).ok()?;
     let selected = values.get(0)?.downcast::<CFString>()?;
     let value = values.get(1)?.downcast::<CFString>()?;
-    (selected_matches(selected, original, range) && bounded_document(value)? == original)
-        .then_some(())
+    if values.len() != 3 || bounded_document(value)? != original {
+        return None;
+    }
+    if same_range(observed, range) {
+        return selected_matches(selected, original, range).then_some(true);
+    }
+    // Only the unchanged, pre-selection caret is a reason to keep waiting.
+    (same_range(observed, previous) && selected.char_len() == 0).then_some(false)
 }
 
 fn decode_snapshot(values: &CFArray<CFType>) -> Result<(Option<String>, CFRange), i32> {
@@ -582,7 +609,7 @@ struct SuffixChange<'a> {
 }
 
 impl<'a> SuffixChange<'a> {
-    fn between(expected: &str, replacement: &'a str) -> Self {
+    fn between(expected: &str, replacement: &'a str, method: EditMethod) -> Self {
         let mut start = super::super::shared_prefix(expected, replacement).len();
         let suffix = expected[start..]
             .chars()
@@ -594,10 +621,17 @@ impl<'a> SuffixChange<'a> {
         let mut end = replacement.len() - suffix;
         // Literal keyboard insertion cannot emit an empty replacement. Keep one
         // adjacent scalar for deletions so composers never need a Delete event.
-        if start == end && !replacement.is_empty() {
-            if let Some(ch) = replacement[end..].chars().next() {
+        if method != EditMethod::Native && start == end {
+            let left = replacement[..start].chars().next_back();
+            let right = replacement[end..].chars().next();
+            // Repeating Space or an apostrophe can trigger a composer's own
+            // completion or change a smart quote. Prefer a letter in the word.
+            let prefer_left = method == EditMethod::TypeInRange
+                && left.is_some_and(char::is_alphabetic)
+                && right.is_some_and(|ch| !ch.is_alphanumeric());
+            if let Some(ch) = right.filter(|_| !prefer_left) {
                 end += ch.len_utf8();
-            } else if let Some(ch) = replacement[..start].chars().next_back() {
+            } else if let Some(ch) = left {
                 start -= ch.len_utf8();
             }
         }
@@ -667,17 +701,29 @@ fn match_suffix(
         let text_ahead = before
             .get(start..end)
             .is_some_and(|body| matches_typed(body, &typed));
-        (original, caret) = wait_for_edit(&mut snapshot, |value, range| {
-            if range.length != 0 || usize::try_from(range.location) != Ok(end) {
-                return false;
+        (original, caret) = observe_edit(&mut snapshot, |value, range| {
+            let position = usize::try_from(range.location).ok()?;
+            if range.length != 0 || !(pos..=end).contains(&position) {
+                return None;
             }
             let current: Vec<_> = value.encode_utf16().collect();
-            current.get(..start) == Some(&before[..start])
-                && (current.get(end..) == Some(&before[pos..])
-                    || (text_ahead && current.get(end..) == before.get(end..)))
-                && current
-                    .get(start..end)
-                    .is_some_and(|body| matches_typed(body, &typed))
+            // A newly selected range or a changed surrounding sentence must
+            // not authorize an edit even if the old word reappears later.
+            if !current.starts_with(&before[..start])
+                || current.len() > end + before.len() - pos
+                || !(current.ends_with(&before[pos..])
+                    || (text_ahead && current.ends_with(&before[end..])))
+            {
+                return None;
+            }
+            Some(
+                position == end
+                    && (current.get(end..) == Some(&before[pos..])
+                        || (text_ahead && current.get(end..) == before.get(end..)))
+                    && current
+                        .get(start..end)
+                        .is_some_and(|body| matches_typed(body, &typed)),
+            )
         })
         .ok()?;
         suffix_range(&original, caret, expected)?
@@ -689,10 +735,28 @@ fn match_suffix(
     })
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum EditMethod {
+    Native,
+    TypeInRange,
+    SelectWithArrows,
+}
+
+impl EditMethod {
+    fn keyboard(native_range: bool) -> Self {
+        if native_range {
+            Self::TypeInRange
+        } else {
+            Self::SelectWithArrows
+        }
+    }
+}
+
 // Prepare the expected document and literal input before delaying physical
 // keys. A fresh snapshot still has to match after the event-tap handoff.
 struct PreparedSuffix {
     matched: MatchedSuffix,
+    source: TextSource,
     preferred: CFRange,
     tail: CFRange,
     inserted: std::ops::Range<usize>,
@@ -705,14 +769,24 @@ impl MatchedSuffix {
         expected: &str,
         replacement: &str,
         source: TextSource,
-        native_range: bool,
+        method: EditMethod,
     ) -> Option<PreparedSuffix> {
-        let change = SuffixChange::between(expected, replacement);
-        let tail = change.tail(self.full);
-        let preferred = if native_range {
-            source.edit_range(change.range(self.full), tail)
+        let change = SuffixChange::between(expected, replacement, method);
+        let source = source.with_change(&change);
+        // When the reader cannot distinguish an interior caret, literal
+        // input has to include the tail anyway. Keep the entire prefix.
+        let change = if method == EditMethod::TypeInRange
+            && matches!(source, TextSource::Suffix { trailing: 0, .. })
+            && !change.trailing.is_empty()
+        {
+            SuffixChange::between(expected, replacement, EditMethod::SelectWithArrows)
         } else {
-            tail
+            change
+        };
+        let tail = change.tail(self.full);
+        let preferred = match method {
+            EditMethod::SelectWithArrows => tail,
+            _ => source.edit_range(change.range(self.full), tail),
         };
         let start = change.leading.len();
         let end = if same_range(preferred, tail) {
@@ -723,6 +797,7 @@ impl MatchedSuffix {
         let wanted = wanted_text(&self.original, preferred, &replacement[start..end])?;
         Some(PreparedSuffix {
             matched: self,
+            source,
             preferred,
             tail,
             inserted: start..end,
@@ -742,12 +817,13 @@ fn wanted_text(original: &str, range: CFRange, inserted: &str) -> Option<(String
     (wanted.len() <= engine::MAX_SELECTION_BYTES).then_some((wanted, units))
 }
 
-fn apply_suffix(
+fn apply_suffix<S: FnMut() -> Option<(String, CFRange)>>(
     prepared: PreparedSuffix,
     expected: &str,
     replacement: &str,
-    mut snapshot: impl FnMut() -> Option<(String, CFRange)>,
+    mut snapshot: S,
     mut select: impl FnMut(CFRange, CFRange) -> Option<CFRange>,
+    verify: impl FnOnce(&mut S, &str, CFRange, CFRange) -> Option<()>,
     write: impl FnOnce(&str, CFRange, &str) -> Option<()>,
 ) -> Option<()> {
     let PreparedSuffix {
@@ -757,6 +833,7 @@ fn apply_suffix(
                 caret,
                 full,
             },
+        source,
         preferred,
         tail,
         inserted,
@@ -792,25 +869,40 @@ fn apply_suffix(
             return None;
         };
         requested = Some(selected);
-        if !same_range(selected, caret) {
-            confirm_selection(&mut snapshot, &original, caret, selected)?;
-        }
+        verify(&mut snapshot, &original, caret, selected)?;
         write(&original, selected, inserted)?;
         // Confirm the text that actually reached the editor before moving the caret.
-        let (applied, after) = wait_for_edit(&mut snapshot, |text, _| {
+        let start = selected.location as usize;
+        let inserted_len = inserted.encode_utf16().count();
+        let end = start + inserted_len;
+        let (applied, after) = observe_edit(&mut snapshot, |text, _| {
             if text == wanted {
-                return true;
+                return Some(true);
+            }
+            if text == original {
+                return Some(false);
             }
             let actual: Vec<_> = text.encode_utf16().collect();
-            let start = selected.location as usize;
-            let end = start + inserted.encode_utf16().count();
-            actual.len() == units.len()
-                && actual[..start] == units[..start]
-                && matches_typed(
-                    &actual[full.location as usize..collapsed.location as usize],
-                    &units[full.location as usize..collapsed.location as usize],
-                )
-                && actual[end..] == units[end..]
+            // A composer can publish any prefix of the insertion. A change
+            // outside the selection, however, belongs to the host. A range
+            // reader may temporarily expose only part of the unchanged tail.
+            if matches!(source, TextSource::Document)
+                && (actual.len() < start + (units.len() - end)
+                    || !actual.starts_with(&units[..start])
+                    || !actual.ends_with(&units[end..]))
+            {
+                requested = None;
+                return None;
+            }
+            Some(
+                actual.len() == units.len()
+                    && actual[..start] == units[..start]
+                    && matches_typed(
+                        &actual[full.location as usize..collapsed.location as usize],
+                        &units[full.location as usize..collapsed.location as usize],
+                    )
+                    && actual[end..] == units[end..],
+            )
         })
         .ok()?;
         if same_range(after, collapsed) {
@@ -818,7 +910,7 @@ fn apply_suffix(
         }
         // A host can move the selection independently of a successful write.
         // Restore only from our range, its edit boundaries or the old caret.
-        let inserted_len = inserted.encode_utf16().count() as isize;
+        let inserted_len = inserted_len as isize;
         let on_edit = after.location == selected.location
             && (after.length == 0
                 || after.length == selected.length
@@ -893,28 +985,27 @@ fn exposes_dom_attributes(focus: &Focus) -> bool {
 
 // Keep typing live while the editor catches up. The event tap arms the
 // hold only if the keys still match, including keys typed while dispatching
-// to the main queue. Each retry consumes at least one more buffered key.
+// to the main queue. A Backspace can shorten the suffix, so bound retries
+// independently of the current word length.
 fn freeze_edit<T>(
     capture: impl Fn() -> Option<WordEdit>,
     mut read: impl FnMut(&WordEdit) -> Option<T>,
     mut freeze: impl FnMut(&[Typed]) -> Option<()>,
 ) -> Option<(WordEdit, T)> {
     let mut edit = capture()?;
-    loop {
+    for _ in 0..=crate::types::MAX_WORD_KEYS {
         if let Some(matched) = read(&edit) {
             if freeze(&edit.buffered).is_some() {
                 return Some((edit, matched));
             }
         }
         let next = capture()?;
-        if next.buffered.len() <= edit.buffered.len()
-            || next.buffered.len() > crate::types::MAX_WORD_KEYS
-            || !next.buffered.starts_with(&edit.buffered)
-        {
+        if next.buffered == edit.buffered || next.buffered.len() > crate::types::MAX_WORD_KEYS {
             return None;
         }
         edit = next;
     }
+    None
 }
 
 /// Confirm the exact selection before writing through accessibility or keyboard input.
@@ -968,14 +1059,15 @@ pub(super) fn replace_expected_suffix(
                 stage.set("typed text or caret did not match");
                 Some(value)
             })?;
-            let prepared = matched.prepare(
-                &edit.expected,
-                &edit.replacement,
-                source.get()?,
-                native_range,
-            )?;
+            let method = if can_write && (!composer || edit.replacement.is_empty()) {
+                EditMethod::Native
+            } else {
+                EditMethod::keyboard(native_range)
+            };
+            let prepared =
+                matched.prepare(&edit.expected, &edit.replacement, source.get()?, method)?;
             let planned_text = &edit.replacement[prepared.inserted.clone()];
-            let delivery = if can_write && (!composer || edit.replacement.is_empty()) {
+            let delivery = if method == EditMethod::Native {
                 Delivery::Native(CFString::new(planned_text))
             } else if planned_text.is_empty() {
                 return None;
@@ -989,31 +1081,51 @@ pub(super) fn replace_expected_suffix(
     let expected = edit.expected.as_str();
     let replacement = edit.replacement.as_str();
     let full = prepared.matched.full;
-    let planned_tail = prepared.tail;
-    let planned_range = prepared.preferred;
+    let caret = prepared.matched.caret;
     let snapshot = || text_snapshot(engine, focus, generation, &source, None);
-    // The previous snapshot already established focus, text and range. Check
-    // them again before writing, without a separate trip for AXSelectedText.
-    let verify_selection = |original: &str, range: CFRange| {
+    // Confirm the selection and the exact text it covers in the same AX
+    // reply. The final focus check still happens immediately before writing.
+    let verify_selection = |original: &str, previous: CFRange, range: CFRange| {
         if let TextSource::Document = source.get()? {
             let attributes = [
                 text_attribute.clone(),
                 CFString::new("AXValue"),
                 range_attribute.clone(),
             ];
-            match copy_attributes(focus, &attributes) {
-                Ok(values) => return verify_write_snapshot(&values, original, range),
-                Err(
-                    AX_ERROR_ATTRIBUTE_UNSUPPORTED
-                    | AX_ERROR_NO_VALUE
-                    | AX_ERROR_NOT_IMPLEMENTED
-                    | AX_ERROR_CANNOT_COMPLETE,
-                ) => {}
-                Err(_) => return None,
+            let timing = crate::timing::injection();
+            let started = std::time::Instant::now();
+            loop {
+                if !engine.replacement_valid_for(generation, focus) {
+                    return None;
+                }
+                match copy_attributes(focus, &attributes) {
+                    Ok(values) => {
+                        if verify_write_snapshot(&values, original, previous, range)? {
+                            return Some(());
+                        }
+                        if !crate::timing::pause_for_poll(
+                            started,
+                            timing.held_release_timeout,
+                            timing.held_poll,
+                        ) {
+                            return None;
+                        }
+                    }
+                    Err(
+                        AX_ERROR_ATTRIBUTE_UNSUPPORTED
+                        | AX_ERROR_NO_VALUE
+                        | AX_ERROR_NOT_IMPLEMENTED
+                        | AX_ERROR_CANNOT_COMPLETE,
+                    ) => break,
+                    Err(_) => return None,
+                }
             }
         }
-        // Range-only controls and older editors may lack a bulk reader or
-        // AXSelectedText. Keep their pinned source and recheck the whole span.
+        // Older and range-only fields keep the independent selection check.
+        if !same_range(previous, range) {
+            let mut read = snapshot;
+            confirm_selection(&mut read, original, previous, range)?;
+        }
         if let Some(selected) = ax_attribute(focus, "AXSelectedText") {
             if !selected_matches(selected.downcast::<CFString>()?, original, range) {
                 return None;
@@ -1059,7 +1171,7 @@ pub(super) fn replace_expected_suffix(
             ))
         }
     };
-    let mut select_with_keys = |range: CFRange| {
+    let mut select_with_keys = |range: CFRange, planned_tail: CFRange| {
         let (value, caret) = snapshot()?;
         if range.length == 0 {
             if caret.length == 0 || caret.location.checked_add(caret.length)? != range.location {
@@ -1088,78 +1200,109 @@ pub(super) fn replace_expected_suffix(
         )?);
         Some(())
     };
-    apply_suffix(
-        prepared,
-        expected,
-        replacement,
-        snapshot,
-        |preferred, tail| {
-            stage.set("could not confirm editor selection or caret");
-            select_range(
-                &mut native_range,
-                || set_native_range(preferred),
-                || select_with_keys(tail),
-            )?;
-            Some(if native_range { preferred } else { tail })
-        },
-        |original, range, inserted| {
-            verify_selection(original, range)?;
-            stage.set("editor did not confirm replacement");
-            // Check focus once immediately before each write, including the
-            // first key pair of a composer edit or an append without selection.
-            let begin_write = || {
-                if !engine.replacement_valid_for(generation, focus) {
-                    return false;
-                }
-                engine.injector.store(true, Ordering::Relaxed);
-                true
-            };
-            if let Delivery::Native(ref planned) = delivery {
-                let replacement_value = if same_range(range, planned_range) {
-                    planned.clone()
-                } else {
-                    CFString::new(inserted)
+    let mut prepared = prepared;
+    let mut delivery = delivery;
+    loop {
+        source.set(Some(prepared.source));
+        let planned_tail = prepared.tail;
+        let planned_range = prepared.preferred;
+        let mut refused_deletion = None;
+        let applied = apply_suffix(
+            prepared,
+            expected,
+            replacement,
+            snapshot,
+            |preferred, tail| {
+                stage.set("could not confirm editor selection or caret");
+                select_range(
+                    &mut native_range,
+                    || set_native_range(preferred),
+                    || select_with_keys(tail, planned_tail),
+                )?;
+                Some(if native_range { preferred } else { tail })
+            },
+            |_, original, previous, range| verify_selection(original, previous, range),
+            |original, range, inserted| {
+                stage.set("editor did not confirm replacement");
+                // Check focus once immediately before each write, including the
+                // first key pair of a composer edit or an append without selection.
+                let begin_write = || {
+                    if !engine.replacement_valid_for(generation, focus) {
+                        return false;
+                    }
+                    engine.injector.store(true, Ordering::Relaxed);
+                    true
                 };
-                if !begin_write() {
-                    return None;
-                }
-                let status = unsafe {
-                    AXUIElementSetAttributeValue(
-                        focus.0,
-                        text_attribute.as_concrete_TypeRef(),
-                        replacement_value.as_CFTypeRef(),
-                    )
-                };
-                if inserted.is_empty()
-                    || !matches!(
-                        status,
-                        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED
-                    )
-                {
-                    ax_write_may_have_applied(status)?;
-                    source.set(Some(source.get()?.writing()));
-                    return Some(());
-                }
-            }
-            let events = match delivery {
-                Delivery::Keyboard(events) if same_range(range, planned_range) => events,
-                _ => {
-                    // A native setter explicitly refused. Prepare the literal fallback
-                    // for the range actually selected, then revalidate before posting.
-                    let fallback = text_events(inserted, composer)?;
-                    let (value, selection) = snapshot()?;
-                    if value != original || !same_range(selection, range) {
+                if let Delivery::Native(ref planned) = delivery {
+                    let replacement_value = if same_range(range, planned_range) {
+                        planned.clone()
+                    } else {
+                        CFString::new(inserted)
+                    };
+                    if !begin_write() {
                         return None;
                     }
-                    fallback
+                    let status = unsafe {
+                        AXUIElementSetAttributeValue(
+                            focus.0,
+                            text_attribute.as_concrete_TypeRef(),
+                            replacement_value.as_CFTypeRef(),
+                        )
+                    };
+                    if !matches!(
+                        status,
+                        AX_ERROR_ATTRIBUTE_UNSUPPORTED | AX_ERROR_NOT_IMPLEMENTED
+                    ) {
+                        ax_write_may_have_applied(status)?;
+                        source.set(Some(source.get()?.writing()));
+                        return Some(());
+                    }
+                    if inserted.is_empty() {
+                        // A literal key cannot type an empty string. Only an explicit
+                        // refusal permits a new selection, never a timeout or mismatch.
+                        refused_deletion = Some(MatchedSuffix {
+                            original: original.to_owned(),
+                            caret,
+                            full,
+                        });
+                        return None;
+                    }
                 }
-            };
-            post_key_pairs(&events, begin_write, post_events)?;
-            source.set(Some(source.get()?.writing()));
-            Some(())
-        },
-    )?;
-    Some(edit.buffered)
+                let events = match delivery {
+                    Delivery::Keyboard(events) if same_range(range, planned_range) => events,
+                    _ => {
+                        // A native setter explicitly refused. Prepare the literal fallback
+                        // for the range actually selected, then revalidate before posting.
+                        let fallback = text_events(inserted, composer)?;
+                        let (value, selection) = snapshot()?;
+                        if value != original || !same_range(selection, range) {
+                            return None;
+                        }
+                        fallback
+                    }
+                };
+                post_key_pairs(&events, begin_write, post_events)?;
+                source.set(Some(source.get()?.writing()));
+                Some(())
+            },
+        );
+        let Some(matched) = refused_deletion else {
+            return applied.map(|()| edit.buffered);
+        };
+        // apply_suffix restores our selection on refusal. The literal plan
+        // rechecks the original document and caret before changing either one.
+        prepared = matched.prepare(
+            expected,
+            replacement,
+            source.get()?,
+            EditMethod::keyboard(native_range),
+        )?;
+        let literal = &replacement[prepared.inserted.clone()];
+        if literal.is_empty() {
+            return None;
+        }
+        delivery = Delivery::Keyboard(text_events(literal, composer)?);
+    }
 }
 
 // Accept only a caret at the query's end, or a selected inline-completion suffix.
@@ -1439,8 +1582,26 @@ mod suffix_edit_tests {
         write: impl FnOnce(&str, CFRange, &str) -> Option<()>,
     ) -> Option<()> {
         let matched = match_suffix(expected, &mut snapshot)?;
-        let prepared = matched.prepare(expected, replacement, TextSource::Document, true)?;
-        apply_suffix(prepared, expected, replacement, snapshot, select, write)
+        let prepared = matched.prepare(
+            expected,
+            replacement,
+            TextSource::Document,
+            EditMethod::Native,
+        )?;
+        apply_suffix(
+            prepared,
+            expected,
+            replacement,
+            snapshot,
+            select,
+            |snapshot, original, previous, range| {
+                if same_range(range, previous) {
+                    return Some(());
+                }
+                confirm_selection(snapshot, original, previous, range)
+            },
+            write,
+        )
     }
 
     #[test]
@@ -1581,6 +1742,55 @@ mod suffix_edit_tests {
     }
 
     #[test]
+    fn a_shorter_or_retyped_word_requires_fresh_offsets_and_bounded_retries() {
+        let plan = Plan::<Mac> {
+            expected: "recieve ".into(),
+            erase: 8,
+            retype: "receive".into(),
+            terminator: Some(Key::Space),
+            verify: None,
+        };
+        let typed = |key| Typed { key, shift: false };
+        let keys = RefCell::new(vec![typed(Key::KeyN), typed(Key::KeyX)]);
+        let capture = || WordEdit::capture(&plan, Language::English, keys.borrow().clone());
+        let (edit, prepared) = freeze_edit(
+            capture,
+            |edit| Some(edit.expected.clone()),
+            |observed| match observed {
+                [_, last] if last.key == Key::KeyX => {
+                    keys.borrow_mut().pop();
+                    None
+                }
+                [_] => {
+                    keys.borrow_mut().push(typed(Key::KeyE));
+                    None
+                }
+                _ => Some(()),
+            },
+        )
+        .unwrap();
+        assert_eq!(prepared, "recieve ne");
+        assert_eq!(edit.replacement, "receive ne");
+        let reads = Cell::new(0);
+        assert!(freeze_edit(
+            capture,
+            |_| {
+                reads.set(reads.get() + 1);
+                let mut keys = keys.borrow_mut();
+                if keys.len() == 1 {
+                    keys.push(typed(Key::KeyE));
+                } else {
+                    keys.pop();
+                }
+                None::<()>
+            },
+            |_| panic!("froze stale offsets")
+        )
+        .is_none());
+        assert_eq!(reads.get(), crate::types::MAX_WORD_KEYS + 1);
+    }
+
+    #[test]
     fn preflight_discards_invalid_reads_and_never_reuses_a_changed_buffer() {
         let plan = Plan::<Mac> {
             expected: "recieve ".into(),
@@ -1630,18 +1840,27 @@ mod suffix_edit_tests {
             ("🙂akuo ", "🙂שלום ", 2, 4, "שלום"),
             ("keyboad ", "keyboard ", 6, 0, "r"),
             ("keyboad Next", "keyboard Next", 6, 0, "r"),
-            ("keyboard Next", "keyboad Next", 6, 2, "d"),
-            ("תודדה, 🙂", "תודה, 🙂", 3, 2, "ה"),
+            ("keyboard Next", "keyboad Next", 6, 1, ""),
+            ("תודדה, 🙂", "תודה, 🙂", 3, 1, ""),
             ("keyb Next", "keyboard Next", 4, 0, "oard"),
+            ("keyboard ", "keyboad ", 6, 1, ""),
             // The restored caret overlaps the shorter word's edit endpoint.
-            ("keyboard ", "keyboad ", 6, 3, "d "),
+            ("wordd ", "word ", 4, 2, " "),
         ] {
             let start = 100_000;
             let caret = CFRange {
                 location: start + expected.encode_utf16().count() as isize,
                 length: 0,
             };
-            let source = Cell::new(TextSource::suffix(caret, expected, replacement).unwrap());
+            let source = Cell::new(
+                TextSource::suffix(caret, expected, replacement)
+                    .unwrap()
+                    .with_change(&SuffixChange::between(
+                        expected,
+                        replacement,
+                        EditMethod::Native,
+                    )),
+            );
             let selection = Cell::new(caret);
             let text = RefCell::new(expected.to_owned());
             replace_suffix(
@@ -1692,6 +1911,71 @@ mod suffix_edit_tests {
     }
 
     #[test]
+    fn native_deletions_preserve_rich_neighbors_and_literal_fallback_has_text() {
+        for (expected, displayed, after, wanted, removed) in [
+            ("wordd ", "wordd\u{a0}", "word ", "word\u{a0}", 1),
+            ("cann't", "cann’t", "can't", "can’t", 1),
+            ("xשלום", "xשלום", "שלום", "שלום", 1),
+            ("keyb🙂", "keyb🙂", "keyb", "keyb", 2),
+            ("keyboard", "keyboard", "keyb", "keyb", 4),
+        ] {
+            let caret = CFRange {
+                location: displayed.encode_utf16().count() as isize,
+                length: 0,
+            };
+            let plan = |method| {
+                match_suffix(expected, || Some((displayed.to_owned(), caret)))
+                    .unwrap()
+                    .prepare(expected, after, TextSource::Document, method)
+                    .unwrap()
+            };
+            let native = plan(EditMethod::Native);
+            assert_eq!(native.preferred.length, removed);
+            assert!(native.inserted.is_empty());
+            assert_eq!(native.wanted.0, wanted);
+            for method in [EditMethod::TypeInRange, EditMethod::SelectWithArrows] {
+                let keys = plan(method);
+                assert!(!keys.inserted.is_empty());
+                assert!(keys.preferred.length > removed);
+                if method == EditMethod::TypeInRange {
+                    assert_eq!(keys.wanted.0, wanted);
+                    assert!(after[keys.inserted].chars().all(char::is_alphabetic));
+                }
+                assert!(matches_typed(
+                    &keys.wanted.1,
+                    &after.encode_utf16().collect::<Vec<_>>()
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn literal_deletion_borrows_a_letter_only_when_the_separator_can_stay_put() {
+        for (before, after, inserted) in [
+            ("wordd ", "word ", " "),
+            ("wordd N", "word N", "d"),
+            ("wordd! ", "word! ", "d"),
+        ] {
+            let caret = CFRange {
+                location: before.len() as isize,
+                length: 0,
+            };
+            let prepared = match_suffix(before, || Some((before.to_owned(), caret)))
+                .unwrap()
+                .prepare(
+                    before,
+                    after,
+                    TextSource::suffix(caret, before, after).unwrap(),
+                    EditMethod::TypeInRange,
+                )
+                .unwrap();
+            assert_eq!(prepared.preferred.length, 2);
+            assert_eq!(&after[prepared.inserted], inserted);
+            assert_eq!(prepared.wanted.0, after);
+        }
+    }
+
+    #[test]
     fn preflight_prepares_the_text_for_the_range_an_editor_can_select() {
         for (expected, replacement, writable, window, inserted) in [
             ("recieve Next", "receive Next", true, false, "ei"),
@@ -1712,7 +1996,16 @@ mod suffix_edit_tests {
             };
             let matched = match_suffix(expected, || Some((expected.to_owned(), caret))).unwrap();
             let prepared = matched
-                .prepare(expected, replacement, source, writable)
+                .prepare(
+                    expected,
+                    replacement,
+                    source,
+                    if writable {
+                        EditMethod::Native
+                    } else {
+                        EditMethod::SelectWithArrows
+                    },
+                )
                 .unwrap();
             assert_eq!(&replacement[prepared.inserted], inserted);
             assert_eq!(prepared.wanted.0, replacement);
@@ -2001,7 +2294,7 @@ mod suffix_edit_tests {
                         if expected == "shouldve " {
                             (0, "'")
                         } else {
-                            (2, "v")
+                            (1, "")
                         }
                     );
                     control.borrow_mut().0 = format!("{prefix}{displayed}tail");
@@ -2070,6 +2363,39 @@ mod suffix_edit_tests {
             )
             .unwrap();
             assert_eq!(control.borrow().1.location, 13);
+        }
+    }
+
+    #[test]
+    fn preflight_never_resumes_after_losing_the_original_anchor() {
+        for second in [
+            ("two recieve ", 12, 0),
+            ("one recieve ", 4, 0),
+            ("one recieve ", 11, 1),
+            ("one recieve !", 12, 0),
+        ] {
+            let mut reads = [("one recieve", 11, 0), second, ("one recieve ", 12, 0)].into_iter();
+            let result = match_suffix("recieve ", || {
+                let (text, location, length) = reads.next()?;
+                Some((text.into(), CFRange { location, length }))
+            });
+            assert!(result.is_none());
+            assert_eq!(reads.len(), 1);
+        }
+        // A space already after the caret can resemble an early AXValue update.
+        for settled in ["one recieve next", "one recieve  next"] {
+            let mut reads = [("one recieve next", 11), (settled, 12)].into_iter();
+            assert!(match_suffix("recieve ", || {
+                let (text, location) = reads.next()?;
+                Some((
+                    text.into(),
+                    CFRange {
+                        location,
+                        length: 0,
+                    },
+                ))
+            })
+            .is_some());
         }
     }
 
@@ -2624,6 +2950,52 @@ mod suffix_edit_tests {
     }
 
     #[test]
+    fn postwrite_waits_for_partial_input_but_never_reclaims_a_changed_document() {
+        for (first, succeeds) in [
+            ("left receve right", true),
+            ("left recve right", true),
+            ("LEFT receive right", false),
+            ("left receive RIGHT", false),
+            ("left receive right!", false),
+        ] {
+            let range = Cell::new(CFRange {
+                location: 13,
+                length: 0,
+            });
+            let written = Cell::new(false);
+            let reads = Cell::new(0);
+            let result = replace_suffix(
+                "recieve ",
+                "receive ",
+                || {
+                    let value = if written.get() {
+                        reads.set(reads.get() + 1);
+                        if reads.get() == 1 {
+                            first
+                        } else {
+                            "left receive right"
+                        }
+                    } else {
+                        "left recieve right"
+                    };
+                    Some((value.to_string(), range.get()))
+                },
+                |selection, _| {
+                    assert!(succeeds || !written.get(), "moved the host's caret");
+                    range.set(selection);
+                    Some(selection)
+                },
+                |_, _, _| {
+                    assert!(!written.replace(true));
+                    Some(())
+                },
+            );
+            assert_eq!(result.is_some(), succeeds, "{first}");
+            assert_eq!(reads.get(), if succeeds { 3 } else { 1 });
+        }
+    }
+
+    #[test]
     fn delayed_write_is_confirmed_before_caret_moves_and_input_resumes() {
         let caret = CFRange {
             location: 16,
@@ -2751,10 +3123,30 @@ fn bulk_prewrite_requires_the_original_text_selected_text_and_exact_range() {
     let original = "🙂 recieve Next";
     let text = |value| CFString::new(value).as_CFType();
     let read = |items: &[CFType], range| {
-        verify_write_snapshot(&CFArray::from_CFTypes(items), original, range).is_some()
+        verify_write_snapshot(&CFArray::from_CFTypes(items), original, range, range) == Some(true)
     };
     let good = [text("ie"), text(original), selection.clone()];
     assert!(read(&good, range));
+    let caret = CFRange {
+        location: 15,
+        length: 0,
+    };
+    let previous = unsafe {
+        CFType::wrap_under_create_rule(AXValueCreate(4, (&caret as *const CFRange).cast()))
+    };
+    let verify = |items: &[CFType]| {
+        verify_write_snapshot(&CFArray::from_CFTypes(items), original, caret, range)
+    };
+    assert_eq!(
+        verify(&[text(""), text(original), previous.clone()]),
+        Some(false)
+    );
+    assert_eq!(verify(&good), Some(true));
+    assert_eq!(
+        verify(&[text("ie"), text(original), previous.clone()]),
+        None
+    );
+    assert_eq!(verify(&[text(""), text("changed"), previous]), None);
     assert!(!read(
         &good,
         CFRange {

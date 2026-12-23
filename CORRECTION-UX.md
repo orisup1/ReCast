@@ -15,17 +15,28 @@ completion and undo. The original text remains available for undo.
 
 - In macOS fields with writable ranges, correcting `recieve Next` can change
   only `ie` to `ei` and return the caret to the end of `Next`. Range-only
-  fields can also fix `keyboad Next` by inserting just `r`. If the unchanged
-  tail is too short to distinguish the old and new caret positions, or only
-  Shift and arrows can select text, ReCast edits through the caret.
+  fields can also fix `keyboad Next` by inserting just `r`. A native undo can
+  delete the `r` alone, leaving the following letter and its formatting intact.
+  Keyboard-driven editors need a nonempty replacement. Where possible, ReCast
+  reuses a letter inside the word so Space or smart punctuation stays put.
+  ReCast edits through the caret when the tail is too short to distinguish
+  the old and new caret positions or only Shift and arrows can select text.
 - During an ordinary same-layout macOS correction, typing continues while
   ReCast waits for the word and Space to appear and prepares the replacement
   and expected text. The event tap starts holding keys only if the prepared
-  edit includes every key already delivered. When typing advances, ReCast
-  checks the longer text with input still live. It verifies focus, text and
-  caret again before editing. Layout changes and Spotlight acceptance still
-  hold keys earlier to preserve their meaning. An unrelated selection cancels
-  the edit as soon as ReCast observes it.
+  edit matches the text already delivered. A plain Backspace can shorten
+  the newly buffered word during an automatic fix. ReCast discards the old
+  offsets, checks the updated text and verifies focus and caret again. A
+  deletion that reaches the separator cancels the pending edit. Backspace
+  queued during delivery follows ordinary editing rules on release.
+- Layout changes and explicit preview acceptance hold keys earlier. All
+  Mac editors receive the accepting key after the choice lands or the edit
+  is refused. Within a preview page only the highlight and text colors
+  change. Choosing the original preserves the current text.
+- When the editor supports it, a single accessibility reply confirms the
+  selected range, selected text and full document before the write. ReCast
+  waits for delayed input inside the edit. A change to the surrounding
+  document ends the wait and leaves the host's caret alone.
 - When a correction must end at the caret, keeping the matching prefix still
   helps. Completing `keyb` to `keyboard` can insert just `oard`. Windows
   Unicode Edit and RichEdit controls and keyboard replay on Windows and Linux

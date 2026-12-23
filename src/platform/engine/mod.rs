@@ -114,11 +114,28 @@ impl<P: Platform> Engine<P> {
     /// native focus and layout before dispatch and again before writing.
     #[cfg(target_os = "macos")]
     pub fn can_defer_input(&self, generation: u64, expected: Option<&[Typed<P::Key>]>) -> bool {
+        self.reserve_input(generation, expected, || Some(()))
+            .is_some()
+    }
+
+    /// Finish runs under this same lock. A worker that refuses the edit
+    /// must never post its release marker before the reservation exists.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn reserve_input(
+        &self,
+        generation: u64,
+        expected: Option<&[Typed<P::Key>]>,
+        reserve: impl FnOnce() -> Option<()>,
+    ) -> Option<()> {
         let st = self.lock();
-        st.generation == generation
-            && st.captures_replacement()
-            && self.control.is_enabled()
-            && expected.is_none_or(|keys| keys == &*st.buffered_keys)
+        if st.generation != generation
+            || !st.captures_replacement()
+            || !self.control.is_enabled()
+            || expected.is_some_and(|keys| keys != &*st.buffered_keys)
+        {
+            return None;
+        }
+        reserve()
     }
 
     #[cfg(target_os = "macos")]
@@ -129,8 +146,8 @@ impl<P: Platform> Engine<P> {
             .is_some_and(|cycle| cycle.preview && cycle.preview_ready)
     }
 
-    /// Native search fields must receive the acceptance key after the replacement.
-    #[cfg(target_os = "macos")]
+    /// Defer the physical acceptance key only when a visible choice starts an edit.
+    #[cfg(any(target_os = "macos", test))]
     pub fn commit_preview(self: &Arc<Self>) -> Option<u64> {
         let st = self.lock();
         if !st
@@ -142,7 +159,8 @@ impl<P: Platform> Engine<P> {
         }
         self.accept_preview(st);
         let st = self.lock();
-        st.is_replacing.then_some(st.generation)
+        (st.captures_replacement() && st.cycle.as_ref().is_some_and(|cycle| !cycle.preview))
+            .then_some(st.generation)
     }
 
     fn lock(&self) -> MutexGuard<'_, AppState<P>> {

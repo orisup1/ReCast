@@ -521,6 +521,17 @@ impl<P: Platform> Engine<P> {
         retry: Option<RetryContext<P>>,
     ) {
         let generation = st.generation;
+        // Only the text typed *after* a finished automatic word can be
+        // shortened. Manual operations and layout switches still cancel.
+        st.can_edit_following_word = P::RECHECK_BUFFERED_EDITS
+            && matches!(
+                &commit,
+                Some(Commit::Fix {
+                    rule: Some(_),
+                    deferred_layout: None,
+                    ..
+                })
+            );
         st.is_replacing = true;
         st.replacement_generation = generation;
         drop(st);

@@ -293,13 +293,17 @@ On macOS, completion and spelling alternatives appear only on explicit request i
 strip near the caret. The original sentence and keyboard layout stay unchanged while
 you browse. Each page includes your original text; choosing it makes no edit and does
 not train learning or count a correction. Typing (including punctuation) or Space
-accepts the highlighted alternative and preserves that input. Enter cancels the
+accepts the highlighted alternative. ReCast holds the accepting key until
+the edit finishes, then delivers it once, even if the editor refused the edit.
+For example, accepting `keyboard` after `keyb` can append `oard` before the
+editor receives your Space. Enter cancels the
 preview and reaches the application once, unchanged; it never accepts, erases or
 replays a possible send/execute action. Escape, Backspace, navigation, command chords,
 clicks, focus changes, pause and disable dismiss the preview. Holding Shift for
 capitals still works. The strip follows your configured keys, including Left Shift when assigned to completion.
-The active choice has a filled highlight, with cycling, acceptance, and dismissal
-hints below it. Choices size to their text; long labels truncate to fit the screen.
+The highlight moves between choices on the same page while the labels stay
+in place. Cycling, acceptance and dismissal hints appear below the choices.
+Long labels truncate to fit the screen.
 Near the bottom edge, the strip opens above the caret to keep your text visible.
 
 The strip anchors to the caret, the preceding character, or an accessible
@@ -362,6 +366,9 @@ to edit. Typing that arrives after native confirmation also stays tracked while
 ReCast records the correction. Undo uses the captured source layout to keep that text verbatim even
 when restoring another keyboard layout. A tracked trailing Space lets the next
 word correct normally without an extra warmup Space.
+On macOS you can also Backspace over letters you just typed in the next word
+while ReCast prepares an automatic fix in the same layout. ReCast checks the
+edited text again. Deleting the separator cancels the pending fix.
 During the destructive part of a macOS rewrite, keyboard events and mouse button
 events wait briefly until the replacement is complete, then replay in their original
 order. Continued typing stays tracked for the next correction and for undo.

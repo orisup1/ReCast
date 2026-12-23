@@ -3,12 +3,15 @@ use super::*;
 use cocoa::base::{id, nil};
 use cocoa::foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc::{class, msg_send, sel, sel_impl};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::AtomicU64;
 
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 static STOPPED: AtomicBool = AtomicBool::new(false);
-thread_local! { static PANEL: Cell<id> = const { Cell::new(nil) }; }
+thread_local! {
+    static PANEL: Cell<id> = const { Cell::new(nil) };
+    static PAGE: RefCell<Option<Page>> = const { RefCell::new(None) };
+}
 
 pub(super) fn hide() {
     let ticket = EPOCH.fetch_add(1, Ordering::SeqCst) + 1;
@@ -23,6 +26,8 @@ pub(super) fn hide() {
         PANEL.with(|panel| unsafe {
             if panel.get() != nil {
                 let _: () = msg_send![panel.get(), orderOut: nil];
+                PAGE.with(|page| page.borrow_mut().take());
+                let _: () = msg_send![panel.get(), setContentView: nil];
             }
         });
     });
@@ -150,7 +155,7 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: engine::P
             let valid = engine.replacement_valid_for(generation, &focus);
             if EPOCH.load(Ordering::SeqCst) != ticket { return; }
             if !valid { engine.cancel_preview(generation); return; }
-            if choices.words.is_empty() { engine.cancel_preview(generation); return; }
+            if choices.selected >= choices.words.len() { engine.cancel_preview(generation); return; }
             let screens: id = msg_send![class!(NSScreen), screens];
             let count: usize = msg_send![screens, count];
             if count == 0 { engine.cancel_preview(generation); return; }
@@ -197,87 +202,165 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: engine::P
                 extern "C" { fn CGWindowLevelForKey(key: u32) -> i32; }
                 let level = if spotlight { i64::from(CGWindowLevelForKey(11)) } else { 3 };
                 let _: () = msg_send![panel, setLevel: level];
-                let font: id = msg_send![class!(NSFont), systemFontOfSize: 13.0f64];
-                let mut labels = Vec::with_capacity(choices.words.len());
-                let mut widths = Vec::with_capacity(choices.words.len());
-                for (index, choice) in choices.words.iter().enumerate() {
-                    let selected = index == choices.selected;
-                    let original = index + 1 == choices.words.len();
-                    let suffix = if original { "  (original)" } else { "" };
-                    let string = NSString::alloc(nil).init_str(&format!("\u{2068}{}\u{2069}{suffix}", choice));
-                    let label: id = msg_send![class!(NSTextField), labelWithString: string];
-                    let _: () = msg_send![string, release];
-                    let _: () = msg_send![label, setFont: font];
-                    let _: () = msg_send![label, setAlignment: 1i64];
-                    let color: id = if selected {
-                        msg_send![class!(NSColor), alternateSelectedControlTextColor]
-                    } else {
-                        msg_send![class!(NSColor), labelColor]
-                    };
-                    let _: () = msg_send![label, setTextColor: color];
-                    let cell: id = msg_send![label, cell];
-                    let _: () = msg_send![cell, setLineBreakMode: 4u64];
-                    let size: NSSize = msg_send![label, fittingSize];
-                    widths.push((size.width + 24.).clamp(76., 200.));
-                    labels.push((label, selected));
-                }
-                let page = if choices.pages > 1 {
-                    format!("{} / {}     ", choices.page + 1, choices.pages)
-                } else { String::new() };
-                let hint = format!("{page}Tap again to cycle   ·   Type or Space to accept   ·   Esc to dismiss");
-                let hint_string = NSString::alloc(nil).init_str(&hint);
-                let hint_label: id = msg_send![class!(NSTextField), labelWithString: hint_string];
-                let _: () = msg_send![hint_string, release];
-                let hint_font: id = msg_send![class!(NSFont), systemFontOfSize: 11.0f64];
-                let label_color: id = msg_send![class!(NSColor), labelColor];
-                let hint_color: id = msg_send![label_color, colorWithAlphaComponent: 0.82f64];
-                let _: () = msg_send![hint_label, setFont: hint_font];
-                let _: () = msg_send![hint_label, setTextColor: hint_color];
-                let hint_size: NSSize = msg_send![hint_label, fittingSize];
-                let total: f64 = widths.iter().sum();
-                let width = (total + 16.).max(hint_size.width + 24.).min(bounds.size.width);
-                let height = 58.;
-                let x = point.x.clamp(bounds.origin.x, bounds.origin.x + bounds.size.width - width);
-                let y = strip_y(point.y, anchor.size.height, height, bounds.origin.y, bounds.size.height);
-                let view: id = msg_send![class!(NSVisualEffectView), alloc];
-                let view: id = msg_send![view, initWithFrame: NSRect::new(NSPoint::new(0.,0.), NSSize::new(width,height))];
-                // A passive panel never becomes key. Keep its menu material active.
-                let _: () = msg_send![view, setMaterial: 5i64];
-                let _: () = msg_send![view, setState: 1i64];
-                let _: () = msg_send![view, setWantsLayer: true];
-                let layer: id = msg_send![view, layer];
-                let _: () = msg_send![layer, setCornerRadius: 12.0f64];
-                let _: () = msg_send![layer, setMasksToBounds: true];
-                let scale = ((width - 16.) / total).min(1.);
-                let mut left = (width - total * scale) / 2.;
-                for ((label, selected), cell_width) in labels.into_iter().zip(widths) {
-                    let cell_width = cell_width * scale;
-                    if selected {
-                        let highlight: id = msg_send![class!(NSView), alloc];
-                        let highlight: id = msg_send![highlight, initWithFrame: NSRect::new(NSPoint::new(left,25.), NSSize::new(cell_width - 4.,27.))];
-                        let _: () = msg_send![highlight, setWantsLayer: true];
-                        let layer: id = msg_send![highlight, layer];
-                        let color: id = msg_send![class!(NSColor), selectedContentBackgroundColor];
-                        let cg_color: *const c_void = msg_send![color, CGColor];
-                        let _: () = msg_send![layer, setBackgroundColor: cg_color];
-                        let _: () = msg_send![layer, setCornerRadius: 7.0f64];
-                        let _: () = msg_send![view, addSubview: highlight];
-                        let _: () = msg_send![highlight, release];
-                    }
-                    let _: () = msg_send![label, setFrame: NSRect::new(NSPoint::new(left + 8.,29.), NSSize::new((cell_width - 20.).max(0.),18.))];
-                    let _: () = msg_send![view, addSubview: label];
-                    left += cell_width;
-                }
-                let _: () = msg_send![hint_label, setAlignment: 1i64];
-                let _: () = msg_send![hint_label, setFrame: NSRect::new(NSPoint::new(12.,7.), NSSize::new(width - 24.,14.))];
-                let _: () = msg_send![view, addSubview: hint_label];
-                let _: () = msg_send![panel, setContentView: view];
-                let _: () = msg_send![view, release];
-                let _: () = msg_send![panel, setFrame: NSRect::new(NSPoint::new(x,y),NSSize::new(width,height)) display: true];
+                present_page(panel, choices, point, anchor.size.height, bounds);
                 let visible: bool = msg_send![panel, isVisible];
                 if !visible { let _: () = msg_send![panel, orderFrontRegardless]; }
             });
         });
+    }
+}
+
+const STRIP_HEIGHT: f64 = 52.;
+
+// Main thread only. The panel owns the content view, which owns these
+// subviews. Discard the page before replacing or releasing the view.
+struct Page {
+    choices: engine::Preview,
+    available: f64,
+    width: f64,
+    highlight: id,
+    cells: Vec<(id, NSRect)>,
+}
+
+fn same_page(current: &engine::Preview, next: &engine::Preview) -> bool {
+    current.page == next.page && current.pages == next.pages && current.words == next.words
+}
+
+unsafe fn present_page(
+    panel: id,
+    choices: engine::Preview,
+    point: NSPoint,
+    caret_height: f64,
+    bounds: NSRect,
+) {
+    PAGE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let selected = choices.selected;
+        if slot.as_ref().is_none_or(|page| {
+            page.available != bounds.size.width || !same_page(&page.choices, &choices)
+        }) {
+            slot.take();
+            *slot = Some(build_page(panel, choices, bounds.size.width));
+        }
+        let page = slot.as_mut().unwrap();
+        // During a cycle only the selection changes. Keep the material,
+        // labels, window and their positions intact between taps.
+        let previous = page.cells[page.choices.selected].0;
+        let (label, frame) = page.cells[selected];
+        let normal: id = msg_send![class!(NSColor), labelColor];
+        let active: id = msg_send![class!(NSColor), alternateSelectedControlTextColor];
+        let _: () = msg_send![previous, setTextColor: normal];
+        let _: () = msg_send![label, setTextColor: active];
+        let _: () = msg_send![page.highlight, setFrame: frame];
+        let layer: id = msg_send![page.highlight, layer];
+        let color: id = msg_send![class!(NSColor), selectedContentBackgroundColor];
+        let background: *const c_void = msg_send![color, CGColor];
+        let _: () = msg_send![layer, setBackgroundColor: background];
+        page.choices.selected = selected;
+        let width = page.width;
+        let x = point
+            .x
+            .clamp(bounds.origin.x, bounds.origin.x + bounds.size.width - width);
+        let y = strip_y(
+            point.y,
+            caret_height,
+            STRIP_HEIGHT,
+            bounds.origin.y,
+            bounds.size.height,
+        );
+        let current: NSRect = msg_send![panel, frame];
+        if current.origin.x != x
+            || current.origin.y != y
+            || current.size.width != width
+            || current.size.height != STRIP_HEIGHT
+        {
+            let frame = NSRect::new(NSPoint::new(x, y), NSSize::new(width, STRIP_HEIGHT));
+            let _: () = msg_send![panel, setFrame: frame display: true];
+        }
+    });
+}
+
+unsafe fn build_page(panel: id, choices: engine::Preview, available: f64) -> Page {
+    let font: id = msg_send![class!(NSFont), systemFontOfSize: 13.0f64];
+    let mut labels = Vec::with_capacity(choices.words.len());
+    let mut widths = Vec::with_capacity(choices.words.len());
+    for (index, choice) in choices.words.iter().enumerate() {
+        let original = index + 1 == choices.words.len();
+        let suffix = if original { "  (original)" } else { "" };
+        let string = NSString::alloc(nil).init_str(&format!("\u{2068}{}\u{2069}{suffix}", choice));
+        let label: id = msg_send![class!(NSTextField), labelWithString: string];
+        let _: () = msg_send![string, release];
+        let _: () = msg_send![label, setFont: font];
+        let _: () = msg_send![label, setAlignment: 1i64];
+        let cell: id = msg_send![label, cell];
+        let _: () = msg_send![cell, setLineBreakMode: 4u64];
+        let size: NSSize = msg_send![label, fittingSize];
+        widths.push((size.width + 24.).clamp(56., 200.));
+        labels.push(label);
+    }
+    let page = if choices.pages > 1 {
+        format!("{} / {}     ", choices.page + 1, choices.pages)
+    } else {
+        String::new()
+    };
+    let hint =
+        format!("{page}Tap again to cycle   ·   Type or Space to accept   ·   Esc to dismiss");
+    let hint_string = NSString::alloc(nil).init_str(&hint);
+    let hint_label: id = msg_send![class!(NSTextField), labelWithString: hint_string];
+    let _: () = msg_send![hint_string, release];
+    let hint_font: id = msg_send![class!(NSFont), systemFontOfSize: 11.0f64];
+    let label_color: id = msg_send![class!(NSColor), labelColor];
+    let hint_color: id = msg_send![label_color, colorWithAlphaComponent: 0.82f64];
+    let _: () = msg_send![hint_label, setFont: hint_font];
+    let _: () = msg_send![hint_label, setTextColor: hint_color];
+    let hint_size: NSSize = msg_send![hint_label, fittingSize];
+    let total: f64 = widths.iter().sum();
+    let width = (total + 16.)
+        .max(hint_size.width + 24.)
+        .ceil()
+        .min(available);
+    let height = STRIP_HEIGHT;
+    let view: id = msg_send![class!(NSVisualEffectView), alloc];
+    let view: id =
+        msg_send![view, initWithFrame: NSRect::new(NSPoint::new(0.,0.), NSSize::new(width,height))];
+    // A passive panel never becomes key. Keep its menu material active.
+    let _: () = msg_send![view, setMaterial: 5i64];
+    let _: () = msg_send![view, setState: 1i64];
+    let _: () = msg_send![view, setWantsLayer: true];
+    let layer: id = msg_send![view, layer];
+    let _: () = msg_send![layer, setCornerRadius: 10.0f64];
+    let _: () = msg_send![layer, setMasksToBounds: true];
+    let scale = ((width - 16.) / total).min(1.);
+    let mut left = (width - total * scale) / 2.;
+    let highlight: id = msg_send![class!(NSView), new];
+    let _: () = msg_send![highlight, setWantsLayer: true];
+    let layer: id = msg_send![highlight, layer];
+    let _: () = msg_send![layer, setCornerRadius: 6.0f64];
+    let _: () = msg_send![view, addSubview: highlight];
+    let _: () = msg_send![highlight, release];
+    let mut cells = Vec::with_capacity(labels.len());
+    for (label, cell_width) in labels.into_iter().zip(widths) {
+        let cell_width = cell_width * scale;
+        let frame = NSRect::new(
+            NSPoint::new(left, 22.),
+            NSSize::new((cell_width - 4.).max(0.), 25.),
+        );
+        cells.push((label, frame));
+        let _: () = msg_send![label, setFrame: NSRect::new(NSPoint::new(left + 8.,25.), NSSize::new((cell_width - 20.).max(0.),18.))];
+        let _: () = msg_send![view, addSubview: label];
+        left += cell_width;
+    }
+    let _: () = msg_send![hint_label, setAlignment: 1i64];
+    let _: () = msg_send![hint_label, setFrame: NSRect::new(NSPoint::new(12.,5.), NSSize::new(width - 24.,14.))];
+    let _: () = msg_send![view, addSubview: hint_label];
+    let _: () = msg_send![panel, setContentView: view];
+    let _: () = msg_send![view, release];
+    Page {
+        choices,
+        available,
+        width,
+        highlight,
+        cells,
     }
 }
 
@@ -299,7 +382,32 @@ fn strip_y(
 
 #[cfg(test)]
 mod tests {
-    use super::{preview_anchor, strip_y};
+    use super::{engine::Preview, preview_anchor, same_page, strip_y, STRIP_HEIGHT};
+
+    #[test]
+    fn cycling_only_moves_the_highlight_within_the_same_page() {
+        let mut page = Preview {
+            words: vec!["keyboard".into(), "keyb".into()],
+            selected: 0,
+            page: 0,
+            pages: 2,
+        };
+        let next = Preview {
+            words: page.words.clone(),
+            selected: 1,
+            page: 0,
+            pages: 2,
+        };
+        assert!(same_page(&page, &next));
+        page.page = 1;
+        assert!(!same_page(&page, &next));
+        page.page = 0;
+        page.pages = 1;
+        assert!(!same_page(&page, &next));
+        page.pages = 2;
+        page.words[0] = "keys".into();
+        assert!(!same_page(&page, &next));
+    }
 
     #[test]
     fn preview_uses_last_typed_character_when_caret_bounds_are_missing() {
@@ -319,10 +427,10 @@ mod tests {
 
     #[test]
     fn strip_avoids_caret_at_screen_edges() {
-        assert_eq!(strip_y(300., 18., 58., 0., 800.), 238.);
-        assert_eq!(strip_y(20., 18., 58., 0., 800.), 42.);
-        assert_eq!(strip_y(-780., 18., 58., -800., 800.), -758.);
-        assert_eq!(strip_y(20., 18., 58., 0., 50.), 0.);
+        assert_eq!(strip_y(300., 18., STRIP_HEIGHT, 0., 800.), 244.);
+        assert_eq!(strip_y(20., 18., STRIP_HEIGHT, 0., 800.), 42.);
+        assert_eq!(strip_y(-780., 18., STRIP_HEIGHT, -800., 800.), -758.);
+        assert_eq!(strip_y(20., 18., STRIP_HEIGHT, 0., 50.), 0.);
     }
 }
 
@@ -466,6 +574,7 @@ pub(super) fn shutdown() {
     WATCH.with(|watch| {
         watch.borrow_mut().take();
     });
+    PAGE.with(|page| page.borrow_mut().take());
     PANEL.with(|slot| unsafe {
         let panel = slot.replace(nil);
         if panel != nil {

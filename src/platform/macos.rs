@@ -15,6 +15,7 @@ const T3_BUNDLE_ID: &str = "com.t3tools.t3code";
 pub struct Mac;
 impl Platform for Mac {
     const VERIFIED_REPLACEMENT: bool = true;
+    const RECHECK_BUFFERED_EDITS: bool = true;
     type Key = Key;
     type Retype = String;
     type Injector = AtomicBool;
@@ -287,6 +288,7 @@ const KCG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 /// Caps Lock's flag. Unlike the others it is a latch: the bit *is* the state,
 /// rather than saying whether a key is being held.
 const FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
+const FLAG_SHIFT: u64 = 0x0002_0000;
 const SHORTCUT_FLAGS: u64 = 0x009c_0000; // Ctrl, Option, Command, Fn
 
 // Sent by the OS (not the user) when it forcibly disables our tap: either a
@@ -561,6 +563,16 @@ struct DeferredEvent {
     kind: u32,
     event: CGEventRef,
 }
+impl DeferredEvent {
+    unsafe fn capture(kind: u32, original: CGEventRef) -> Self {
+        let mut event = CGEventCreateCopy(original);
+        if event.is_null() {
+            // Suppressed originals have no downstream writer.
+            event = core_foundation_sys::base::CFRetain(original.cast()).cast_mut();
+        }
+        Self { kind, event }
+    }
+}
 // Copies are owned here and read only on the main thread; workers only post markers.
 unsafe impl Send for DeferredEvent {}
 impl Drop for DeferredEvent {
@@ -630,7 +642,7 @@ fn begin_injection(
     generation: u64,
     expected: Option<&[Typed]>,
 ) -> Option<()> {
-    // Layout changes and Spotlight acceptance already reserved their marker.
+    // Layout changes and preview acceptance already reserved their marker.
     let reserved = crate::types::lock_forgiving(deferred_input()).reserved;
     if reserved {
         return engine.can_defer_input(generation, expected).then_some(());
@@ -640,7 +652,7 @@ fn begin_injection(
     if !engine.replacement_valid(generation) {
         return None;
     }
-    dispatch::Queue::main().exec_sync(|| arm_deferred_input(engine, generation, expected))
+    dispatch::Queue::main().exec_sync(|| arm_deferred_input(engine, generation, expected, None))
 }
 
 /// Main thread only. Retain any acceptance event queued before the worker starts.
@@ -648,17 +660,21 @@ fn arm_deferred_input(
     engine: &Engine<Mac>,
     generation: u64,
     expected: Option<&[Typed]>,
+    acceptance: Option<DeferredEvent>,
 ) -> Option<()> {
-    if secure_input_active() || !engine.can_defer_input(generation, expected) {
+    if secure_input_active() {
         return None;
     }
-    let mut input = crate::types::lock_forgiving(deferred_input());
-    let tag = FINISH_EVENT | i64::from(input.input.next_ticket());
-    let event = keyboard_event_with_tag(0, false, false, tag)?;
-    input.input.begin();
-    input.reserved = true;
-    input.finish = Some(DeferredEvent { kind: 0, event });
-    Some(())
+    engine.reserve_input(generation, expected, || {
+        let mut input = crate::types::lock_forgiving(deferred_input());
+        let tag = FINISH_EVENT | i64::from(input.input.next_ticket());
+        let event = keyboard_event_with_tag(0, false, false, tag)?;
+        input.input.begin();
+        input.input.events.extend(acceptance);
+        input.reserved = true;
+        input.finish = Some(DeferredEvent { kind: 0, event });
+        Some(())
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -687,6 +703,13 @@ fn replay_context(events: impl Iterator<Item = (u32, Key, u64)>) -> ReplayContex
             KCG_EVENT_KEY_UP => {}
             KCG_EVENT_KEY_DOWN
                 if key == Key::Space && flags & (SHORTCUT_FLAGS | FLAG_ALPHA_SHIFT) == 0 => {}
+            // After release, the engine can apply an ordinary deletion to
+            // the verified word or suffix just like a live Backspace.
+            KCG_EVENT_KEY_DOWN
+                if key == Key::Backspace && flags & (SHORTCUT_FLAGS | FLAG_SHIFT) == 0 =>
+            {
+                typing = true;
+            }
             KCG_EVENT_KEY_DOWN
                 if flags & SHORTCUT_FLAGS == 0
                     && (Mac::english_char_plain(key).is_some()
@@ -856,15 +879,10 @@ unsafe extern "C" fn tap_callback(
             }
             events
         } else if input.input.active {
-            let mut event = CGEventCreateCopy(cg_event);
-            if event.is_null() {
-                // Suppressed originals have no downstream writer; retaining is a lossless fallback.
-                event = core_foundation_sys::base::CFRetain(cg_event.cast()).cast_mut();
-            }
-            input.input.events.push(DeferredEvent {
-                kind: event_type,
-                event,
-            });
+            input
+                .input
+                .events
+                .push(DeferredEvent::capture(event_type, cg_event));
             return std::ptr::null_mut();
         } else {
             None
@@ -884,24 +902,17 @@ unsafe extern "C" fn tap_callback(
         let key =
             key_from_code(CGEventGetIntegerValueField(cg_event, KCG_KEYBOARD_EVENT_KEYCODE) as u16);
         let flags = CGEventGetFlags(cg_event);
-        let accepts = preview_acceptance_key(key, flags);
-        if accepts
-            && focused_target().as_ref().and_then(Mac::app_id).as_deref()
-                == Some("com.apple.Spotlight")
-        {
+        if preview_acceptance_key(key, flags) {
+            // Resynchronize before accepting, as we do for a live key. A
+            // missed modifier transition invalidates the preview.
+            if !sync_key_flags(ctx, key, flags) {
+                return cg_event;
+            }
             if let Some(generation) = ctx.commit_preview() {
-                if ctx.replacement_valid(generation)
-                    && arm_deferred_input(ctx, generation, None).is_some()
-                {
-                    // Spotlight must not commit its own inline autocomplete first.
-                    let event = core_foundation_sys::base::CFRetain(cg_event.cast()).cast_mut();
-                    crate::types::lock_forgiving(deferred_input())
-                        .input
-                        .events
-                        .push(DeferredEvent {
-                            kind: event_type,
-                            event,
-                        });
+                // Keep the accepting character out of the replacement. A
+                // completion can now append at the caret even on Space.
+                let first = DeferredEvent::capture(event_type, cg_event);
+                if arm_deferred_input(ctx, generation, None, Some(first)).is_some() {
                     return std::ptr::null_mut();
                 }
                 ctx.forget_everything();
@@ -914,10 +925,25 @@ unsafe extern "C" fn tap_callback(
 
 fn preview_acceptance_key(key: Key, flags: u64) -> bool {
     key != Key::Return
-        && flags & 0x001c_0000 == 0
+        && flags & SHORTCUT_FLAGS == 0
         && (Mac::is_terminator(key)
             || Mac::english_char_plain(key).is_some()
             || Mac::hebrew_char(key).is_some())
+}
+
+fn sync_key_flags(ctx: &Engine<Mac>, key: Key, flags: u64) -> bool {
+    ctx.caps_lock_changed(flags & FLAG_ALPHA_SHIFT != 0);
+    if Mac::is_modifier(key) {
+        return true;
+    }
+    // Other software can post aggregate flags without identifying a side.
+    // Keep tracked holds but discard text that cannot be interpreted safely.
+    let Some(modifiers) = modifier_snapshot(flags) else {
+        ctx.forget_everything();
+        return false;
+    };
+    ctx.sync_modifiers(modifiers);
+    true
 }
 
 unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEventRef) {
@@ -925,19 +951,10 @@ unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEve
     match event_type {
         KCG_EVENT_KEY_DOWN => {
             let flags = CGEventGetFlags(cg_event);
-            ctx.caps_lock_changed(flags & FLAG_ALPHA_SHIFT != 0);
             let code = CGEventGetIntegerValueField(cg_event, KCG_KEYBOARD_EVENT_KEYCODE) as u16;
             let key = key_from_code(code);
-            if !Mac::is_modifier(key) {
-                match modifier_snapshot(flags) {
-                    Some(modifiers) => ctx.sync_modifiers(modifiers),
-                    // Other software can post aggregate flags without identifying a side.
-                    // Keep tracked holds but discard text that cannot be interpreted safely.
-                    None => {
-                        ctx.forget_everything();
-                        return;
-                    }
-                }
+            if !sync_key_flags(ctx, key, flags) {
+                return;
             }
             ctx.key_event(key, true, timestamp);
         }
@@ -1013,7 +1030,7 @@ fn device_flag(key: Key) -> Option<u64> {
 /// Aggregate-only synthetic flags cannot identify which physical side is held.
 fn modifier_snapshot(flags: u64) -> Option<[(Key, bool); 8]> {
     let pairs = [
-        (Key::ShiftLeft, Key::ShiftRight, 0x0002_0000),
+        (Key::ShiftLeft, Key::ShiftRight, FLAG_SHIFT),
         (Key::ControlLeft, Key::ControlRight, 0x0004_0000),
         (Key::Alt, Key::AltGr, 0x0008_0000),
         (Key::MetaLeft, Key::MetaRight, 0x0010_0000),
@@ -2143,7 +2160,7 @@ mod setup_tests {
         for key in [Key::Space, Key::KeyA, Key::Dot] {
             assert!(preview_acceptance_key(key, 0));
             assert!(preview_acceptance_key(key, 0x0002_0000));
-            for flags in [0x0004_0000, 0x0008_0000, 0x0010_0000] {
+            for flags in [0x0004_0000, 0x0008_0000, 0x0010_0000, 0x0080_0000] {
                 assert!(!preview_acceptance_key(key, flags));
             }
         }
@@ -2159,7 +2176,7 @@ mod setup_tests {
         assert!(empty.iter().all(|(_, down)| !down));
         assert!(empty.iter().all(|(key, _)| *key != Key::CapsLock));
         for (left, right, aggregate) in [
-            (Key::ShiftLeft, Key::ShiftRight, 0x0002_0000),
+            (Key::ShiftLeft, Key::ShiftRight, FLAG_SHIFT),
             (Key::ControlLeft, Key::ControlRight, 0x0004_0000),
             (Key::Alt, Key::AltGr, 0x0008_0000),
             (Key::MetaLeft, Key::MetaRight, 0x0010_0000),
@@ -2323,12 +2340,24 @@ mod setup_tests {
             replay_context([space, shift, letter, release, space].into_iter()),
             ReplayContext::Typing
         );
+        let backspace = (KCG_EVENT_KEY_DOWN, Key::Backspace, 0);
+        assert_eq!(
+            replay_capture_start([space, letter, release, backspace, letter].into_iter()),
+            Some(0)
+        );
+        assert_eq!(
+            replay_context([backspace].into_iter()),
+            ReplayContext::Typing
+        );
         for disruptive in [
             (KCG_EVENT_KEY_DOWN, Key::KeyV, 0x0010_0000),
             (KCG_EVENT_KEY_DOWN, Key::KeyA, 0x0008_0000),
             (KCG_EVENT_KEY_DOWN, Key::KeyA, 0x0080_0000),
             (KCG_EVENT_KEY_DOWN, Key::Return, 0),
-            (KCG_EVENT_KEY_DOWN, Key::Backspace, 0),
+            (KCG_EVENT_KEY_DOWN, Key::Backspace, FLAG_SHIFT),
+            (KCG_EVENT_KEY_DOWN, Key::Backspace, 0x0008_0000),
+            (KCG_EVENT_KEY_DOWN, Key::Backspace, 0x0010_0000),
+            (KCG_EVENT_KEY_DOWN, Key::Backspace, 0x0080_0000),
             (KCG_EVENT_KEY_DOWN, Key::LeftArrow, 0),
             (KCG_EVENT_FLAGS_CHANGED, Key::CapsLock, FLAG_ALPHA_SHIFT),
             (KCG_EVENT_LEFT_MOUSE_DOWN, Key::KeyA, 0),

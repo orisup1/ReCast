@@ -67,6 +67,40 @@ resolution, event-tap scheduling, cross-process delays and screen painting.
 Use the [native acceptance checks](tests/native-ui.md) for separate apps,
 keyboard-driven composers and other desktops.
 
+### Selection and readback during a Mac edit
+
+A follow-up compared the delivery code in `2b7c2d7` with the combined
+selection check and narrower deletions. A local adapter routed the same
+Rust edit path to hidden plain and rich `NSTextView` controls. The adapter
+supplied focus, ran the input handoff inline and used AppKit's accessibility
+getters and setters directly. The workload included insertions, deletions,
+transpositions, English and Hebrew conversion, completion, undo and text
+following the caret.
+
+Each of eight alternating pairs used four warmup rounds and 30 measured
+rounds of 12 cases in both controls. All 5,760 measured edits per revision
+produced one text change, the expected document and the correct caret.
+
+| Measure | Before | After |
+| --- | ---: | ---: |
+| Bulk accessibility reads per 720 edits | 4,020 | 3,420 |
+| UTF-16 units selected per 720 edits | 1,680 | 1,320 |
+| Median local edit time | 157.3 µs | 155.0 µs |
+| Local edit time at p95 | 186.8 µs | 182.9 µs |
+| Median time from selection setter return to text change | 72.1 µs | 67.9 µs |
+
+Times are medians of the eight runs. The last row covers 600 nonempty
+selections per run. Its starting point differs from the notification-based
+measurement above. These timings exclude event delivery, interprocess
+communication and painting. The read and selection counts give the clearest
+measure of work avoided.
+
+Another 720 edits forced the native text setter to report unsupported.
+The adapter used local `insertText` for literal input and checked one text
+change and the final caret per edit. No physical keys were posted. A separate
+hidden panel check reused the same view across 660 changes of highlight,
+including Hebrew and English on narrow and wide screens.
+
 ## Linux replacement delivery
 
 Linux first checks whether the focused control supports a verified AT-SPI suffix

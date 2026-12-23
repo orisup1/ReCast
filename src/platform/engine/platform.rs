@@ -122,6 +122,10 @@ pub trait Platform: Sized + Send + Sync + 'static {
     /// Whether this backend can require an exact native suffix match before editing.
     const VERIFIED_REPLACEMENT: bool = false;
 
+    /// The adapter serializes capture with the edit and rechecks the exact
+    /// buffered keys and editor text even when the following word shrinks.
+    const RECHECK_BUFFERED_EDITS: bool = false;
+
     /// Selected text is read only on an explicit gesture, never during typing.
     fn selection(_focus: &Self::Focus) -> Option<Selection> {
         None

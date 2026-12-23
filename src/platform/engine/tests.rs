@@ -66,6 +66,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     for SimulatedPlatform<QUEUE_UNDO, VERIFY>
 {
     const VERIFIED_REPLACEMENT: bool = VERIFY;
+    const RECHECK_BUFFERED_EDITS: bool = VERIFY;
     fn preview_alternatives() -> bool {
         std::env::var_os("RECAST_PREVIEW_TEST").is_some()
     }
@@ -5680,6 +5681,78 @@ fn verified_undo_preserves_the_source_layout_of_buffered_text() {
 }
 
 #[test]
+fn repairing_the_following_word_during_native_preflight_keeps_undo_and_next_check() {
+    const CHILD: &str = "RECAST_NEXT_WORD_EDIT_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::engine::tests::repairing_the_following_word_during_native_preflight_keeps_undo_and_next_check"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let s = Session::new();
+    s.type_text("recieve ");
+    s.pending();
+    s.type_text("kx");
+    s.backspace();
+    s.type_text("eyboad ");
+    s.proceed.send(()).unwrap();
+    s.pending();
+    assert_eq!(s.text(), "receive keyboad ");
+    s.finish();
+    assert_eq!(s.text(), "receive keyboard ");
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "receive keyboad ");
+    crate::complete::unlist("keyboad");
+
+    for (tail, removed, fresh) in [("nx", 1, "ext"), ("x", 1, "next"), ("nn", 2, "next")] {
+        let s = Session::new();
+        s.type_text("recieve ");
+        s.pending();
+        s.type_text(tail);
+        for _ in 0..removed {
+            s.backspace();
+        }
+        s.type_text(fresh);
+        s.finish();
+        assert_eq!(s.text(), "receive next");
+        s.undo();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), "recieve next");
+        crate::complete::unlist("recieve");
+    }
+    for (tail, shortcut) in [("", false), ("abc ", false), ("abc", true)] {
+        let s = Session::new();
+        s.type_text("recieve ");
+        s.pending();
+        s.type_text(tail);
+        if shortcut {
+            s.engine.key_press(Simulated::CTRL_LEFT);
+        }
+        s.backspace();
+        let original = s.text();
+        s.finish();
+        assert_eq!(s.text(), original);
+        assert_eq!(s.engine.control.fixed_count(), 0);
+    }
+    // A platform with keyboard fallback cannot rely on the edited suffix.
+    let s = SessionWithPolicy::<true, false>::new();
+    s.type_text("recieve ");
+    s.pending();
+    s.type_text("nx");
+    s.backspace();
+    s.finish();
+    assert_eq!(s.text(), "recieve n");
+}
+
+#[test]
 fn verified_edits_reject_stale_buffered_text_and_context() {
     const CHILD: &str = "RECAST_VERIFIED_BUFFER_CANCEL_TEST";
     if std::env::var_os(CHILD).is_none() {
@@ -8387,6 +8460,80 @@ fn cycling_to_original_keeps_that_word_without_disabling_the_next() {
             assert_eq!(s.text(), "recieve receive ");
         }
     }
+}
+
+#[test]
+fn preview_acceptance_precedes_replayed_typing_and_backspace() {
+    if std::env::var_os("RECAST_PREVIEW_TEST").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::engine::tests::preview_acceptance_precedes_replayed_typing_and_backspace"])
+            .env("RECAST_PREVIEW_TEST", "1").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    crate::config::Config::update_live(|cfg| {
+        cfg.action_shortcut = "left_ctrl".into();
+        cfg.undo_shortcut = "right_ctrl".into();
+        cfg.correction_shortcut = "left_shift".into();
+        cfg.completion_shortcut = "right_shift".into();
+    });
+    for (prefix, gesture, next, expected) in [
+        ("hte", Simulated::SHIFT_LEFT, " n", "the"),
+        ("keyb", Simulated::SHIFT_RIGHT, "s", "keyboard"),
+    ] {
+        let s = Session::new();
+        s.type_text(prefix);
+        s.tap(gesture);
+        let generation = s.engine.commit_preview().unwrap();
+        s.pending();
+        assert!(s.engine.commit_preview().is_none());
+        s.engine
+            .reserve_input(generation, Some(&[]), || {
+                assert!(s.engine.state.try_lock().is_err());
+                s.engine
+                    .injector
+                    .replay_pending
+                    .store(true, Ordering::SeqCst);
+                Some(())
+            })
+            .unwrap();
+        assert_eq!(s.text(), prefix);
+        s.finish();
+        assert_eq!(s.text(), expected);
+        assert!(s
+            .engine
+            .reserve_input(generation, None, || panic!("late marker"))
+            .is_none());
+        s.type_while_checking(next);
+        s.type_while_checking("x");
+        s.backspace();
+        s.engine
+            .injector
+            .replay_pending
+            .store(false, Ordering::SeqCst);
+        s.engine.resume_after_replacement();
+        assert_eq!(s.text(), format!("{expected}{next}"));
+        s.undo();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), format!("{prefix}{next}"));
+        assert_eq!(s.engine.control.undo_count(), 1);
+    }
+
+    // A ready choice belongs to one focus. A refused acceptance must
+    // leave the physical key free to pass through once.
+    let s = Session::new();
+    s.type_text("hte");
+    s.tap(Simulated::SHIFT_LEFT);
+    FOCUS.store(2, Ordering::SeqCst);
+    assert!(s.engine.commit_preview().is_none());
+    s.type_text(" ");
+    assert_eq!(s.text(), "hte ");
+    assert!(s.ready.try_recv().is_err());
 }
 
 #[test]

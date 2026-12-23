@@ -257,6 +257,7 @@ pub struct AppState<P: Platform> {
     pub keys: WordBuffer<Typed<P::Key>>,
     pub is_replacing: bool,
     pub(super) replacement_generation: u64,
+    pub(super) can_edit_following_word: bool,
     pub(super) capture_after_verified_write: bool,
     pub(super) selection_replacing: bool,
     pub buffered_keys: WordBuffer<Typed<P::Key>>,
@@ -344,6 +345,7 @@ impl<P: Platform> AppState<P> {
             keys: WordBuffer::new(),
             is_replacing: false,
             replacement_generation: 0,
+            can_edit_following_word: false,
             capture_after_verified_write: false,
             selection_replacing: false,
             buffered_keys: WordBuffer::new(),
@@ -574,6 +576,7 @@ impl<P: Platform> Replaceable for AppState<P> {
     fn set_replacing(&mut self, replacing: bool) {
         self.is_replacing = replacing;
         if !replacing {
+            self.can_edit_following_word = false;
             self.capture_after_verified_write = false;
             self.selection_replacing = false;
             P::injection_finished();
