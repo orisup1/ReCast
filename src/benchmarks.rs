@@ -383,3 +383,42 @@ fn benchmark_focus_queries() {
         samples[49], samples[94], samples[99]
     );
 }
+
+#[test]
+#[ignore = "separate speculative CPU time from remaining decision time"]
+fn benchmark_prepared_spelling() {
+    let config = crate::config::Config::default();
+    let mut context = crate::complete::PhraseContext::default();
+    for word in ["this", "is", "my"] {
+        context.observe(word, false);
+    }
+    for word in ["recieve", "keyboad", "comqztxr", "xomputer", "independance"] {
+        let mut stages = [Vec::new(), Vec::new(), Vec::new()];
+        for _ in 0..200 {
+            context.prepared = None;
+            let assess = |context: &crate::complete::PhraseContext| {
+                crate::spell::assess(word, en_dict(), en_freq(), Some(context))
+            };
+            let started = Instant::now();
+            let ordinary = assess(&context);
+            stages[0].push(started.elapsed());
+            let started = Instant::now();
+            context.prepared = Some(std::sync::Arc::new(
+                crate::spell::Prepared::scan(word.into(), &config, || false).unwrap(),
+            ));
+            stages[1].push(started.elapsed());
+            let started = Instant::now();
+            let prepared = assess(&context);
+            stages[2].push(started.elapsed());
+            assert_eq!(ordinary.details, prepared.details);
+            assert_eq!(ordinary.correction, prepared.correction);
+        }
+        for (name, mut samples) in ["ordinary", "preparation", "remaining"]
+            .into_iter()
+            .zip(stages)
+        {
+            samples.sort_unstable();
+            eprintln!("{word} {name} p50 {:?} p95 {:?}", samples[99], samples[189]);
+        }
+    }
+}

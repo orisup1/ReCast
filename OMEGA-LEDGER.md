@@ -121,3 +121,27 @@ queue drops diagnostics under pressure. No text or focus handles enter it.
 This is a change to the debug output format. The separately activated live
 log and correction history still show text. The privacy test checks both a
 sentinel in a decision and a full diagnostic queue.
+
+## Speculative search
+
+Once Space has started the ordinary worker, eligible 7–24 key words can
+use idle worker time to align the English frequency runs. Each new letter
+replaces the pending request. The worker checks cancellation every 128
+entries. A completed scan is useful only for the same spelling, rank
+ceiling and cost budget. At Space the current dictionary, user rules,
+context, confidence, changed openings, layout and all transaction checks
+still apply. Prefixes cannot trigger edits. Preparation uses no personal
+scores and is discarded on interruption.
+
+`cargo test --release --locked --bin recast benchmark_prepared_spelling -- --ignored --nocapture`
+measured the ordinary, preparation and remaining phases independently
+(200 calls, p95). For `comqztxr` these took 540, 488 and 17 µs. For
+`keyboad` they took 75, 61 and 14 µs. For `xomputer` they took 49, 5
+and 46 µs. These are direct function calls conditional on a completed
+scan. Incomplete scans add CPU work. The benefit depends on typing pace.
+
+A first version woke the worker even during bursts and prepared reviewed
+typos. A standalone pair of simulated delivery runs showed Space capture p99
+of 22–28 µs compared with 9–13 µs at baseline. The final scheduler skips
+preparation for gaps below 2 ms and skips reviewed repairs. It stores one
+previous letter timestamp in memory until the boundary or reset.

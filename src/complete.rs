@@ -57,6 +57,8 @@ const RARE_SUFFIX_MAX: usize = 8;
 #[derive(Clone, Default)]
 pub(crate) struct PhraseContext {
     history: crate::intent::Context,
+    /// Only set on the worker's private snapshot for a single finished word.
+    pub(crate) prepared: Option<Arc<crate::spell::Prepared>>,
     // Search workers share a snapshot. Index each word separately so a
     // candidate lookup can borrow both strings without allocating a tuple.
     pairs: Arc<HashMap<String, HashMap<String, u16>>>,

@@ -43,6 +43,7 @@ pub(super) struct WordCheck<P: Platform> {
     presses: u64,
     text_presses: u64,
     retyped_from: Option<String>,
+    prepared: Option<crate::spell::Prepared>,
 }
 
 impl<P: Platform> AppState<P> {
@@ -138,6 +139,7 @@ impl<P: Platform> AppState<P> {
                     presses: self.press_revision.wrapping_sub(following as u64),
                     text_presses: self.text_presses.wrapping_sub(following as u64),
                     retyped_from: None,
+                    prepared: None,
                 });
             }
             start = end + 1;
@@ -213,6 +215,8 @@ impl<P: Platform> Engine<P> {
         focus: Option<P::Focus>,
         config: &crate::config::Config,
     ) {
+        let prepared = st.prepared.take();
+        st.last_letter = None;
         if st.captures_replacement() {
             st.buffered_keys.push(Typed { key, shift });
             if st.buffered_keys.is_empty() {
@@ -391,6 +395,7 @@ impl<P: Platform> Engine<P> {
             });
         }
         let check = WordCheck {
+            prepared,
             keys: st.keys.to_vec(),
             key,
             shift,
@@ -412,7 +417,7 @@ impl<P: Platform> Engine<P> {
         let mut st = self.lock();
         // Explicit requests and visible offers take priority over automatic checks.
         if st.word_check_worker
-            || st.word_checks.is_empty()
+            || (st.word_checks.is_empty() && !st.speculate)
             || st.is_replacing
             || st.suggestion_worker
             || !st.suggestion_requests.is_empty()
@@ -455,7 +460,35 @@ impl<P: Platform> Engine<P> {
                 st.word_check_worker = false;
                 return;
             }
-            let Some(check) = st.word_checks.pop_front() else {
+            let Some(mut check) = st.word_checks.pop_front() else {
+                if std::mem::take(&mut st.speculate) {
+                    let generation = st.generation;
+                    let revision = st.press_revision;
+                    let keys = st.keys.to_vec();
+                    drop(st);
+                    let word = reading::<P>(&keys, Language::English).to_ascii_lowercase();
+                    let current = |state: &AppState<P>| {
+                        state.generation == generation
+                            && state.press_revision == revision
+                            && !state.is_replacing
+                            && !state.suggestion_worker
+                            && state.cycle.is_none()
+                            && state.word_checks.is_empty()
+                    };
+                    if word.len() == keys.len()
+                        && !self.en_dict.contains(&word)
+                        && crate::spell::reviewed_repair(&word, self.en_dict).is_none()
+                    {
+                        let config = crate::config::Config::global();
+                        let prepared =
+                            crate::spell::Prepared::scan(word, &config, || !current(&self.lock()));
+                        let mut state = self.lock();
+                        if current(&state) {
+                            state.prepared = prepared;
+                        }
+                    }
+                    continue;
+                }
                 st.word_check_worker = false;
                 return;
             };
@@ -467,7 +500,8 @@ impl<P: Platform> Engine<P> {
             }
             // Earlier queued words have now supplied the context that fast typing missed.
             let run = st.history.run();
-            let phrase = st.phrase.clone();
+            let mut phrase = st.phrase.clone();
+            phrase.prepared = check.prepared.take().map(Arc::new);
             drop(st);
             self.check_word(check, run, phrase);
         }
@@ -480,6 +514,7 @@ impl<P: Platform> Engine<P> {
         phrase: crate::complete::PhraseContext,
     ) {
         let WordCheck {
+            prepared: _,
             keys,
             key,
             shift,
@@ -608,6 +643,7 @@ impl<P: Platform> Engine<P> {
                 });
                 if preserved == Some(true) || following.is_some() {
                     st.word_checks.push_front(WordCheck {
+                        prepared: None,
                         keys,
                         key,
                         shift,

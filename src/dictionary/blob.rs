@@ -163,14 +163,34 @@ impl Freq {
     }
 
     pub fn for_each_with_prefix(self, prefix: &str, mut visit: impl FnMut(&str, u32)) {
+        self.visit_prefix(prefix, |word, rank| {
+            visit(word, rank);
+            true
+        });
+    }
+
+    /// A speculative scan may yield the worker to a finished word or gesture.
+    pub(crate) fn visit_prefix(
+        self,
+        prefix: &str,
+        mut visit: impl FnMut(&'static str, u32) -> bool,
+    ) -> bool {
         let prefix = super::quotes::canonical(prefix);
         for i in self.prefix_run(&prefix) {
             let word = self.word(i);
             if !word.starts_with(prefix.as_ref()) {
                 break;
             }
-            visit(word, self.rank_at(i));
+            if !visit(word, self.rank_at(i)) {
+                return false;
+            }
         }
+        true
+    }
+
+    pub(crate) fn bundled_english(self) -> bool {
+        // Only the built-in English list has a changed-opening index.
+        !self.signatures.is_empty()
     }
 }
 

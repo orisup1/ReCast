@@ -213,6 +213,10 @@ impl<P: Platform> Engine<P> {
         if duplicate {
             return;
         }
+        st.speculate = false;
+        if !P::is_terminator(key) || P::is_line_break(key) {
+            st.prepared = None;
+        }
         let is_shift = key == P::SHIFT_LEFT || key == P::SHIFT_RIGHT;
         let typing_shift = is_shift
             && !st
@@ -644,6 +648,31 @@ impl<P: Platform> Engine<P> {
                 st.deletion_tail = None;
                 st.retype = None;
                 st.no_fix = true;
+            }
+            // Only wake an already-running worker. Never start a thread,
+            // allocate a candidate list or read a layout on a letter press.
+            // Input arriving in a batch can outrun a complete scan. In
+            // that case avoid scheduler contention and do one check at Space.
+            let gap = st
+                .last_letter
+                .replace(timestamp)
+                .and_then(|previous| timestamp.duration_since(previous).ok());
+            if gap.is_some_and(|d| d >= std::time::Duration::from_millis(2))
+                && self.word_worker.get().is_some()
+                && !st.is_replacing
+                && !st.no_fix
+                && !st.expects_identifier
+                && st.mode == crate::config::AppMode::Full
+                && !st.practice
+                && config.automatic_spelling_enabled()
+                && (config.spell_min_len.max(7)..=24).contains(&st.keys.len())
+                && P::english_char_plain(key).is_some_and(|ch| ch.is_ascii_alphabetic())
+            {
+                st.speculate = true;
+                if !st.word_check_worker {
+                    drop(st);
+                    self.ensure_word_check_worker();
+                }
             }
         }
     }

@@ -895,6 +895,65 @@ fn assess_with_visible_context(
     }
 }
 
+/// A single speculative scan of the immutable English frequency list. No
+/// personal words, phrase scores, settings-dependent decisions or plans are
+/// cached. The exact spelling and search limits have to match at consumption.
+pub(crate) struct Prepared {
+    word: String,
+    budget: u32,
+    max_rank: u32,
+    candidates: Vec<(&'static str, u32, u32)>,
+}
+
+impl Prepared {
+    pub(crate) fn scan(
+        word: String,
+        config: &Config,
+        cancelled: impl Fn() -> bool,
+    ) -> Option<Self> {
+        let budget = budget_for(&word, config.spell_min_len, config.spell_max_dist)?;
+        let max_rank = if word.len() < DIST3_MIN_LEN {
+            config.spell_max_rank.min(20_000)
+        } else {
+            config.spell_max_rank
+        };
+        let mut dp = Dp::default();
+        let letters = Subsequence::new(&word);
+        let mut candidates = Vec::new();
+        let mut visited = 0usize;
+        for opening in openings(&word) {
+            let complete =
+                crate::dictionary::en_freq().visit_prefix(opening.prefix(), |cand, rank| {
+                    visited += 1;
+                    if visited.is_multiple_of(128) && cancelled() {
+                        return false;
+                    }
+                    if rank <= max_rank {
+                        let limit = budget.min(cost_limit_for_rank(rank, max_rank, word.len()));
+                        let bytes = cand.as_bytes();
+                        if bytes.len().abs_diff(word.len()) as u32 * COST_DOUBLE <= limit
+                            && letters.bound(bytes) <= limit
+                        {
+                            if let Some(cost) = dp.distance(word.as_bytes(), bytes, limit) {
+                                candidates.push((cand, rank, cost));
+                            }
+                        }
+                    }
+                    true
+                });
+            if !complete {
+                return None;
+            }
+        }
+        Some(Self {
+            word,
+            budget,
+            max_rank,
+            candidates,
+        })
+    }
+}
+
 /// The best correction found so far, and everything needed to judge the next
 /// candidate against it.
 ///
@@ -944,10 +1003,26 @@ impl<'a> Search<'a> {
     }
 
     fn run(&mut self, word: &str, dict: Dict, freq: Freq) {
-        for opening in openings(word) {
-            freq.for_each_with_prefix(opening.prefix(), |cand, rank| {
-                self.consider(cand, rank, dict)
+        let prepared = self
+            .context
+            .and_then(|c| c.prepared.as_deref())
+            .filter(|scan| {
+                self.offers.is_none()
+                    && freq.bundled_english()
+                    && scan.word == word
+                    && scan.budget == self.budget
+                    && scan.max_rank == self.max_rank
             });
+        if let Some(scan) = prepared {
+            for &(cand, rank, cost) in &scan.candidates {
+                self.consider_cost(cand, rank, dict, Some(cost));
+            }
+        } else {
+            for opening in openings(word) {
+                freq.for_each_with_prefix(opening.prefix(), |cand, rank| {
+                    self.consider(cand, rank, dict)
+                });
+            }
         }
         self.consider_derivatives(word, dict, freq);
         self.consider_edited_openings(dict, freq);
@@ -1006,6 +1081,10 @@ impl<'a> Search<'a> {
 
     /// Score one candidate and keep it if it beats what is already held.
     fn consider(&mut self, cand: &str, rank: u32, en_dict: Dict) {
+        self.consider_cost(cand, rank, en_dict, None);
+    }
+
+    fn consider_cost(&mut self, cand: &str, rank: u32, en_dict: Dict, prepared: Option<u32>) {
         // Cheap gates first: the whole point of scanning the list is that almost
         // every entry is thrown out before the matrix is touched.
         let cb = cand.as_bytes();
@@ -1063,8 +1142,15 @@ impl<'a> Search<'a> {
         if lower_bound > budget {
             return;
         }
-        let Some(cost) = self.dp.distance(self.typed, cb, budget) else {
-            return;
+        let cost = match prepared {
+            Some(cost) if cost <= budget => cost,
+            Some(_) => return,
+            None => {
+                let Some(cost) = self.dp.distance(self.typed, cb, budget) else {
+                    return;
+                };
+                cost
+            }
         };
         if cost == 0 || (!self.manual && rank > rank_budget(cost, self.max_rank, self.typed.len()))
         {
@@ -3141,6 +3227,47 @@ mod tests {
         assert_eq!(dp.distance(b"hello", b"zzzzzzzz", COST_EDIT), None);
         // The bail-out must not change the answer for anything inside budget.
         assert_eq!(dp.distance(b"helo", b"hello", COST_EDIT), Some(COST_DOUBLE));
+    }
+
+    #[test]
+    fn speculative_alignment_preserves_ranking_limits_and_rejection_evidence() {
+        let dict = crate::dictionary::en_dict();
+        let freq = crate::dictionary::en_freq();
+        let cfg = Config::default();
+        assert!(Prepared::scan("comqztxr".into(), &cfg, || true).is_none());
+        let mut context = crate::complete::PhraseContext::default();
+        for w in ["please", "check", "your"] {
+            context.observe(w, false);
+        }
+        for word in [
+            "keyboad",
+            "comqztxr",
+            "xomputer",
+            "restaraunt",
+            "misspeling",
+            "xocmputer",
+            "recieve",
+            "zzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            let scan = std::sync::Arc::new(Prepared::scan(word.into(), &cfg, || false).unwrap());
+            for (input, rank, distance) in [
+                (word, cfg.spell_max_rank, 3),
+                (word, 3000, 2),
+                ("differnt", cfg.spell_max_rank, 3),
+            ] {
+                let assess = |ctx: &crate::complete::PhraseContext| {
+                    assess_with_context(input, dict, freq, 4, rank, distance, Some(ctx))
+                };
+                context.prepared = None;
+                let ordinary = assess(&context);
+                context.prepared = Some(scan.clone());
+                let ready = assess(&context);
+                assert_eq!(ready.details, ordinary.details);
+                assert_eq!(ready.correction, ordinary.correction);
+                assert_eq!(ready.abstain, ordinary.abstain);
+                assert_eq!(ready.lead, ordinary.lead);
+            }
+        }
     }
 
     #[test]

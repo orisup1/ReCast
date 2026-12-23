@@ -655,3 +655,32 @@ fn declaration_protection_survives_bursts_and_expires_at_the_next_word() {
     s.finish();
     assert_eq!(s.text(), "let שלום ");
 }
+
+#[test]
+fn preparation_never_edits_and_is_retired_by_input_or_focus_loss() {
+    if !isolated() {
+        return;
+    }
+    let s = Session::new();
+    s.type_text("this ");
+    for (i, key) in "comqztxr".chars().enumerate() {
+        let time = SystemTime::UNIX_EPOCH + Duration::from_millis(65 * i as u64);
+        s.engine.key_event(key, true, time);
+        s.engine.injector.text.lock().unwrap().push(key);
+        s.engine
+            .key_event(key, false, time + Duration::from_millis(20));
+    }
+    s.checks_ready();
+    assert!(s.engine.lock().prepared.is_some());
+    assert_eq!(INJECT_CALLS.load(Ordering::SeqCst), 0);
+    s.backspace();
+    assert!(s.engine.lock().prepared.is_none());
+    s.type_text("r");
+    s.engine.mouse_click();
+    assert!(s.engine.lock().prepared.is_none());
+    assert_eq!(s.text(), "this comqztxr");
+    s.type_text("comqztxr ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "this comqztxrcomputer ");
+}

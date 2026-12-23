@@ -304,6 +304,10 @@ pub struct AppState<P: Platform> {
     pub(super) last_identifier: bool,
     pub(super) word_checks: VecDeque<super::correction_pipeline::WordCheck<P>>,
     pub(super) word_check_worker: bool,
+    /// A single replaceable request. Finished words always take priority.
+    pub(super) speculate: bool,
+    pub(super) last_letter: Option<SystemTime>,
+    pub(super) prepared: Option<crate::spell::Prepared>,
     /// Non-Shift presses, Shift chords, and deliberate taps; typing Shift adds no text event.
     pub(super) press_revision: u64,
     /// Total captured text presses, including those aged out of the bounded suffix.
@@ -372,6 +376,9 @@ impl<P: Platform> AppState<P> {
             last_identifier: false,
             word_checks: VecDeque::new(),
             word_check_worker: false,
+            speculate: false,
+            last_letter: None,
+            prepared: None,
             press_revision: 0,
             text_presses: 0,
             pending_learning: None,
@@ -549,6 +556,9 @@ impl<P: Platform> AppState<P> {
         self.keys.clear();
         self.buffered_keys.clear();
         self.word_checks.clear();
+        self.speculate = false;
+        self.last_letter = None;
+        self.prepared = None;
         self.expects_identifier = false;
         self.last_identifier = false;
         self.forget_gestures();
