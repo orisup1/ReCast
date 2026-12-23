@@ -1,6 +1,8 @@
 //! Deterministic editor traces. All input, focus and editor state is synthetic.
 use super::*;
 
+mod impossible_minute;
+
 fn isolated() -> bool {
     const CHILD: &str = "RECAST_MOONSHOT_CHILD";
     if std::env::var_os(CHILD).is_some() {
@@ -9,6 +11,7 @@ fn isolated() -> bool {
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+        .arg("--include-ignored")
         .env(CHILD, "1")
         .env_remove("RECAST_PREVIEW_TEST")
         .output()

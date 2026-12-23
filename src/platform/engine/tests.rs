@@ -54,6 +54,8 @@ pub(super) fn pause_word_check() {
 struct SimulatedPlatform<const QUEUE_UNDO: bool, const VERIFY: bool = true>;
 type Simulated = SimulatedPlatform<true>;
 struct Screen {
+    // Optional UTF-16 caret for virtual-time editor traces.
+    caret: Mutex<Option<usize>>,
     text: Mutex<String>,
     erasures: Mutex<Vec<usize>>,
     injecting: std::sync::atomic::AtomicBool,
@@ -302,6 +304,10 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
             reading::<Self>(&buffered, plan.verify.or_else(Self::current_layout)?)
         };
         let mut screen = engine.injector.text.lock().unwrap();
+        let mut caret = engine.injector.caret.lock().unwrap();
+        if caret.is_some_and(|position| position != screen.encode_utf16().count()) {
+            return None;
+        }
         if (plan.verify.is_some() && !VERIFY)
             || (VERIFY && !screen.ends_with(&format!("{}{suffix}", plan.expected)))
         {
@@ -330,6 +336,14 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
             screen.push(key);
         }
         screen.push_str(&suffix);
+        if let Some(position) = caret.as_mut() {
+            assert_ne!(plan.terminator, Some('\n'));
+            assert!(!plan.retype.contains('\n') && !suffix.contains('\n'));
+            *position -= plan.expected.encode_utf16().count();
+            *position +=
+                plan.retype.encode_utf16().count() + usize::from(plan.terminator.is_some());
+        }
+        drop(caret);
         drop(screen);
         let gate = INJECT_RETURN_GATE.lock().unwrap().take();
         if let Some(gate) = gate {
@@ -1022,6 +1036,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> SessionWithPolicy<QUEUE_UNDO, V
             crate::dictionary::he_dict(),
             Arc::new(AppControl::new_for_test()),
             Screen {
+                caret: Mutex::new(None),
                 text: Mutex::new(String::new()),
                 erasures: Mutex::new(Vec::new()),
                 injecting: std::sync::atomic::AtomicBool::new(false),

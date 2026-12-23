@@ -167,7 +167,7 @@ impl<P: Platform> Engine<P> {
     }
 
     /// Use native event time even when capture or replay is delayed.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(test, target_os = "macos", target_os = "windows"))]
     pub fn key_event(self: &Arc<Self>, key: P::Key, pressed: bool, timestamp: SystemTime) {
         if pressed {
             self.press(key, timestamp, |_| false);

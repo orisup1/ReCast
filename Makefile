@@ -439,3 +439,7 @@ help:
 .PHONY: calibrate
 calibrate:
 	$(CARGO) test --locked --release --bin recast dictionary::calibration::calibration_report -- --exact --ignored --nocapture --test-threads=1
+
+.PHONY: impossible-minute
+impossible-minute:
+	$(CARGO) test --locked --release --bin recast benchmark_impossible_minute -- --ignored --nocapture --test-threads=1

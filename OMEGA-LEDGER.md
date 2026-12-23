@@ -90,3 +90,23 @@ preview uses the same keyword list with the supplied preceding text.
 This intentionally trades some recall in ordinary English after words such
 as “let” for fewer destructive changes. It is a lexical heuristic. It cannot
 recognize every use of an identifier, pasted context or arbitrary code.
+
+## The Impossible Minute
+
+`make impossible-minute` passed seeds 0 through 2047 in 52.15 seconds of
+release test time on this Mac. Replay one with
+`RECAST_MINUTE_SEED=42 make impossible-minute`. Four seeds also run in the
+ordinary suite. The shared listener receives 900 presses per seed with
+virtual timestamps at 15 presses per second. This includes gesture keys.
+The simulator models Unicode scalars as single key positions. It does not
+measure sustained native throughput.
+
+The harness checks text against expected physical input and explicit edits,
+tracks a separate UTF-16 caret, and checks focus, layout, undo, pending
+learning, rejection, Backspace, lost replies and document changes. Seeded
+variations include suffix length, a host mutation, a moved caret, lost
+acknowledgement or late focus departure, and Unicode and developer tokens.
+Gates fix the ordering at critical points. Thread scheduling between gates
+is real. The terminal is a manual-only simulated application. The test forbids
+synthetic Enter and any terminal injection. The simulator has no clipboard
+API. This gives no evidence about a desktop clipboard or actual terminal.
