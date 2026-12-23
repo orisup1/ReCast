@@ -39,6 +39,26 @@ Every embedded entry passed lookup. The calibration report matched the
 baseline apart from test timing.
 
 Three-run medians using the same release benchmarks gave 366 to 83 ns per warm
-pair, 596 to 317 ns per mixed pair and 177 to 67 µs p95 contextual Hebrew
+pair, 590 to 317 ns per mixed pair and 177 to 67 µs p95 contextual Hebrew
 spelling. The benchmark includes both dictionaries even for single-script
 queries. English spelling still took about 1.25 ms p95.
+
+## English search
+
+A bit-parallel longest common subsequence bounds the number of unmatched
+letters. Swaps and rotations each leave at most one unmatched letter per
+side. The bound credits every possible saving from cheap block edits, even
+overlapping ones. The existing weighted matrix still scores all survivors.
+The first experiment deferred changed-prefix alignment until after this
+bound. Mixed p95 fell to 691 µs but contextual p50 regressed from 238 to
+605 µs because most searches still read thousands of frequency strings.
+
+A second pass stores two occurrence bits per letter and a source index for
+each English frequency record through rank 15,000. A changed opening can
+usually be ruled out before fetching its text. Custom dictionaries and
+larger rank ceilings fall back to the complete sorted scan. Three-run median
+mixed p95 fell to 122 µs and contextual p50/p95 to 80/539 µs in this
+experiment. The baseline calibration rows matched. Unit tests compare index
+contents, rank limits, traversal order and lower bounds against full scans
+and matrix costs. The final implementation carries the index explicitly in
+the frequency view so compiler constant pooling cannot affect its use.

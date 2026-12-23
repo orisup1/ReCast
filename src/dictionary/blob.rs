@@ -12,6 +12,7 @@ pub struct Freq {
     words: &'static str,
     // Each record holds the exclusive UTF-8 end offset and the source rank.
     records: &'static [[u8; 8]],
+    signatures: &'static [[u8; 12]],
     index: PrefixIndex,
 }
 
@@ -128,6 +129,33 @@ impl Freq {
         run
     }
 
+    /// Visit the same sorted English runs for custom lists and higher rank
+    /// limits. The built-in index can usually rule out a word before loading it.
+    pub(crate) fn edited_openings(
+        self,
+        max_rank: u32,
+        possible: impl Fn(u64) -> bool,
+        mut visit: impl FnMut(&str, u32),
+    ) {
+        if max_rank <= super::signature::INDEX_RANK && !self.signatures.is_empty() {
+            for entry in self.signatures {
+                if possible(u64::from_le_bytes(entry[..8].try_into().unwrap())) {
+                    let i = u32::from_le_bytes(entry[8..].try_into().unwrap()) as usize;
+                    let rank = self.rank_at(i);
+                    if rank <= max_rank {
+                        visit(self.word(i), rank);
+                    }
+                }
+            }
+        } else {
+            self.for_each_with_prefix("", |word, rank| {
+                if rank <= max_rank {
+                    visit(word, rank);
+                }
+            });
+        }
+    }
+
     pub fn rank(self, word: &str) -> Option<u32> {
         let word = super::quotes::canonical(word);
         let i = self.prefix_run(&word).next()?;
@@ -151,6 +179,7 @@ impl Freq {
     pub(crate) const EMPTY: Self = Self {
         words: "",
         records: &[],
+        signatures: &[],
         index: PrefixIndex::NONE,
     };
 
@@ -169,6 +198,7 @@ impl Freq {
         Self {
             words: words.leak(),
             records: records.leak(),
+            signatures: &[],
             index: PrefixIndex::NONE,
         }
     }
@@ -250,6 +280,9 @@ pub const fn he_dict() -> Dict {
 pub const fn en_freq() -> Freq {
     Freq {
         words: include_str!(concat!(env!("OUT_DIR"), "/en_freq.blob")),
+        signatures: include_bytes!(concat!(env!("OUT_DIR"), "/en_freq.signatures"))
+            .as_chunks::<12>()
+            .0,
         records: include_bytes!(concat!(env!("OUT_DIR"), "/en_freq.ranks"))
             .as_chunks::<8>()
             .0,
@@ -264,6 +297,7 @@ pub const fn en_freq() -> Freq {
 pub const fn he_freq() -> Freq {
     Freq {
         words: include_str!(concat!(env!("OUT_DIR"), "/he_freq.blob")),
+        signatures: &[],
         records: include_bytes!(concat!(env!("OUT_DIR"), "/he_freq.ranks"))
             .as_chunks::<8>()
             .0,
@@ -361,6 +395,39 @@ mod tests {
                 assert_eq!(freq.rank_at(i), rank);
                 assert_eq!(freq.rank(&word), Some(rank), "{word}");
             }
+        }
+    }
+
+    #[test]
+    fn spelling_index_matches_source_order_and_counts() {
+        let freq = en_freq();
+        let mut entries = freq.signatures.iter();
+        for i in 0..freq.records.len() {
+            if freq.rank_at(i) <= super::super::signature::INDEX_RANK {
+                let record = entries.next().unwrap();
+                assert_eq!(
+                    u32::from_le_bytes(record[8..].try_into().unwrap()) as usize,
+                    i
+                );
+                assert_eq!(
+                    u64::from_le_bytes(record[..8].try_into().unwrap()),
+                    super::super::signature::letters(freq.word(i).as_bytes())
+                );
+            }
+        }
+        assert!(entries.next().is_none());
+        for limit in [0, 1, 10_000, 15_000, 15_001, u32::MAX] {
+            let mut actual = Vec::new();
+            freq.edited_openings(
+                limit,
+                |_| true,
+                |word, rank| actual.push((word.to_owned(), rank)),
+            );
+            let expected: Vec<_> = (0..freq.records.len())
+                .filter(|&i| freq.rank_at(i) <= limit)
+                .map(|i| (freq.word(i).to_owned(), freq.rank_at(i)))
+                .collect();
+            assert_eq!(actual, expected);
         }
     }
 

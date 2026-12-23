@@ -65,7 +65,7 @@
 //! openings, transpositions (`hte` → `the`) and spelling rules (`fone` →
 //! **ph**`one`). Other changed openings use the same channel to bound two- and
 //! three-letter prefixes before scanning their runs, so a second nearby typo
-//! does not have to leave an intact opening anchor. Length, letter-bag, rank
+//! does not have to leave an intact opening anchor. Length, letter count, subsequence, rank
 //! and posterior bounds reject candidates before expensive alignments.
 //!
 //! Everything here is pure and dictionary-driven, so it is unit testable and
@@ -905,7 +905,7 @@ fn assess_with_visible_context(
 /// and both have to be scored and compared the same way.
 struct Search<'a> {
     typed: &'a [u8],
-    typed_letters: LetterBag,
+    typed_letters: Subsequence,
     budget: u32,
     max_rank: u32,
     /// The alignment matrix, reused across every candidate of a whole search.
@@ -928,7 +928,7 @@ impl<'a> Search<'a> {
     fn new(word: &'a str, budget: u32, max_rank: u32) -> Self {
         Self {
             typed: word.as_bytes(),
-            typed_letters: LetterBag::new(word),
+            typed_letters: Subsequence::new(word),
             budget,
             max_rank,
             dp: Dp::default(),
@@ -1014,7 +1014,7 @@ impl<'a> Search<'a> {
             return;
         }
         // A rare word can qualify only through a cheap edit. Use that
-        // ceiling before computing the letter counts, context and alignment.
+        // ceiling before computing the subsequence, context and alignment.
         // Explicit spelling requests accept dictionary-only words at any rank.
         let budget = if self.manual {
             self.budget
@@ -1138,8 +1138,8 @@ impl<'a> Search<'a> {
     }
 
     /// Search changed openings without requiring the next letters to be intact.
-    /// The same edit channel bounds two- and three-letter prefixes before their narrow
-    /// frequency runs are scanned; complete candidates still pass every gate.
+    /// Reject impossible letter counts before reading the candidate text.
+    /// Survivors still pass both prefix alignments and the full channel.
     fn consider_edited_openings(&mut self, en_dict: Dict, en_freq: Freq) {
         if self.budget < 2 * COST_EDIT {
             return;
@@ -1170,42 +1170,45 @@ impl<'a> Search<'a> {
             .collect();
         let max_rank =
             (self.max_rank.min(30_000) / DIST2_RANK_FACTOR).max(self.max_rank / DIST3_RANK_FACTOR);
-        for first in b'a'..=b'z' {
-            if first == self.typed[0] {
-                continue; // the ordinary opening scan already covers this run
+        let signature = crate::dictionary::signature::letters(self.typed);
+        let limit = budget.saturating_sub(COST_INITIAL);
+        let removals = (limit + self.typed_letters.removal_discount) / COST_DOUBLE;
+        let insertions = (limit + self.typed_letters.insertion_discount) / COST_DOUBLE;
+        let possible = |candidate: u64| {
+            (signature & !candidate).count_ones() <= removals
+                && (candidate & !signature).count_ones() <= insertions
+        };
+        en_freq.edited_openings(max_rank, possible, |cand, rank| {
+            let bytes = cand.as_bytes();
+            if bytes.len() < 3
+                || bytes[0] == self.typed[0]
+                || !bytes[..3].iter().all(u8::is_ascii_lowercase)
+                || bytes.starts_with(&[self.typed[1], self.typed[0]])
+                || covered.iter().any(|to| bytes.starts_with(to))
+                || bytes.len().abs_diff(self.typed.len()) as u32 * COST_DOUBLE > budget
+            {
+                return;
             }
-            for second in b'a'..=b'z' {
-                let prefix = [first, second];
-                let prefix_text = std::str::from_utf8(&prefix).expect("ASCII opening");
-                if self.dp.align(self.typed, &prefix, budget, true).is_none() {
-                    continue;
-                }
-                let mut third_reachable = [None; 26];
-                en_freq.for_each_with_prefix(prefix_text, |cand, rank| {
-                    let bytes = cand.as_bytes();
-                    let Some(&third) = bytes.get(2).filter(|b| b.is_ascii_lowercase()) else {
-                        return;
-                    };
-                    if rank > max_rank
-                        || bytes.starts_with(&[self.typed[1], self.typed[0]])
-                        || covered.iter().any(|to| bytes.starts_with(to))
-                        || bytes.len().abs_diff(self.typed.len()) as u32 * COST_DOUBLE > self.budget
-                        || self.typed_letters.bound(bytes) > self.budget
-                    {
-                        return;
-                    }
-                    // Check each opening only when a viable word uses it. The
-                    // sorted run already visits candidates in third-letter order.
-                    if *third_reachable[(third - b'a') as usize].get_or_insert_with(|| {
-                        self.dp
-                            .align(self.typed, &bytes[..3], budget, true)
-                            .is_some()
-                    }) {
-                        self.consider(cand, rank, en_dict);
-                    }
-                });
+            // Swaps and block rules were covered above. Rotations were
+            // scanned too, but can reappear here without an initial penalty.
+            let rotation = rotations(&self.typed[..3])
+                .iter()
+                .any(|r| bytes.starts_with(r));
+            let penalty = if rotation { 0 } else { COST_INITIAL };
+            let limit = budget.min(cost_limit_for_rank(rank, self.max_rank, self.typed.len()));
+            if self.typed_letters.bound(bytes) + penalty <= limit
+                && self
+                    .dp
+                    .align(self.typed, &bytes[..2], budget, true)
+                    .is_some()
+                && self
+                    .dp
+                    .align(self.typed, &bytes[..3], budget, true)
+                    .is_some()
+            {
+                self.consider(cand, rank, en_dict);
             }
-        }
+        });
     }
 }
 
@@ -1400,64 +1403,74 @@ fn position_penalty(i: usize) -> u32 {
     }
 }
 
-/// How many of each letter a word contains.
-fn letter_counts(word: &[u8]) -> [i16; 26] {
-    let mut counts = [0i16; 26];
-    for &c in word {
-        if c.is_ascii_lowercase() {
-            counts[(c - b'a') as usize] += 1;
-        }
-    }
-    counts
-}
-
-/// A normal edit removes at most one excess letter and adds at most one
-/// missing letter. Reordering costs nothing in this lower bound.
-struct LetterBag {
-    counts: [i16; 26],
+/// Bit-parallel longest common subsequence. Bit i is set when including
+/// typed[i] increases the LCS length for this candidate prefix. Subtracting
+/// the shifted row selects the first matching bit in each gap between ones.
+/// Only the typed word has to fit in a machine word.
+struct Subsequence {
+    positions: [u64; 26],
+    len: u32,
     removal_discount: u32,
     insertion_discount: u32,
 }
 
-impl LetterBag {
-    fn new(word: &str) -> Self {
-        let mut bag = Self {
-            counts: letter_counts(word.as_bytes()),
+impl Subsequence {
+    fn from_letters(word: &str) -> Self {
+        const { assert!(crate::types::MAX_WORD_KEYS <= 64 && MAX_LEN <= 64) }
+        let mut positions = [0; 26];
+        for (i, c) in word.bytes().enumerate() {
+            positions[(c - b'a') as usize] |= 1u64 << i;
+        }
+        Self {
+            positions,
+            len: word.len() as u32,
             removal_discount: 0,
             insertion_discount: 0,
-        };
-        // A block edit can change several counts at once (e.g. ph -> f).
-        // Allow its saving for every possible occurrence in the typed word.
-        // Counting overlapping rules too only makes the bound more conservative.
+        }
+    }
+
+    fn new(word: &str) -> Self {
+        let mut bound = Self::from_letters(word);
+        // Count every possible use of a cheap block substitution. Different
+        // rules can overlap, which only makes the lower bound more generous.
         for rule in RULES {
             let occurrences = word.matches(rule.from).count() as u32;
             if occurrences == 0 {
                 continue;
             }
-            let from = letter_counts(rule.from.as_bytes());
-            let to = letter_counts(rule.to.as_bytes());
-            let (removed, added) = Self::difference(from, to);
-            bag.removal_discount += occurrences * (removed * COST_DOUBLE).saturating_sub(rule.cost);
-            bag.insertion_discount += occurrences * (added * COST_DOUBLE).saturating_sub(rule.cost);
+            let common = Self::from_letters(rule.from).common(rule.to.as_bytes());
+            let saving =
+                |len: usize| ((len as u32 - common) * COST_DOUBLE).saturating_sub(rule.cost);
+            bound.removal_discount += occurrences * saving(rule.from.len());
+            bound.insertion_discount += occurrences * saving(rule.to.len());
         }
-        bag
+        bound
     }
 
-    fn difference(from: [i16; 26], to: [i16; 26]) -> (u32, u32) {
-        let mut removed = 0;
-        let mut added = 0;
-        for (a, b) in from.into_iter().zip(to) {
-            removed += (a - b).max(0) as u32;
-            added += (b - a).max(0) as u32;
+    fn common(&self, candidate: &[u8]) -> u32 {
+        let mut row = 0u64;
+        for &c in candidate {
+            let matches = if c.is_ascii_lowercase() {
+                self.positions[(c - b'a') as usize]
+            } else {
+                0
+            };
+            let union = row | matches;
+            row = union & !union.wrapping_sub((row << 1) | 1);
         }
-        (removed, added)
+        row.count_ones()
     }
 
+    // Each ordinary edit, adjacent swap or three-letter rotation leaves
+    // at most one unmatched letter on each side. Concatenating the matches
+    // of any alignment gives a subsequence no longer than the LCS.
     fn bound(&self, candidate: &[u8]) -> u32 {
-        let (removed, added) = Self::difference(self.counts, letter_counts(candidate));
-        let removal = (removed * COST_DOUBLE).saturating_sub(self.removal_discount);
-        let insertion = (added * COST_DOUBLE).saturating_sub(self.insertion_discount);
-        removal.max(insertion)
+        let common = self.common(candidate);
+        let removed = (self.len - common) * COST_DOUBLE;
+        let added = (candidate.len() as u32 - common) * COST_DOUBLE;
+        removed
+            .saturating_sub(self.removal_discount)
+            .max(added.saturating_sub(self.insertion_discount))
     }
 }
 
@@ -3086,6 +3099,11 @@ mod tests {
         let mut check = |typed: &[u8], intended: &[u8]| {
             // This budget admits every cell, even at opposite corners.
             let full = dp.distance(typed, intended, u32::MAX).unwrap();
+            let lower = Subsequence::new(std::str::from_utf8(typed).unwrap()).bound(intended);
+            assert!(
+                lower <= full,
+                "{typed:?} / {intended:?} at {lower} > {full}"
+            );
             for budget in [0, 55, 100, 150, 200, 300, full.saturating_sub(1), full] {
                 assert_eq!(
                     dp.distance(typed, intended, budget),
@@ -3126,7 +3144,17 @@ mod tests {
     }
 
     #[test]
-    fn the_bag_bound_never_overstates_the_distance() {
+    fn subsequence_rejects_reordering_and_handles_the_last_bit() {
+        assert_eq!(Subsequence::new("abcdef").common(b"fedcba"), 1);
+        let word = "a".repeat(63) + "b";
+        let bound = Subsequence::new(&word);
+        assert_eq!(bound.common(word.as_bytes()), 64);
+        assert_eq!(bound.common(b"baab"), 3);
+        assert_eq!(bound.common(b"'b"), 1);
+    }
+
+    #[test]
+    fn the_subsequence_bound_never_overstates_the_distance() {
         // The pre-filter is only sound if it can't reject a candidate the real
         // distance would have accepted, so check it against the matrix itself.
         let mut dp = Dp::default();
@@ -3152,11 +3180,11 @@ mod tests {
             let real = dp
                 .distance(a.as_bytes(), b.as_bytes(), 10 * COST_EDIT)
                 .expect("within budget");
-            let bound = LetterBag::new(a).bound(b.as_bytes());
+            let bound = Subsequence::new(a).bound(b.as_bytes());
             assert!(bound <= real, "{a} -> {b}: bound {bound} > real {real}");
         }
         // And it does reject the obviously unrelated.
-        assert!(LetterBag::new("hello").bound(b"zqxjkvw") > COST_EDIT);
+        assert!(Subsequence::new("hello").bound(b"zqxjkvw") > COST_EDIT);
     }
 
     #[test]
@@ -3172,7 +3200,7 @@ mod tests {
                     "{side} is not typeable"
                 );
             }
-            let bound = LetterBag::new(rule.from).bound(rule.to.as_bytes());
+            let bound = Subsequence::new(rule.from).bound(rule.to.as_bytes());
             assert!(bound <= rule.cost, "{} -> {}", rule.from, rule.to);
         }
         const {

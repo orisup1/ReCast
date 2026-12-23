@@ -32,6 +32,8 @@
 mod filter;
 #[path = "src/dictionary/quotes.rs"]
 mod quotes;
+#[path = "src/dictionary/signature.rs"]
+mod signature;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -40,6 +42,7 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/dictionary/quotes.rs");
     println!("cargo:rerun-if-changed=src/dictionary/filter.rs");
+    println!("cargo:rerun-if-changed=src/dictionary/signature.rs");
     prepare_dictionaries();
     prepare_intent();
     embed_windows_resources();
@@ -137,6 +140,19 @@ fn prepare_dictionaries() {
         let mut entries: Vec<(String, u32)> = best.into_iter().collect();
         entries.sort_unstable();
         let path = out_dir.join(dst);
+        if fold {
+            // Preserve traversal order so equal scores and runners-up are stable.
+            let mut signatures = Vec::new();
+            for (i, (word, rank)) in entries.iter().enumerate() {
+                if *rank <= signature::INDEX_RANK {
+                    signatures
+                        .extend_from_slice(&signature::letters(word.as_bytes()).to_le_bytes());
+                    signatures.extend_from_slice(&u32::try_from(i).unwrap().to_le_bytes());
+                }
+            }
+            std::fs::write(path.with_extension("signatures"), signatures)
+                .expect("write spelling index");
+        }
         let mut words = String::with_capacity(content.len());
         let mut records = Vec::with_capacity(entries.len() * 8);
         for (word, rank) in &entries {
