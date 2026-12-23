@@ -617,3 +617,38 @@ fn late_acknowledgement_cannot_transfer_undo_or_learning() {
     assert!(s.ready.try_recv().is_err());
     assert_eq!(s.text(), "receive ");
 }
+
+#[test]
+fn declaration_protection_survives_bursts_and_expires_at_the_next_word() {
+    if !isolated() {
+        return;
+    }
+    for input in [
+        "let recieve ",
+        "let mut akuo ",
+        "const  keyboad ",
+        "fn recieve ",
+    ] {
+        let s = Session::new();
+        s.type_while_checking(input);
+        s.checks_ready();
+        assert_eq!(s.text(), input);
+        s.backspace();
+        s.type_text(" ");
+        assert_eq!(s.text(), input);
+        assert!(s.ready.try_recv().is_err());
+        assert!(s.engine.lock().pending_learning.is_none());
+        assert_eq!(Simulated::current_layout(), Some(Language::English));
+        s.type_text("recieve ");
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), format!("{input}receive "));
+    }
+    let s = Session::new();
+    s.type_text("let ");
+    s.engine.mouse_click();
+    s.type_text("akuo ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "let שלום ");
+}

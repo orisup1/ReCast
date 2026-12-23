@@ -199,6 +199,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn declaration_and_prose_distinguish_the_same_physical_input() {
+        for word in ["akuo", "recieve", "keyboad"] {
+            let (text, reason, _) = preview(word, Language::English, Some("let mut")).unwrap();
+            assert_eq!(text, word);
+            assert_eq!(reason, "Possible declaration");
+        }
+        assert_eq!(
+            preview("recieve", Language::English, Some("I didn't"))
+                .unwrap()
+                .0,
+            "receive"
+        );
+        assert_eq!(
+            preview("akuo", Language::English, Some("let\n")).unwrap().0,
+            "שלום"
+        );
+    }
+
+    #[test]
     fn conversation_resolves_close_spellings_only_in_matching_context() {
         for (layout, context, typo, expected) in [
             (Language::English, "please send me the", "lnik", "link"),

@@ -298,6 +298,10 @@ pub struct AppState<P: Platform> {
     /// Ordered completion and spelling taps, including those received during an edit.
     pub(super) suggestion_requests: VecDeque<bool>,
     pub(super) suggestion_worker: bool,
+    /// Capture this before the asynchronous phrase model can fall behind.
+    pub(super) expects_identifier: bool,
+    /// Backspace can reopen the just-finished binding.
+    pub(super) last_identifier: bool,
     pub(super) word_checks: VecDeque<super::correction_pipeline::WordCheck<P>>,
     pub(super) word_check_worker: bool,
     /// Non-Shift presses, Shift chords, and deliberate taps; typing Shift adds no text event.
@@ -364,6 +368,8 @@ impl<P: Platform> AppState<P> {
             cycle: None,
             suggestion_requests: VecDeque::new(),
             suggestion_worker: false,
+            expects_identifier: false,
+            last_identifier: false,
             word_checks: VecDeque::new(),
             word_check_worker: false,
             press_revision: 0,
@@ -543,6 +549,8 @@ impl<P: Platform> AppState<P> {
         self.keys.clear();
         self.buffered_keys.clear();
         self.word_checks.clear();
+        self.expects_identifier = false;
+        self.last_identifier = false;
         self.forget_gestures();
         self.pending_learning = None;
         self.retype = None;

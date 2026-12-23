@@ -77,3 +77,16 @@ The extra query after automatic delivery may extend native input deferral.
 Desktop timing remains unverified. An editor that reuses a focus identity for
 a second document with identical surrounding text is still indistinguishable
 unless the backend supplies a document identity or an intervening input event.
+
+## Declaration boundaries
+
+An English declaration keyword and its next token now abstain before any
+automatic spelling, abbreviation or layout action. The listener uses two
+flags for the next token and a binding reopened with Backspace. It need not
+wait for earlier asynchronous checks, retain another copy of the name or
+learn that name as prose. Explicit actions remain available. The offline
+preview uses the same keyword list with the supplied preceding text.
+
+This intentionally trades some recall in ordinary English after words such
+as “let” for fewer destructive changes. It is a lexical heuristic. It cannot
+recognize every use of an identifier, pasted context or arbitrary code.

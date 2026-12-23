@@ -2186,6 +2186,15 @@ pub fn check_and_correct<K: Copy>(
     )
 }
 
+/// A declaration is observable before its assignment operator arrives.
+/// Abstain for one token, including names that resemble wrong-layout prose.
+pub(crate) fn declaration_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "let" | "mut" | "const" | "var" | "fn" | "def" | "struct" | "enum"
+    )
+}
+
 /// The live engine supplies phrase evidence from the same uninterrupted field.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_and_correct_in_context<K: Copy>(
@@ -2209,6 +2218,23 @@ pub(crate) fn check_and_correct_in_context<K: Copy>(
             })
             .collect()
     });
+    if current == Some(Language::English)
+        && (visible.as_deref().is_some_and(declaration_keyword)
+            || context
+                .and_then(|c| c.previous_word())
+                .is_some_and(declaration_keyword))
+    {
+        return Outcome {
+            reason: "Possible declaration",
+            details:
+                "Preserved a declaration keyword or the next token because it may be an identifier."
+                    .into(),
+            fix: None,
+            lang: None,
+            rule: None,
+            abstain: None,
+        };
+    }
     let (start, end) = visible
         .as_deref()
         .map(|text| frame_bounds_for_layout(text, current.unwrap()))

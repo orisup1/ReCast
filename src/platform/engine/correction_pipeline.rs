@@ -67,6 +67,33 @@ impl<P: Platform> AppState<P> {
     }
 
     fn enqueue_word_check(&mut self, check: WordCheck<P>) {
+        // Capture and replay share this guard. A worker may still be
+        // checking an earlier word, or layout-only mode may have no phrases.
+        // Keep only one bit. Neither the name nor its spelling trains a pair.
+        let english = check.layout == Some(Language::English);
+        let mut bytes = [0u8; 6];
+        let keyword = english
+            && (2..=bytes.len()).contains(&check.keys.len())
+            && check.keys.iter().zip(&mut bytes).all(|(key, out)| {
+                let Some(ch) =
+                    P::english_char(key.key, key.shift).filter(char::is_ascii_alphabetic)
+                else {
+                    return false;
+                };
+                *out = ch.to_ascii_lowercase() as u8;
+                true
+            })
+            && crate::dictionary::declaration_keyword(
+                std::str::from_utf8(&bytes[..check.keys.len()]).unwrap(),
+            );
+        let binding = std::mem::replace(&mut self.expects_identifier, keyword);
+        self.last_identifier = english && binding;
+        if keyword || self.last_identifier {
+            self.retype = None;
+            self.history.clear();
+            self.phrase.clear();
+            return;
+        }
         if self.word_checks.len() >= MAX_UNDO_SUFFIX {
             self.word_checks.pop_front();
         }

@@ -553,6 +553,7 @@ impl<P: Platform> Engine<P> {
                         .rposition(|typed| P::is_terminator(typed.key))
                         .map_or(0, |index| index + 1);
                     st.keys.replace_with(tail.drain(start..));
+                    st.expects_identifier = std::mem::take(&mut st.last_identifier);
                     // Removing the separator can be the entire deletion when
                     // the repair consists of adding missing final letters.
                     if let Some(retype) = &mut st.retype {
