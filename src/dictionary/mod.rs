@@ -4,7 +4,7 @@
 //! embedded in the binary in the *prepared* form `build.rs` writes: folded,
 //! deduplicated and **sorted**. Sorted is the whole point —
 //! it means a lookup is a binary search straight over the embedded bytes,
-//! narrowed by small build-time indexes of one- and two-letter prefixes
+//! narrowed by small build-time indexes of up to three letters
 //! ([`Dict`] / [`Freq`]), so the program never allocates a hash table, never
 //! parses anything at startup, and the ~11 MB of word data stays as read-only
 //! pages of the executable that the OS can drop under memory pressure rather
@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 mod blob;
 #[cfg(test)]
 pub(crate) mod calibration;
+mod filter;
 pub(crate) mod quotes;
 pub use blob::{en_dict, en_freq, he_dict, he_freq, Dict, Freq};
 

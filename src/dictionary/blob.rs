@@ -3,6 +3,7 @@
 #[derive(Clone, Copy)]
 pub struct Dict {
     pub(super) blob: &'static str,
+    filter: &'static [[u8; 8]],
     index: PrefixIndex,
 }
 
@@ -14,7 +15,7 @@ pub struct Freq {
     index: PrefixIndex,
 }
 
-/// Small build-time indexes narrow searches to at most two opening letters.
+/// Small build-time indexes narrow searches to at most three opening letters.
 /// Characters outside the indexed alphabet fall back to a wider search.
 /// Test dictionaries can use the original full search without an index.
 #[derive(Clone, Copy)]
@@ -43,7 +44,14 @@ impl PrefixIndex {
             return 0..blob_len;
         };
         let column = chars.next().and_then(letter_index).map_or(0, |i| i + 1);
-        let offset = (row * (self.letters + 1) + column) * 8;
+        let pairs = self.letters * (self.letters + 1);
+        let mut slot = row * (self.letters + 1) + column;
+        if column != 0 && self.ranges.len() > pairs * 8 {
+            if let Some(third) = chars.next().and_then(letter_index) {
+                slot = pairs + (row * self.letters + column - 1) * self.letters + third;
+            }
+        }
+        let offset = slot * 8;
         let start = u32::from_le_bytes(self.ranges[offset..offset + 4].try_into().unwrap());
         let end = u32::from_le_bytes(self.ranges[offset + 4..offset + 8].try_into().unwrap());
         start as usize..end as usize
@@ -54,6 +62,7 @@ impl Dict {
     pub const fn new(blob: &'static str) -> Self {
         Self {
             blob,
+            filter: &[],
             index: PrefixIndex::NONE,
         }
     }
@@ -61,6 +70,12 @@ impl Dict {
     pub fn contains(self, word: &str) -> bool {
         let word = super::quotes::canonical(word);
         let word = word.as_ref();
+        if !self.filter.is_empty() {
+            let (block, mask) = super::filter::probe(word, self.filter.len());
+            if u64::from_le_bytes(self.filter[block]) & mask != mask {
+                return false;
+            }
+        }
         let range = self.index.range(word, self.blob.len());
         lookup(&self.blob.as_bytes()[range], word.as_bytes()).is_some()
     }
@@ -207,6 +222,9 @@ fn lower_bound(blob: &[u8], needle: &[u8]) -> usize {
 pub const fn en_dict() -> Dict {
     Dict {
         blob: include_str!(concat!(env!("OUT_DIR"), "/en_dict.blob")),
+        filter: include_bytes!(concat!(env!("OUT_DIR"), "/en_dict.filter"))
+            .as_chunks::<8>()
+            .0,
         index: PrefixIndex {
             ranges: include_bytes!(concat!(env!("OUT_DIR"), "/en_dict.prefix")),
             first: 'a',
@@ -218,6 +236,9 @@ pub const fn en_dict() -> Dict {
 pub const fn he_dict() -> Dict {
     Dict {
         blob: include_str!(concat!(env!("OUT_DIR"), "/he_dict.blob")),
+        filter: include_bytes!(concat!(env!("OUT_DIR"), "/he_dict.filter"))
+            .as_chunks::<8>()
+            .0,
         index: PrefixIndex {
             ranges: include_bytes!(concat!(env!("OUT_DIR"), "/he_dict.prefix")),
             first: 'א',

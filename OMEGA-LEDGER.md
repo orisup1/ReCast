@@ -27,3 +27,18 @@ increase the consequences of stale state. Keep those limits. The existing local
 model already has bounded phrase history, opt-in learning and undo suppression.
 Preserve the ranking gates and the distinction between proposals and verified
 edits. No native desktop or long-term user study is implied by simulator results.
+
+## Dictionary misses
+
+The original newline search scans both sides of each binary-search midpoint,
+including for the hundreds of absent variants in a Hebrew spelling check.
+Build a blocked Bloom filter and a third-letter range table for each large
+dictionary. A hit still requires exact membership. These add 904,016 and
+298,072 bytes of read-only data respectively, with no runtime construction.
+Every embedded entry passed lookup. The calibration report matched the
+baseline apart from test timing.
+
+Three-run medians using the same release benchmarks gave 366 to 83 ns per warm
+pair, 596 to 317 ns per mixed pair and 177 to 67 µs p95 contextual Hebrew
+spelling. The benchmark includes both dictionaries even for single-script
+queries. English spelling still took about 1.25 ms p95.

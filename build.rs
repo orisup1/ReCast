@@ -13,7 +13,7 @@
 //   *_dict.blob   one word per line
 //   *_freq.blob   concatenated UTF-8 words
 //   *_freq.ranks  little-endian u32 pairs (exclusive byte end, source rank)
-//   *.prefix      little-endian u32 ranges for one- and two-letter prefixes,
+//   *.prefix      little-endian u32 ranges for up to three opening letters,
 //                 in dictionary bytes or frequency records respectively
 //
 // ── Windows resources ───────────────────────────────────────────────────────
@@ -28,6 +28,8 @@
 // cross-compiling with the GNU (mingw-w64) toolchain we point it at the
 // prefixed windres/ar.
 
+#[path = "src/dictionary/filter.rs"]
+mod filter;
 #[path = "src/dictionary/quotes.rs"]
 mod quotes;
 
@@ -37,6 +39,7 @@ use std::path::PathBuf;
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/dictionary/quotes.rs");
+    println!("cargo:rerun-if-changed=src/dictionary/filter.rs");
     prepare_dictionaries();
     prepare_intent();
     embed_windows_resources();
@@ -81,6 +84,14 @@ fn prepare_dictionaries() {
         let blob = words.join("\n");
         write(&path, &blob);
         if src != "en_tech.txt" {
+            // Eight bits per word. Only the two large dictionaries use this.
+            let mut blocks = vec![0u64; words.len().div_ceil(8)];
+            for word in &words {
+                let (index, mask) = filter::probe(word, blocks.len());
+                blocks[index] |= mask;
+            }
+            let bytes: Vec<_> = blocks.into_iter().flat_map(u64::to_le_bytes).collect();
+            std::fs::write(path.with_extension("filter"), bytes).expect("write dictionary filter");
             let mut offset = 0;
             write_prefix_index(
                 &path,
@@ -248,6 +259,7 @@ fn write(path: &PathBuf, content: &str) {
 
 /// Index the supported alphabets without changing the sorted text or folding.
 /// Each row contains the whole first-letter run, then its second-letter runs.
+/// Dictionary blobs append a dense table of three-letter runs.
 fn write_prefix_index<'a>(
     path: &std::path::Path,
     source: &str,
@@ -264,22 +276,30 @@ fn write_prefix_index<'a>(
             .map(|index| index as usize)
             .filter(|&index| index < letters)
     };
-    let mut ranges = vec![(0u32, 0u32); letters * (letters + 1)];
+    let triples = source.ends_with("_dict.txt");
+    let pairs = letters * (letters + 1);
+    let mut ranges = vec![(0u32, 0u32); pairs + if triples { letters.pow(3) } else { 0 }];
     for (word, start, end) in entries {
         let mut chars = word.chars();
         if let Some(row) = chars.next().and_then(letter_index) {
             let start = u32::try_from(start).expect("prefix start exceeds u32");
             let end = u32::try_from(end).expect("prefix end exceeds u32");
             let mut extend = |slot: usize| {
-                let range = &mut ranges[row * (letters + 1) + slot];
+                let range = &mut ranges[slot];
                 if range.1 == 0 {
                     range.0 = start;
                 }
                 range.1 = end;
             };
-            extend(0);
+            let base = row * (letters + 1);
+            extend(base);
             if let Some(column) = chars.next().and_then(letter_index) {
-                extend(column + 1);
+                extend(base + column + 1);
+                if triples {
+                    if let Some(third) = chars.next().and_then(letter_index) {
+                        extend(pairs + (row * letters + column) * letters + third);
+                    }
+                }
             }
         }
     }
