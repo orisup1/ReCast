@@ -551,6 +551,12 @@ fn search_two_edits(
             if len < TWO_EDIT_MIN_LEN || len > stem_limit || len.abs_diff(typed.len()) > 2 {
                 return;
             }
+            // The dictionaries also contain quoted and pointed entries.
+            // This channel only aligns plain letters. In particular, keyboard
+            // geometry cannot be indexed by a punctuation or combining mark.
+            if !candidate.chars().all(|ch| ('א'..='ת').contains(&ch)) {
+                return;
+            }
             intended.clear();
             intended.extend(candidate.chars());
             if let Some(cost) = two_edit_cost(&typed, &intended) {
@@ -765,6 +771,18 @@ fn valid_finals(word: &[(char, String)]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_edit_stems_skip_decorated_dictionary_entries() {
+        let words = ["אג'נדה", "אג-נדה", "אגַנדה"];
+        let dict = Dict::of(&words);
+        let freq = Freq::of(&words.map(|word| (word, 1)));
+        for explicit in [true, false] {
+            search_two_edits("אגגנדה", dict, freq, 20_000, explicit, |word, _| {
+                panic!("plain spelling proposed a decorated form {word}");
+            });
+        }
+    }
 
     #[test]
     fn explicit_spelling_reaches_long_words_without_relaxing_automatic_limits() {
