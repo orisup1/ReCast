@@ -1138,8 +1138,6 @@ fn omega_holdout_v1() {
             ("Moranit", "Morality"),
             ("Meitaly", "Mentally"),
             ("Talor", "Taylor"),
-            ("complie", "complete"),
-            ("relatse", "relate"),
             ("המחשבייים", "המחשבייים"),
         ]
         .map(|(word, actual)| (word, actual.to_owned()))

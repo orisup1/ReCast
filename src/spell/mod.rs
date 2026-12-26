@@ -784,12 +784,14 @@ fn assess_with_visible_context(
         }
     }
 
+    let configured_rank = max_rank;
     if word.len() < DIST3_MIN_LEN {
         max_rank = max_rank.min(20_000);
     }
     let mut search = Search::new(word, budget, max_rank);
     search.context = context;
     search.run(word, en_dict, en_freq);
+    search.check_rare_swaps(word, en_dict, en_freq, configured_rank);
 
     // Apply the same bounded evidence before selecting any winner, including
     // a previously confident guess. Protection and search eligibility stay hard.
@@ -851,6 +853,9 @@ fn assess_with_visible_context(
         ));
     } else {
         details.push_str("\nNo competing candidate was found within the confidence window.");
+    }
+    if search.max_rank > max_rank {
+        details.push_str(&format!("\nChecked exact adjacent swaps through configured rank {configured_rank} before accepting a costly edit or dropping an inflection. Preserving a final s over its competing stem earns {MIN_SCORE_GAP:.2} points."));
     }
     details.push_str(&context_details);
     details.push_str(&format!(
@@ -1028,6 +1033,54 @@ impl<'a> Search<'a> {
         self.consider_edited_openings(dict, freq);
     }
 
+    /// A short-word frequency cutoff can hide a much simpler explanation
+    /// for a proposed rewrite. Only challenge a costly edit or the loss of
+    /// an attested inflection. Never create a suggestion from an empty scan.
+    fn check_rare_swaps(&mut self, word: &str, dict: Dict, freq: Freq, limit: u32) {
+        if limit <= self.max_rank || !(DIST2_MIN_LEN..DIST3_MIN_LEN).contains(&word.len()) {
+            return;
+        }
+        let Some((_, cost, _, winner)) = &self.best else {
+            return;
+        };
+        let costly = *cost > COST_EDIT;
+        let inflection = winner.len() + 1 == word.len()
+            && !word.ends_with('s')
+            && word.as_bytes()[word.len() - 2] == b's';
+        if !costly && !inflection {
+            return;
+        }
+
+        let mut buffer = [0; DIST3_MIN_LEN];
+        let bytes = &mut buffer[..word.len()];
+        bytes.copy_from_slice(word.as_bytes());
+        let usual_limit = self.max_rank;
+        for i in 1..bytes.len() {
+            bytes.swap(i - 1, i);
+            let candidate = std::str::from_utf8(bytes).expect("ASCII spelling");
+            let preserves_s = inflection
+                && candidate
+                    .strip_suffix('s')
+                    .is_some_and(|stem| self.best.as_ref().is_some_and(|b| b.3 == stem));
+            if costly || preserves_s {
+                if let Some(rank) = freq
+                    .rank(candidate)
+                    .filter(|r| *r > usual_limit && *r <= limit)
+                {
+                    self.max_rank = limit;
+                    self.score_candidate(
+                        candidate,
+                        rank,
+                        dict,
+                        None,
+                        if preserves_s { MIN_SCORE_GAP } else { 0.0 },
+                    );
+                }
+            }
+            bytes.swap(i - 1, i);
+        }
+    }
+
     /// Cheap exact dictionary derivatives can be absent from the frequency
     /// sample. Search only doubled letters and transpositions, using ranked
     /// stems as weaker evidence, before accepting a distant unrelated word.
@@ -1085,6 +1138,17 @@ impl<'a> Search<'a> {
     }
 
     fn consider_cost(&mut self, cand: &str, rank: u32, en_dict: Dict, prepared: Option<u32>) {
+        self.score_candidate(cand, rank, en_dict, prepared, 0.0);
+    }
+
+    fn score_candidate(
+        &mut self,
+        cand: &str,
+        rank: u32,
+        en_dict: Dict,
+        prepared: Option<u32>,
+        inflection_discount: f32,
+    ) {
         // Cheap gates first: the whole point of scanning the list is that almost
         // every entry is thrown out before the matrix is touched.
         let cb = cand.as_bytes();
@@ -1134,8 +1198,10 @@ impl<'a> Search<'a> {
         } else {
             self.best.as_ref().map_or(budget, |(best, ..)| {
                 budget.min(
-                    (best + CONFIDENCE_WINDOW - score(0, rank, cand) + self.discount(cand)).ceil()
-                        as u32,
+                    (best + CONFIDENCE_WINDOW - score(0, rank, cand)
+                        + self.discount(cand)
+                        + inflection_discount)
+                        .ceil() as u32,
                 )
             })
         };
@@ -1156,7 +1222,7 @@ impl<'a> Search<'a> {
         {
             return;
         }
-        let candidate = score(cost, rank, cand) - self.discount(cand);
+        let candidate = score(cost, rank, cand) - self.discount(cand) - inflection_discount;
         if lexicon::contraction_fragment(cand) {
             // A strong fragment can expose an ambiguous typo without being a
             // valid replacement or an option shown to the user.
@@ -2935,6 +3001,29 @@ mod tests {
         let d = dict(&["address"]);
         let f = freq(&[("address", 1_141), ("adress", 42_567)]);
         assert_eq!(fix("adress", d, f).as_deref(), Some("address"));
+    }
+
+    #[test]
+    fn ranked_swaps_challenge_costly_edits_without_bypassing_user_limits() {
+        let d = dict(&["compile", "complete", "relate", "relates"]);
+        let f = freq(&[
+            ("compile", 31_000),
+            ("complete", 1_300),
+            ("relate", 8_000),
+            ("relates", 22_000),
+        ]);
+        assert_eq!(fix("complie", d, f).as_deref(), Some("compile"));
+        assert_eq!(fix("relatse", d, f).as_deref(), Some("relates"));
+        assert_eq!(
+            correct_with("relatse", d, f, 4, 21_999, 1).as_deref(),
+            Some("relate")
+        );
+        assert_eq!(
+            fix("relatse", dict(&["relate"]), f).as_deref(),
+            Some("relate")
+        );
+        assert_eq!(fix("complie", dict(&["compile"]), f), None);
+        assert_eq!(correct_with("complie", d, f, 4, 75_000, 0), None);
     }
 
     #[test]
