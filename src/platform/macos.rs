@@ -24,6 +24,9 @@ impl Platform for Mac {
     fn show_preview(engine: Arc<Engine<Self>>, generation: u64, choices: engine::Preview) {
         candidate_strip::show(engine, generation, choices);
     }
+    fn show_correction(focus: Focus, start: isize, text: &str) {
+        correction_tint::show(focus, start, text);
+    }
     fn hide_preview() {
         candidate_strip::hide();
     }
@@ -234,6 +237,7 @@ impl Platform for Mac {
         }
     }
     fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<Key>> {
+        correction_tint::begin_edit();
         inject(engine, plan, generation)
     }
 }
@@ -766,6 +770,7 @@ unsafe fn replay_deferred(
                     KCG_EVENT_LEFT_MOUSE_UP | KCG_EVENT_RIGHT_MOUSE_UP | KCG_EVENT_OTHER_MOUSE_UP
                 )
             {
+                correction_tint::hide();
                 ctx.mouse_click();
             }
             capture_event(ctx, event.kind, event.event);
@@ -953,6 +958,9 @@ unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEve
             let flags = CGEventGetFlags(cg_event);
             let code = CGEventGetIntegerValueField(cg_event, KCG_KEYBOARD_EVENT_KEYCODE) as u16;
             let key = key_from_code(code);
+            if Mac::is_reset(key) || matches!(key, Key::Backspace | Key::Return) {
+                correction_tint::hide();
+            }
             if !sync_key_flags(ctx, key, flags) {
                 return;
             }
@@ -977,6 +985,7 @@ unsafe fn capture_event(ctx: &Arc<Engine<Mac>>, event_type: u32, cg_event: CGEve
         | KCG_EVENT_LEFT_MOUSE_DRAGGED
         | KCG_EVENT_RIGHT_MOUSE_DRAGGED
         | KCG_EVENT_OTHER_MOUSE_DRAGGED => {
+            correction_tint::hide();
             ctx.mouse_click();
         }
         _ => {}
@@ -1091,6 +1100,7 @@ pub fn start(en: Dict, he: Dict, control: Arc<AppControl>, with_gui: bool) {
     crate::personal::flush_on_stop();
     crate::platform::tray::run(control);
     candidate_strip::shutdown();
+    correction_tint::hide();
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1480,7 +1490,7 @@ fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Inje
             &edit.replacement,
             generation,
         )
-        .map(|()| edit.buffered)
+        .map(|start| (edit.buffered, Some(start)))
     } else {
         replace_expected_suffix(engine, &focus, app.as_deref(), capture, generation, &stage)
     };
@@ -1489,7 +1499,45 @@ fn inject(engine: &Engine<Mac>, plan: Plan<Mac>, generation: u64) -> Option<Inje
     } else {
         stage.get()
     };
-    result.map(Injection::Verified)
+    result.map(|(keys, start)| Injection::Verified(keys, start))
+}
+
+fn bounds_for_range(
+    focus: &Focus,
+    insertion: core_foundation_sys::base::CFRange,
+) -> Option<cocoa::foundation::NSRect> {
+    use cocoa::foundation::{NSPoint, NSRect, NSSize};
+    use core_foundation::{base::TCFType, string::CFString};
+    unsafe {
+        let range = AXValueCreate(
+            4,
+            (&insertion as *const core_foundation_sys::base::CFRange).cast(),
+        );
+        if range.is_null() {
+            return None;
+        }
+        let name = CFString::new("AXBoundsForRange");
+        let mut value = std::ptr::null();
+        let result = AXUIElementCopyParameterizedAttributeValue(
+            focus.0,
+            name.as_concrete_TypeRef().cast(),
+            range,
+            &mut value,
+        );
+        CFRelease(range);
+        if result != 0 || value.is_null() {
+            return None;
+        }
+        let mut rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
+        let valid = AXValueGetValue(value, 3, (&mut rect as *mut NSRect).cast()) != 0;
+        CFRelease(value);
+        (valid
+            && rect.origin.x.is_finite()
+            && rect.origin.y.is_finite()
+            && rect.size.height > 0.
+            && rect.size.height < 200.)
+            .then_some(rect)
+    }
 }
 
 /// An owned accessibility element; identity is compared with CFEqual, never by
@@ -2577,5 +2625,6 @@ mod setup_tests {
 }
 
 mod candidate_strip;
+mod correction_tint;
 mod spotlight;
 use spotlight::{replace_expected_suffix, replace_spotlight_query, selected_range};

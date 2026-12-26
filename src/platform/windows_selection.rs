@@ -176,7 +176,7 @@ pub(super) fn replace_expected_suffix(
     replacement: &str,
     valid: impl Fn() -> bool,
     start_edit: impl FnOnce(),
-) -> Option<()> {
+) -> Option<isize> {
     let units: Vec<u16> = expected.encode_utf16().collect();
     let replacement_wide: Vec<u16> = replacement.encode_utf16().chain(Some(0)).collect();
     if units.is_empty()
@@ -226,6 +226,7 @@ pub(super) fn replace_expected_suffix(
     } else {
         0
     };
+    let word_start = begin as isize;
     let begin = begin + skip;
     // Prepare both comparisons before exposing a selection. Keep ANSI and
     // multiline controls on the general reader due to newline/size conversion.
@@ -283,16 +284,16 @@ pub(super) fn replace_expected_suffix(
         && matches_edit_text(focus, &expected_text, &mut scratch)
         && selection_offsets(focus)? == (new_caret as u32, new_caret as u32)
         && valid())
-    .then_some(())
+    .then_some(word_start)
 }
 
-pub(super) fn selection(focus: usize) -> Option<Selection> {
+fn text_pattern(focus: usize) -> Option<(Apartment, IUIAutomationTextPattern)> {
     if Windows::focus() != Some(focus) || !writable(focus) {
         return None;
     }
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok().ok()?;
-        let _apartment = Apartment;
+        let apartment = Apartment;
         let automation: IUIAutomation2 =
             CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
         automation.SetConnectionTimeout(100).ok()?;
@@ -305,6 +306,13 @@ pub(super) fn selection(focus: usize) -> Option<Selection> {
         }
         let pattern: IUIAutomationTextPattern =
             element.GetCurrentPatternAs(UIA_TextPatternId).ok()?;
+        Some((apartment, pattern))
+    }
+}
+
+pub(super) fn selection(focus: usize) -> Option<Selection> {
+    let (_apartment, pattern) = text_pattern(focus)?;
+    unsafe {
         let (start, end) = range(focus)?;
         let selections = pattern.GetSelection().ok()?;
         if selections.Length().ok()? != 1 {
@@ -384,6 +392,57 @@ fn replace_verified(
     message(focus, EM_SETSEL as u32, expected.start as usize, end)?;
     let after = selection(focus)?;
     (after.start == expected.start && after.text == text).then_some(after)
+}
+
+/// A UIA character can span multiple UTF-16 units. Check the resolved text
+/// before trusting the rectangle, including for bidi and rich text editors.
+pub(super) fn word_bounds(focus: usize, start: i32, word: &str) -> Option<[f64; 4]> {
+    use windows::Win32::System::Ole::*;
+    use windows::Win32::UI::Accessibility::{
+        TextPatternRangeEndpoint_End as END, TextPatternRangeEndpoint_Start as START,
+        TextUnit_Character as CHARACTER,
+    };
+    let (_apartment, pattern) = text_pattern(focus)?;
+    unsafe {
+        let range = pattern.DocumentRange().ok()?;
+        let length = word.chars().count() as i32;
+        if range.MoveEndpointByUnit(START, CHARACTER, start).ok()? != start {
+            return None;
+        }
+        range.MoveEndpointByRange(END, &range, START).ok()?;
+        if range.MoveEndpointByUnit(END, CHARACTER, length).ok()? != length
+            || range
+                .GetText(word.encode_utf16().count() as i32 + 1)
+                .ok()?
+                .iter()
+                .copied()
+                .ne(word.encode_utf16())
+        {
+            return None;
+        }
+        let array = range.GetBoundingRectangles().ok()?;
+        if array.is_null() {
+            return None;
+        }
+        let read = || {
+            // One rectangle only. Never tint the gap between wrapped lines.
+            if SafeArrayGetDim(array) != 1
+                || SafeArrayGetElemsize(array) != 8
+                || SafeArrayGetLBound(array, 1).ok()? != 0
+                || SafeArrayGetUBound(array, 1).ok()? != 3
+            {
+                return None;
+            }
+            let mut rect = [0f64; 4];
+            for (i, value) in rect.iter_mut().enumerate() {
+                SafeArrayGetElement(array, &(i as i32), (value as *mut f64).cast()).ok()?;
+            }
+            Some(rect)
+        };
+        let result = read();
+        let _ = SafeArrayDestroy(array);
+        result
+    }
 }
 
 #[cfg(test)]
@@ -588,7 +647,8 @@ mod tests {
             set_text(&format!("left {before} right"));
             let caret = 5 + before.encode_utf16().count();
             message(focus, EM_SETSEL as u32, caret, caret as isize).unwrap();
-            replace_expected_suffix(focus, before, after, || true, || {}).unwrap();
+            let start = replace_expected_suffix(focus, before, after, || true, || {}).unwrap();
+            assert_eq!(start, 5, "feedback starts before the shared prefix");
             assert_eq!(
                 String::from_utf16(&edit_text(focus).unwrap()).unwrap(),
                 format!("left {after} right")

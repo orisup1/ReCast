@@ -12,6 +12,22 @@
 
 pub mod engine;
 
+/// Retain internal apostrophes and split corrections, omit framing punctuation.
+/// Each desktop counts the prefix in its own accessibility offset units.
+fn correction_word(text: &str) -> Option<(&str, &str)> {
+    let first = text.find(char::is_alphanumeric)?;
+    let word = text[first..].trim_end_matches(|c: char| !c.is_alphanumeric());
+    Some((&text[..first], word))
+}
+
+#[test]
+fn feedback_excludes_wrappers_in_both_directions() {
+    assert_eq!(correction_word("🙂[שלום]!"), Some(("🙂[", "שלום")));
+    assert_eq!(correction_word("“don't,”"), Some(("“", "don't")));
+    assert_eq!(correction_word("could not"), Some(("", "could not")));
+    assert_eq!(correction_word("?!"), None);
+}
+
 /// Keep the whole captured word for verification and undo. Only delivery can
 /// skip retyping a shared prefix. Return a slice so adapters can count either
 /// physical keys (scalars) or native selection offsets (UTF-16 units).

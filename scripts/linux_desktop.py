@@ -5,6 +5,7 @@ Requires PyGObject and the Atspi 2.0 introspection package. Text reads are bound
 to an explicit selection or the expected captured suffix; focus snapshots contain
 application/focus metadata only.
 """
+from collections import namedtuple
 import json
 import os
 import secrets
@@ -13,6 +14,7 @@ import time
 
 MAX_TEXT = 65536
 MAX_REQUEST = 524288
+TintAnchor = namedtuple("TintAnchor", "node start end expires")
 
 
 def replacement_target(snapshot, target):
@@ -138,7 +140,7 @@ def suffix_change(expected, replacement):
     return left, added, split, split + len(removed)
 
 
-def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
+def replace_suffix(target, expected, replacement, valid, begin=lambda start: None):
     """Replace only captured text immediately before an unselected caret.
 
     Pure insertions and deletions take one operation. For substitutions, insert
@@ -194,7 +196,7 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda: None):
         return inserted_range_matches(target, start, added, expected[offset:], count, valid,
                                       prefix=expected[:offset], allow_typing=allow_typing)
 
-    begin()
+    begin(start)
     if inserted:
         if not target.insert(position, added):
             return False
@@ -242,6 +244,80 @@ def children_before(parent, deadline, limit=None):
             yield child
 
 
+def tint_rect(rect, length):
+    """AT-SPI can return an empty caret, the field, or invalid coordinates."""
+    if (rect is None or not 2 <= rect.height <= 200
+            or not 2 <= rect.width <= min(2400, length * rect.height * 1.5)
+            or max(abs(rect.x), abs(rect.y)) > 100000):
+        return None
+    return rect.x - 2, rect.y, rect.width + 4, rect.height
+
+
+def tint_opacity(seconds):
+    return 0.24 * max(0, min(seconds / .078, 1, (.650 - seconds) / .364))
+
+
+def gtk_tint(gi, wayland):
+    """Optional GTK 3 overlay. A regular Wayland toplevel cannot be positioned."""
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('Gdk', '3.0')
+    if wayland:
+        gi.require_version('GtkLayerShell', '0.1')
+        from gi.repository import GtkLayerShell as layer
+    from gi.repository import Gtk, Gdk
+    if not Gtk.init_check(None)[0] or (wayland and not layer.is_supported()):
+        return None
+    display = Gdk.Display.get_default()
+    screen = Gdk.Screen.get_default()
+    visual = screen.get_rgba_visual()
+    if visual is None or not screen.is_composited():
+        return None
+    css = Gtk.CssProvider()
+    css.load_from_data(b'window {background: #45c6a4; border-radius: 4px; border: none; box-shadow: none;}')
+
+    def show(x, y, width, height):
+        monitor = display.get_monitor_at_point(x, y)
+        if not monitor:
+            return None
+        frame = monitor.get_geometry()
+        if not (frame.x <= x and frame.y <= y and x + width <= frame.x + frame.width
+                and y + height <= frame.y + frame.height):
+            return None
+        window = Gtk.Window(type=Gtk.WindowType.TOPLEVEL if wayland else Gtk.WindowType.POPUP)
+        window.set_visual(visual)
+        window.set_accept_focus(False)
+        window.set_focus_on_map(False)
+        window.set_decorated(False)
+        window.set_resizable(False)
+        window.set_default_size(width, height)
+        window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        if wayland:
+            layer.init_for_window(window)
+            layer.set_monitor(window, monitor)
+            layer.set_layer(window, layer.Layer.OVERLAY)
+            layer.set_exclusive_zone(window, -1)
+            layer.set_keyboard_mode(window, layer.KeyboardMode.NONE)
+            for edge, margin in [(layer.Edge.TOP, y - frame.y), (layer.Edge.LEFT, x - frame.x)]:
+                layer.set_anchor(window, edge, True)
+                layer.set_margin(window, edge, margin)
+        else:
+            window.move(x, y)
+        window.set_opacity(0)
+        window.realize()
+        window.get_window().set_pass_through(True)
+        started = time.monotonic()
+
+        def tick(widget, _clock):
+            elapsed = time.monotonic() - started
+            widget.set_opacity(tint_opacity(elapsed))
+            return elapsed < .650
+
+        window.add_tick_callback(tick)
+        window.show()
+        return window
+    return show
+
+
 def main():
     import gi
     gi.require_version('Atspi', '2.0')
@@ -254,8 +330,27 @@ def main():
     session = secrets.token_hex(16)
     deadline = 0.0
 
+    wayland = os.environ.get('XDG_SESSION_TYPE') == 'wayland'
+    shell = wayland and 'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper()
+    overlay = None
+    last_edit = None
+    renderer = None
+    if not shell:
+        try:
+            renderer = gtk_tint(gi, wayland)
+        except Exception:
+            pass  # Optional presentation must never disable editing.
+
+    def dismiss():
+        nonlocal overlay, last_edit
+        last_edit = None
+        if overlay is not None:
+            overlay.destroy()
+            overlay = None
+
     def changed(event, *_args):
         nonlocal focus, revision
+        dismiss()
         revision += 1
         if event.detail1:
             focus = event.source
@@ -365,12 +460,44 @@ def main():
                 return self.reader.set_selection(0, start, end)
             return self.reader.add_selection(start, end)
 
+    def paint(edit, start, length):
+        nonlocal overlay
+        try:
+            if edit is not last_edit or time.monotonic() > edit.expires:
+                return False
+            node = current()
+            if node is None or node != edit.node or node.get_role() == Atspi.Role.PASSWORD_TEXT:
+                return False
+            bounds = node.get_text_iface().get_range_extents(start, start + length, Atspi.CoordType.SCREEN)
+            rect = tint_rect(bounds, length)
+            if rect and edit is last_edit and time.monotonic() <= edit.expires:
+                if shell:
+                    gnome('Tint', GLib.Variant('(iiii)', rect))
+                elif renderer:
+                    overlay = renderer(*rect)
+                    if overlay is not None:
+                        GLib.timeout_add(650, lambda: dismiss() if edit is last_edit else False)
+        except Exception:
+            pass  # Missing geometry or display support only suppresses the tint.
+        return False
+
     def dispatch(request):
-        nonlocal deadline
+        nonlocal deadline, last_edit
         deadline = request['deadline']
         if time.time() >= deadline:
             return None
         action = request['action']
+        if action == 'tint':
+            # Acknowledge before querying optional geometry. Only the most recent
+            # verified replacement can supply an anchor, never the live caret.
+            edit = last_edit
+            start, length = request['start'], request['length']
+            if (edit and (renderer or shell) and request['focus'] == f'a11y:{session}:{revision}'
+                    and edit.start <= start < start + length <= edit.end):
+                GLib.idle_add(paint, edit, start, length)
+            return True
+        if action in ('replace_suffix', 'replace'):
+            dismiss()
         if action == 'layout':
             return gnome('Snapshot')
         if action == 'switch':
@@ -397,12 +524,19 @@ def main():
                     or '\x00' in expected + replacement):
                 return {'status': 'rejected'}
             valid = lambda: snapshot() == before and time.time() < deadline
-            started = False
-            def begin():
-                nonlocal started
-                started = True
+            anchor = None
+
+            def begin(start):
+                nonlocal anchor
+                anchor = start
+
             applied = replace_suffix(target, expected, replacement, valid, begin)
-            return {'status': 'applied' if applied else ('rejected' if started else 'unchanged')}
+            if not applied:
+                return {'status': 'rejected' if anchor is not None else 'unchanged'}
+            if anchor is not None:
+                last_edit = TintAnchor(target.node, anchor, anchor + len(replacement),
+                                       time.monotonic() + .2)
+            return {'status': 'applied', 'start': anchor}
         if action == 'empty':
             return target.reader.get_character_count() == 0
         valid = lambda: snapshot() == before and time.time() < deadline

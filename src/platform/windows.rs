@@ -31,6 +31,8 @@ thread_local! {
     static CAPTURE_ENGINE: RefCell<Option<Arc<Engine<Windows>>>> = const { RefCell::new(None) };
 }
 
+mod correction_tint;
+
 pub struct Windows;
 
 #[derive(Default)]
@@ -168,7 +170,11 @@ impl Platform for Windows {
         }
     }
     fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<Key>> {
+        correction_tint::cancel();
         inject(engine, plan, generation)
+    }
+    fn show_correction(focus: Focus, start: isize, text: &str) {
+        correction_tint::show(focus, start, text);
     }
 }
 pub fn attach_parent_console() {
@@ -397,6 +403,10 @@ unsafe extern "system" fn keyboard_callback(code: c_int, message: WPARAM, data: 
                     let timestamp = keyboard_timestamp(raw.time, GetTickCount64());
                     match event {
                         CapturedKey::Press(key) => {
+                            if Windows::is_reset(key) || matches!(key, Key::Backspace | Key::Return)
+                            {
+                                correction_tint::cancel();
+                            }
                             if Windows::input_allowed() || Windows::is_modifier(key) {
                                 engine.key_event(key, true, timestamp);
                             } else {
@@ -422,6 +432,7 @@ unsafe extern "system" fn mouse_callback(code: c_int, message: WPARAM, data: LPA
     {
         CAPTURE_ENGINE.with(|slot| {
             if let Some(engine) = slot.borrow().as_ref() {
+                correction_tint::cancel();
                 engine.mouse_click();
             }
         });
@@ -635,7 +646,7 @@ fn inject(
                 if plan.terminator.is_some() { " " } else { "" }
             );
             let expected = format!("{}{suffix}", plan.expected);
-            if super::windows_selection::replace_expected_suffix(
+            if let Some(start) = super::windows_selection::replace_expected_suffix(
                 focus,
                 &expected,
                 &replacement,
@@ -644,10 +655,8 @@ fn inject(
                         && engine.buffered().len() == buffered.len()
                 },
                 || engine.injector.injecting.store(true, Ordering::Relaxed),
-            )
-            .is_some()
-            {
-                return Some(Injection::Verified(buffered));
+            ) {
+                return Some(Injection::Verified(buffered, Some(start)));
             }
             if Windows::injection_started(&engine.injector) {
                 return None;

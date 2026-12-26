@@ -265,6 +265,9 @@ pub trait Platform: Sized + Send + Sync + 'static {
         generation: u64,
     ) -> Option<Injection<Self::Key>>;
 
+    /// Optional visual feedback at the verified start of the replacement.
+    fn show_correction(_focus: Self::Focus, _start: isize, _text: &str) {}
+
     /// A native reader is still dispatching a fetched batch of physical input.
     fn capture_pending(_injector: &Self::Injector) -> bool {
         false

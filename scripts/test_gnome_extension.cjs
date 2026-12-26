@@ -17,7 +17,30 @@ assert.equal(extension.Switch(1), 'false');
 assert.equal(extension.Switch(3), 'false');
 assert.equal(extension.Switch(2), 'true');
 assert.deepEqual(activated, [true]);
+const actors = [];
+Main.uiGroup = {add_child: actor => actors.push(actor)};
+context.global = {display: {focus_window: {get_frame_rect: () => ({x: 10, y: 10, width: 600, height: 400})}}};
+context.Clutter = {AnimationMode: {LINEAR: 0}};
+context.St = {Widget: class {
+    constructor(props) { Object.assign(this, props); }
+    ease(props) { this.transition = props; }
+    destroy() { this.destroyed = true; }
+}};
+assert.equal(extension.Tint(0, 50, 70, 20), 'false');
+assert.equal(extension.Tint(20, 50, 70, 20), 'true');
+assert.equal(actors[0].reactive, false);
+assert.equal(actors[0].transition.duration, 78);
+actors[0].transition.onComplete();
+assert.equal(actors[0].transition.delay + actors[0].transition.duration, 572);
+assert.equal(extension.Tint(90, 50, 70, 20), 'true');
+assert.equal(actors[0].destroyed, true);
+actors[0].transition.onComplete();
+assert.equal(actors[1].destroyed, undefined);
+actors[1].transition.onComplete();
+actors[1].transition.onComplete();
+assert.equal(actors[1].destroyed, true);
 Main.sessionMode.isLocked = true;
+assert.equal(extension.Tint(20, 50, 70, 20), 'false');
 assert.equal(extension.Snapshot(), 'null');
 assert.equal(extension.Switch(0), 'false');
 assert.deepEqual(activated, [true]);

@@ -200,6 +200,51 @@ class SuffixTarget(Target):
         return True
 
 
+class TintTests(unittest.TestCase):
+    def test_tint_tracks_full_word_before_shared_prefix_and_following_typing(self):
+        for old, new in [('recieve', 'receive'), ('akuo', 'שלום'), ('תודדה', 'תודה')]:
+            target = SuffixTarget('🙂 ' + old + ' next')
+            starts = []
+            self.assertTrue(replace_suffix(target, old + ' next', new + ' next',
+                                           lambda: True, starts.append))
+            self.assertEqual(starts, [2])
+            self.assertEqual(target.value, '🙂 ' + new + ' next')
+
+    def test_gtk_tint_cannot_focus_or_intercept_clicks(self):
+        from linux_desktop import gtk_tint
+        for wayland in (False, True):
+            with self.subTest(wayland=wayland):
+                repo = Mock()
+                repo.Gtk.init_check.return_value = (True, [])
+                monitor = repo.Gdk.Display.get_default().get_monitor_at_point()
+                monitor.get_geometry.return_value = Mock(x=-800, y=0, width=800, height=600)
+                with patch.dict('sys.modules', {'gi.repository': repo}):
+                    show = gtk_tint(Mock(), wayland)
+                self.assertIsNone(show(10, 20, 60, 18))
+                window = show(-700, 20, 60, 18)
+                window.set_accept_focus.assert_called_once_with(False)
+                window.set_focus_on_map.assert_called_once_with(False)
+                window.get_window().set_pass_through.assert_called_once_with(True)
+                window.show.assert_called_once()
+                if wayland:
+                    layer = repo.GtkLayerShell
+                    layer.set_keyboard_mode.assert_called_once_with(window, layer.KeyboardMode.NONE)
+                    layer.set_margin.assert_any_call(window, layer.Edge.LEFT, 100)
+                else:
+                    window.move.assert_called_once_with(-700, 20)
+
+    def test_tint_rejects_missing_or_field_sized_bounds(self):
+        from linux_desktop import tint_rect, tint_opacity
+        rect = Mock(x=-100, y=22, width=54, height=18)
+        self.assertEqual(tint_rect(rect, 5), (-102, 22, 58, 18))
+        for width in [0, 1, 800]:
+            rect.width = width
+            self.assertIsNone(tint_rect(rect, 5))
+        self.assertIsNone(tint_rect(None, 5))
+        for seconds, alpha in [(0, 0), (.078, .24), (.286, .24), (.468, .12), (.65, 0)]:
+            self.assertAlmostEqual(tint_opacity(seconds), alpha)
+
+
 class InterruptedEditTests(unittest.TestCase):
     def test_same_size_host_edit_during_read_never_duplicates_text(self):
         for replacement in ['receive Next', 'שָׁלוֹם! 🙂']:
@@ -215,7 +260,7 @@ class InterruptedEditTests(unittest.TestCase):
 
             target.text = stale_read
             self.assertFalse(replace_suffix(target, 'recieve Next', replacement, lambda: True,
-                                            lambda: started.append(True)))
+                                            started.append))
             self.assertEqual(target.value, 'left receive Next')
             self.assertEqual(started, [])
 
@@ -316,7 +361,7 @@ class SeededSuffixTests(unittest.TestCase):
 
             writes = []
             applied = replace_suffix(target, old, new, lambda: case != 'lost-focus',
-                                     lambda: writes.append(True))
+                                     writes.append)
             counts[case] += 1
             if (target.value != expected + tail or target.caret() != len(expected)
                     or applied != (case == 'apply') or len(writes) > 1
@@ -553,12 +598,12 @@ class SuffixTests(unittest.TestCase):
             self.assertEqual(target.value, before)
 
     def test_pre_edit_refusal_is_distinct_from_an_attempted_insert(self):
-        for expected, begins in [('wrong', []), ('recieve Next', [True])]:
+        for expected, begins in [('wrong', []), ('recieve Next', [5])]:
             target = SuffixTarget()
             started = []
             target.fail_insert = True
             self.assertFalse(replace_suffix(target, expected, 'receive Next', lambda: True,
-                                            lambda: started.append(True)))
+                                            started.append))
             self.assertEqual(started, begins)
             self.assertEqual(target.value, 'left recieve Next')
 

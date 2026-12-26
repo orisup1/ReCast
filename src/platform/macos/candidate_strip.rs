@@ -35,41 +35,10 @@ pub(super) fn hide() {
 
 fn caret(focus: &Focus) -> Option<NSRect> {
     use core_foundation::{base::TCFType, string::CFString};
-    let caret_bounds = |insertion: core_foundation_sys::base::CFRange| -> Option<NSRect> {
-        unsafe {
-            let range = AXValueCreate(
-                4,
-                (&insertion as *const core_foundation_sys::base::CFRange).cast(),
-            );
-            if range.is_null() {
-                return None;
-            }
-            let name = CFString::new("AXBoundsForRange");
-            let mut value = std::ptr::null();
-            let result = AXUIElementCopyParameterizedAttributeValue(
-                focus.0,
-                name.as_concrete_TypeRef().cast(),
-                range,
-                &mut value,
-            );
-            CFRelease(range);
-            if result != 0 || value.is_null() {
-                return None;
-            }
-            let mut rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
-            let valid = AXValueGetValue(value, 3, (&mut rect as *mut NSRect).cast()) != 0;
-            CFRelease(value);
-            (valid
-                && rect.origin.x.is_finite()
-                && rect.origin.y.is_finite()
-                && rect.size.height > 0.
-                && rect.size.height < 200.)
-                .then_some(rect)
-        }
-    };
     // Some browser editors provide bounds only for nonempty ranges.
-    let anchor = selected_range(focus)
-        .and_then(|selection| preview_anchor(selection.location, caret_bounds));
+    let anchor = selected_range(focus).and_then(|selection| {
+        preview_anchor(selection.location, |range| bounds_for_range(focus, range))
+    });
     anchor.or_else(|| {
         // Single-line search controls (including Spotlight) may omit caret bounds.
         // Anchor below their actual field, never below an arbitrary window/document.

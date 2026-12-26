@@ -13,6 +13,13 @@ clipboard is never touched.
 ## How it works
 
 ReCast checks words when you finish them with Space, preserving trailing punctuation.
+
+After a verified spelling or layout fix, a soft mint tint fades over the corrected
+word in 650 ms. It lets clicks pass through and leaves document formatting
+untouched. This works in macOS accessibility editors, Windows Edit/RichEdit
+controls with UI Automation, and [Linux AT-SPI editors](integrations/README.md#correction-feedback).
+ReCast skips the tint for keyboard-only replay or missing word bounds.
+
 Automatic searches run off the keyboard capture thread, so a slow lookup does not
 hold up your next keystroke. Supported macOS, Windows, and Linux AT-SPI fields can apply a
 fix after up to 32 following characters when the full suffix matches. If the next

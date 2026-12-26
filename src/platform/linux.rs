@@ -343,6 +343,18 @@ impl Platform for Linux {
     fn injecting_flag(_: &Self::Injector) -> Option<&std::sync::atomic::AtomicBool> {
         None
     }
+    fn show_correction(focus: Self::Focus, start: isize, text: &str) {
+        let (Some(control), Some((prefix, word))) = (focus.control, super::correction_word(text))
+        else {
+            return;
+        };
+        // AT-SPI counts Unicode characters, not UTF-16 code units.
+        crate::layout::desktop::request(serde_json::json!({
+            "action": "tint", "focus": control,
+            "start": start + prefix.chars().count() as isize,
+            "length": word.chars().count(),
+        }));
+    }
     fn focus() -> Option<Self::Focus> {
         crate::layout::focused_target()
     }
@@ -1169,7 +1181,12 @@ fn inject_once(
             "text": format!("{}{}{suffix}", retype.text, if terminator.is_some() { " " } else { "" }),
         }))?;
         match response["status"].as_str()? {
-            "applied" => return Some(Injection::Verified(buffered)),
+            "applied" => {
+                let start = response["start"]
+                    .as_u64()
+                    .and_then(|n| isize::try_from(n).ok());
+                return Some(Injection::Verified(buffered, start));
+            }
             "unsupported" => {
                 engine.injector.started.store(false, Ordering::Release);
                 // Preparation deliberately skipped physical release waits.

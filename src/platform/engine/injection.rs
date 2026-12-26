@@ -119,7 +119,8 @@ pub struct Plan<P: Platform> {
 
 pub enum Injection<K> {
     /// The editor confirmed the expected replacement and caret.
-    Verified(Vec<Typed<K>>),
+    /// Optional absolute editor offset points to the full word, before prefix skipping.
+    Verified(Vec<Typed<K>>, Option<isize>),
     /// The platform queued events whose final delivery could not be confirmed.
     #[cfg(any(test, not(target_os = "macos")))]
     Queued(Vec<Typed<K>>),
@@ -687,7 +688,11 @@ impl<P: Platform> Engine<P> {
         // A reply describes the write in the original editor. If that
         // editor lost focus while the reply was in flight, never publish
         // undo or learning state, retry the write, or roll back its layout.
-        if self.validate_replacement(generation, target.as_ref()) != Some(target) {
+        if self
+            .validate_replacement(generation, target.as_ref())
+            .as_ref()
+            != Some(&target)
+        {
             let mut st = self.lock();
             if st.generation == generation {
                 report(AutomaticCheck::Uncertain);
@@ -695,15 +700,15 @@ impl<P: Platform> Engine<P> {
             }
             return;
         }
-        let (mut buffered, may_extend, verified) = match injected {
-            Injection::Verified(keys) => {
+        let (mut buffered, may_extend, verified, start) = match injected {
+            Injection::Verified(keys, start) => {
                 report(AutomaticCheck::Verified);
-                (keys, layout_stayed, true)
+                (keys, layout_stayed, true, start)
             }
             #[cfg(any(test, not(target_os = "macos")))]
             Injection::Queued(keys) => {
                 report(AutomaticCheck::Queued);
-                (keys, false, false)
+                (keys, false, false, None)
             }
         };
         let (practice, mode) = {
@@ -750,6 +755,14 @@ impl<P: Platform> Engine<P> {
                 details,
                 ..
             }) => {
+                if matches!(
+                    kind,
+                    FixKind::Layout | FixKind::LayoutSpelling | FixKind::Spelling
+                ) {
+                    if let (Some(focus), Some(start)) = (target, start) {
+                        P::show_correction(focus, start, &to);
+                    }
+                }
                 if practice {
                     crate::practice::fixed(&self.control, &from, &to, kind);
                 } else if kind == FixKind::Complete {

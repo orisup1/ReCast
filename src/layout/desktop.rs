@@ -152,7 +152,7 @@ pub fn request(request: Value) -> Option<Value> {
         return None;
     }
     let timeout = match request["action"].as_str()? {
-        "focus" | "replacement_target" => Duration::from_millis(30),
+        "focus" | "replacement_target" | "tint" => Duration::from_millis(30),
         "replace" | "replace_suffix" => Duration::from_secs(1),
         _ => Duration::from_millis(250),
     };

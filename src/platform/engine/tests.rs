@@ -11,6 +11,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+static FEEDBACK: Mutex<Option<(isize, String)>> = Mutex::new(None);
 static SELECTION: Mutex<Option<Selection>> = Mutex::new(None);
 static FOCUS: AtomicUsize = AtomicUsize::new(1);
 static SIMULATED_LAYOUT: AtomicUsize = AtomicUsize::new(0);
@@ -292,6 +293,9 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn injection_started(_: &Screen) -> bool {
         EDIT_STARTED.load(Ordering::SeqCst)
     }
+    fn show_correction(_: usize, start: isize, text: &str) {
+        *FEEDBACK.lock().unwrap() = Some((start, text.to_owned()));
+    }
     fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<char>> {
         INJECT_CALLS.fetch_add(1, Ordering::SeqCst);
         if !EDIT_STARTED.load(Ordering::SeqCst) {
@@ -343,6 +347,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
                 "replacement erased beyond the typed text"
             );
         }
+        let start = screen.encode_utf16().count() as isize;
         screen.push_str(&plan.retype);
         if let Some(key) = plan.terminator {
             screen.push(key);
@@ -362,7 +367,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
             return None;
         }
         Some(if VERIFY {
-            Injection::Verified(buffered)
+            Injection::Verified(buffered, Some(start))
         } else {
             Injection::Queued(buffered)
         })
@@ -3329,6 +3334,7 @@ fn automatic_corrections_preserve_host_edits_and_neighboring_words() {
         *s.engine.injector.text.lock().unwrap() = visible.clone();
         s.finish();
         assert_eq!(s.text(), visible, "host changed {typed}");
+        assert!(FEEDBACK.lock().unwrap().is_none());
         assert_eq!(s.engine.control.fixed_count(), 0);
     }
     SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
@@ -4786,6 +4792,10 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                 s.finish();
                 assert_eq!(s.text(), format!("{corrected} {suffix}"), "{phase}");
                 assert_eq!(
+                    FEEDBACK.lock().unwrap().take(),
+                    Some((0, corrected.to_owned()))
+                );
+                assert_eq!(
                     reading::<Simulated>(
                         &s.engine.lock().keys,
                         Simulated::current_layout().unwrap()
@@ -4798,11 +4808,19 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                     s.pending();
                     s.finish();
                     assert_eq!(s.text(), format!("{corrected} keyboard "));
+                    assert_eq!(
+                        FEEDBACK.lock().unwrap().take(),
+                        Some((
+                            corrected.encode_utf16().count() as isize + 1,
+                            "keyboard".into()
+                        ))
+                    );
                 } else {
                     s.undo();
                     s.pending();
                     s.finish();
                     assert_eq!(s.text(), format!("{typo} {suffix}"));
+                    assert!(FEEDBACK.lock().unwrap().is_none());
                     crate::complete::unlist(typo);
                 }
             }

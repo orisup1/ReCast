@@ -1016,7 +1016,7 @@ pub(super) fn replace_expected_suffix(
     capture: impl Fn() -> Option<WordEdit>,
     generation: u64,
     stage: &Cell<&'static str>,
-) -> Option<Vec<Typed>> {
+) -> Option<(Vec<Typed>, Option<isize>)> {
     let text_attribute = CFString::new("AXSelectedText");
     let range_attribute = CFString::new("AXSelectedTextRange");
     let settable = |attribute: &CFString| unsafe {
@@ -1203,7 +1203,8 @@ pub(super) fn replace_expected_suffix(
     let mut prepared = prepared;
     let mut delivery = delivery;
     loop {
-        source.set(Some(prepared.source));
+        let prepared_source = prepared.source;
+        source.set(Some(prepared_source));
         let planned_tail = prepared.tail;
         let planned_range = prepared.preferred;
         let mut refused_deletion = None;
@@ -1287,7 +1288,10 @@ pub(super) fn replace_expected_suffix(
             },
         );
         let Some(matched) = refused_deletion else {
-            return applied.map(|()| edit.buffered);
+            return applied.map(|()| {
+                let start = prepared_source.absolute(full).map(|range| range.location);
+                (edit.buffered, start)
+            });
         };
         // apply_suffix restores our selection on refusal. The literal plan
         // rechecks the original document and caret before changing either one.
@@ -1359,7 +1363,7 @@ pub(super) fn replace_spotlight_query(
     expected: &str,
     replacement: &str,
     generation: u64,
-) -> Option<()> {
+) -> Option<isize> {
     let value_attribute = CFString::new("AXValue");
     let range_attribute = CFString::new("AXSelectedTextRange");
     unsafe {
@@ -1383,6 +1387,7 @@ pub(super) fn replace_spotlight_query(
         let value = original_value.to_string();
         let range = selected_range(focus)?;
         let query = query_replacement(&value, range, expected, replacement)?;
+        let start = range.location - expected.encode_utf16().count() as isize;
         let replacement = CFString::new(&query);
         let caret = CFRange {
             location: query.encode_utf16().count() as isize,
@@ -1428,7 +1433,8 @@ pub(super) fn replace_spotlight_query(
                     caret_value.as_CFTypeRef(),
                 ))
             },
-        )
+        )?;
+        Some(start)
     }
 }
 

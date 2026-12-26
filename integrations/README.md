@@ -22,6 +22,21 @@ focus, inaccessible applications, and timeouts cause requests to be declined.
 The helper retries startup after failures. `recast --status` identifies the
 backend and whether helper support was enabled.
 
+## Correction feedback
+
+The helper requests screen bounds for the corrected word after a verified
+AT-SPI edit. Missing bounds or overlay support leave correction and undo intact.
+
+- On X11, use a compositing window manager and GTK 3 introspection data
+  (`gir1.2-gtk-3.0` on Debian/Ubuntu).
+- On GNOME Wayland, update the [ReCast Shell extension](#replacement-delivery)
+  to version 2 or later. It receives only the rectangle, with no word text.
+- On other Wayland desktops, the compositor must support layer shell. Install
+  GTK 3 and GtkLayerShell introspection data (`gir1.2-gtklayershell-0.1` on
+  Debian/Ubuntu).
+
+Restart ReCast after adding optional dependencies.
+
 ## Replacement delivery
 
 ReCast checks native edit capability before waiting for physical keys. Supported
