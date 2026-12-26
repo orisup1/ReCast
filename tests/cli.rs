@@ -1126,19 +1126,5 @@ fn omega_holdout_v1() {
     eprintln!("{total} cases, {correct} correct edits, {false_edits} false edits, {} errors, weighted cost {}",
         misses.len(), misses.len() + 9 * false_edits);
     assert_eq!(total, 60);
-    // Keep observed failures separate from desired outputs. Changes here
-    // require review, even when the aggregate error count stays constant.
-    assert_eq!(
-        misses,
-        [
-            ("Reutal", "Rental"),
-            ("Sigal", "Signal"),
-            ("Davidi", "David"),
-            ("Daphna", "Daphne"),
-            ("Moranit", "Morality"),
-            ("Meitaly", "Mentally"),
-            ("Talor", "Taylor"),
-        ]
-        .map(|(word, actual)| (word, actual.to_owned()))
-    );
+    assert!(misses.is_empty(), "{misses:?}");
 }

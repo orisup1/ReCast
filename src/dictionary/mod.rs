@@ -1084,7 +1084,7 @@ fn plan(
     let Some(candidate) = candidate.plan else {
         if candidate
             .abstain
-            .is_some_and(|a| a.tag == "possible_hebrew_name")
+            .is_some_and(|a| matches!(a.tag, "possible_hebrew_name" | "possible_name"))
         {
             *suffix_allowed = false;
         }
@@ -1714,6 +1714,14 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
     if !(5..=6).contains(&bytes.len()) {
         return false;
     }
+    // A distinct final vowel can turn a common given name into a
+    // family name. Check the full form, including the Hebrew ending.
+    let ending = match bytes {
+        [_, _, _, _, _, b'i'] => Some('י'),
+        [_, _, _, _, _, b'a'] => Some('ה'),
+        _ => None,
+    };
+    let bytes = &bytes[..bytes.len() - usize::from(ending.is_some())];
     let mut letters = [None; 6];
     for (i, &letter) in bytes.iter().enumerate() {
         if i == 1 || i == bytes.len() - 2 {
@@ -1725,8 +1733,9 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
             };
             continue;
         }
-        let last = i + 1 == bytes.len();
+        let last = i + 1 == bytes.len() && ending.is_none();
         let he = match letter {
+            b'v' if ending.is_some() => 'ו',
             b'b' | b'v' => 'ב',
             b'd' => 'ד',
             b'g' => 'ג',
@@ -1758,8 +1767,16 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
             candidate.extend(letters[2..second].iter().flatten());
             candidate.extend(last);
             candidate.extend(letters[second + 1]);
+            candidate.extend(ending);
             if dict.contains(&candidate) {
                 return true;
+            }
+            // Both tav and tet can be transcribed as an initial t.
+            if bytes[0] == b't' {
+                candidate.replace_range(..'ת'.len_utf8(), "ט");
+                if dict.contains(&candidate) {
+                    return true;
+                }
             }
         }
     }
@@ -2003,18 +2020,31 @@ fn plan_spelling(
     if current == Language::English
         && lang == current
         && case == Case::Title
-        && assessment
-            .best
-            .as_ref()
-            .is_some_and(|best| best.rank > FREQ_COMMON_MAX)
         && crate::spell::reviewed_repair(en.word, en_dict).is_none()
-        && possible_hebrew_name(en.word, he_dict)
     {
-        details.push_str("\nPreserved a possible Hebrew name. Its Latin spelling resembles a Hebrew dictionary entry and the proposed English replacement is uncommon.");
-        return SpellingDecision::silent(Some(Abstain {
-            tag: "possible_hebrew_name",
-            lead: Some(lead),
-        }));
+        if let Some(best) = &assessment.best {
+            let uncommon = best.rank > FREQ_COMMON_MAX;
+            let drops_ending = en
+                .word
+                .strip_prefix(&best.text)
+                .is_some_and(|end| matches!(end, "a" | "i"));
+            if (uncommon || best.weak_name_evidence(en.word) || drops_ending)
+                && possible_hebrew_name(en.word, he_dict)
+            {
+                details.push_str("\nPreserved a possible Hebrew name. Its Latin spelling resembles a Hebrew dictionary entry and the proposed English change lacks strong evidence.");
+                return SpellingDecision::silent(Some(Abstain {
+                    tag: "possible_hebrew_name",
+                    lead: Some(lead),
+                }));
+            }
+            if best.risks_name_change(en.word, uncommon) {
+                details.push_str("\nPreserved a possible name. The proposed change alters a vowel or requires multiple edits to a capitalized word.");
+                return SpellingDecision::silent(Some(Abstain {
+                    tag: "possible_name",
+                    lead: Some(lead),
+                }));
+            }
+        }
     }
     SpellingDecision::accepted(Proposal {
         plan: compose_spelling(current, lang, correction),

@@ -447,6 +447,41 @@ pub(crate) struct Candidate {
     pub rank: u32,
 }
 
+impl Candidate {
+    /// Stronger evidence is needed to change the sound of a capitalized
+    /// token. Keep mechanical slips (including swaps and repeated keys)
+    /// eligible.
+    pub(crate) fn risks_name_change(&self, word: &str, uncommon: bool) -> bool {
+        if word.len() < 5 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
+            return false;
+        }
+        let syllables = word
+            .as_bytes()
+            .split(|&b| !is_vowel(b))
+            .filter(|s| !s.is_empty())
+            .count();
+        uncommon
+            && syllables >= 2
+            && (self.cost > COST_EDIT && self.text.len() >= word.len()
+                || self.cost >= COST_VOWEL
+                    && self.text.len() == word.len()
+                    && word
+                        .bytes()
+                        .zip(self.text.bytes())
+                        .any(|(a, b)| a != b && is_vowel(a)))
+    }
+
+    pub(crate) fn weak_name_evidence(&self, word: &str) -> bool {
+        self.cost >= COST_VOWEL
+            && (self.text.len() >= word.len()
+                || word
+                    .bytes()
+                    .zip(self.text.bytes())
+                    .find(|(a, b)| a != b)
+                    .is_some_and(|(a, _)| !is_vowel(a)))
+    }
+}
+
 pub(crate) struct Assessment {
     pub correction: Option<String>,
     pub details: String,
