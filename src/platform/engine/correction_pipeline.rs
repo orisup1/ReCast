@@ -554,7 +554,7 @@ impl<P: Platform> Engine<P> {
             crate::layout::record_layout_failure();
         }
         // Pure search must not block releases or cancellation on the state lock.
-        let trace = super::trace::Trace::start();
+        let mut trace = super::trace::Trace::start();
         let outcome = check_and_correct_in_context(
             &keys,
             |t: Typed<P::Key>| P::english_char(t.key, t.shift),
@@ -698,6 +698,9 @@ impl<P: Platform> Engine<P> {
             return;
         };
         if current_mode != Some(mode) {
+            if let Some(trace) = trace {
+                trace.cancel("mode_changed");
+            }
             st.invalidate_text();
             return;
         }
@@ -705,13 +708,21 @@ impl<P: Platform> Engine<P> {
         // search. Returning to the same field must not revive conversion,
         // undo, or phrase context from before the switch.
         if st.focus != current_focus {
+            if let Some(trace) = trace {
+                trace.cancel("focus_changed");
+            }
             *lock_forgiving(&self.control.last_check) = Some(AutomaticCheck::FocusChanged);
             st.interrupt_capture();
             return;
         }
+        if current_layout != layout {
+            if let Some(trace) = trace {
+                trace.cancel("layout_changed");
+            }
+            return;
+        }
         if current_focus.as_ref() != focus.as_ref().map(CheckFocus::target)
             || st.mode != mode
-            || current_layout != layout
             || !self.control.is_enabled()
         {
             return;
@@ -736,11 +747,14 @@ impl<P: Platform> Engine<P> {
         // A proposed replacement only supplies evidence after delivery. An
         // unsupported retype cannot establish a run or teach the proposed word.
         if note.is_some() && (rep.is_none() || (extended && !P::VERIFIED_REPLACEMENT)) {
+            if let Some(trace) = trace {
+                trace.cancel("unsupported");
+            }
             *lock_forgiving(&self.control.last_check) = Some(AutomaticCheck::Unsupported);
             return;
         }
-        if let Some(trace) = trace {
-            trace.validated();
+        if let Some(trace) = &mut trace {
+            trace.validated(rep.is_some());
         }
         let details = format!("Reason: {}\n{}", outcome.reason, outcome.details);
         let rule = outcome.rule;
@@ -815,6 +829,7 @@ impl<P: Platform> Engine<P> {
                 note.map(|(from, to, kind)| Commit::Fix {
                     from,
                     to,
+                    trace,
                     observed_language: outcome.lang,
                     kind: if rule == Some("abbreviation") {
                         FixKind::Abbreviation
@@ -1380,6 +1395,7 @@ impl<P: Platform> Engine<P> {
             Some(Commit::Fix {
                 from: was.clone(),
                 to: candidates[index].clone(),
+                trace: None,
                 observed_language: None,
                 kind: FixKind::Complete,
                 rule: None,
@@ -1580,6 +1596,7 @@ impl<P: Platform> Engine<P> {
             note.map(|(from, to, kind)| Commit::Fix {
                 from,
                 to,
+                trace: None,
                 observed_language: None,
                 kind,
                 rule: None,
