@@ -37,7 +37,7 @@ const RULES: [&str; 5] = [
 
 const USEFULNESS_FILE: &str = "usefulness.txt";
 const ABSTAIN_FILE: &str = "abstains.txt";
-const ABSTAIN_TAGS: [&str; 9] = [
+const ABSTAIN_TAGS: [&str; 10] = [
     "english_no_candidate",
     "english_candidate_gap",
     "english_keep_original",
@@ -47,6 +47,7 @@ const ABSTAIN_TAGS: [&str; 9] = [
     "bilingual_ambiguous",
     "joint_intent_ambiguous",
     "preference_rejected",
+    "possible_hebrew_name",
 ];
 const USE_NAMES: [&str; 7] = [
     "completion_sessions",

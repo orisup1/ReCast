@@ -502,7 +502,6 @@ fn moonshot_challenge() {
     assert_eq!(
         errors,
         [
-            (4, "Nixon"),
             (5, "Shake"),
             (65, "invitation"),
             (69, "חבריים"),
@@ -585,8 +584,7 @@ fn omega_evaluation() {
         metrics.precision(), metrics.recall(), ratio(script_matches, total),
         10000.0 * bad as f64 / total as f64, bad * 10 + metrics.missed);
     assert_eq!(total, 61);
-    // Freeze actual errors separately. They still count against precision.
-    assert_eq!(misses, [("Devron", "Devon".to_owned())]);
+    assert!(misses.is_empty(), "{misses:?}");
 }
 
 /// Offline reliability of the leading same-script spelling proposal, before

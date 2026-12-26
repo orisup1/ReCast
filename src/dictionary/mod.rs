@@ -1083,6 +1083,12 @@ fn plan(
         details,
     );
     let Some(candidate) = candidate.plan else {
+        if candidate
+            .abstain
+            .is_some_and(|a| a.tag == "possible_hebrew_name")
+        {
+            *suffix_allowed = false;
+        }
         return candidate;
     };
     // A rejected whole-word proposal must not be retried as a partial word.
@@ -1701,6 +1707,66 @@ fn final_tav(en: Reading, he: Reading) -> bool {
         && he.word.chars().count() == en.word.chars().count() + 1
 }
 
+/// A short title-cased word with two separated vowels may be a Hebrew
+/// name written in Latin letters. Require an actual Hebrew dictionary hit
+/// before protecting it. The transcription is evidence only, never output.
+fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
+    let bytes = word.as_bytes();
+    if !(5..=6).contains(&bytes.len()) {
+        return false;
+    }
+    let mut letters = [None; 6];
+    for (i, &letter) in bytes.iter().enumerate() {
+        if i == 1 || i == bytes.len() - 2 {
+            letters[i] = match letter {
+                b'i' => Some('י'),
+                b'o' | b'u' => Some('ו'),
+                b'a' | b'e' => None,
+                _ => return false,
+            };
+            continue;
+        }
+        let last = i + 1 == bytes.len();
+        let he = match letter {
+            b'b' | b'v' => 'ב',
+            b'd' => 'ד',
+            b'g' => 'ג',
+            b'h' => 'ה',
+            b'k' => 'ק',
+            b'l' => 'ל',
+            b'm' if last => 'ם',
+            b'm' => 'מ',
+            b'n' if last => 'ן',
+            b'n' => 'נ',
+            b'r' => 'ר',
+            b's' => 'ס',
+            b't' => 'ת',
+            b'y' => 'י',
+            b'z' => 'ז',
+            _ => return false,
+        };
+        letters[i] = Some(he);
+    }
+    // Vowels can be omitted independently in unpointed text.
+    let mut candidate = String::with_capacity(12);
+    let second = bytes.len() - 2;
+    let vowels = |letter: Option<char>| std::iter::once(None).chain(letter.map(Some));
+    for first in vowels(letters[1]) {
+        for last in vowels(letters[second]) {
+            candidate.clear();
+            candidate.extend(letters[0]);
+            candidate.extend(first);
+            candidate.extend(letters[2..second].iter().flatten());
+            candidate.extend(last);
+            candidate.extend(letters[second + 1]);
+            if dict.contains(&candidate) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Evaluate both spelling hypotheses before choosing a layout. An alternate
 /// repair accepted without context cannot be vetoed or replaced by context.
 /// A rejected candidate remains evidence of ambiguity; failure to accept a
@@ -1935,6 +2001,22 @@ fn plan_spelling(
     let Some(correction) = assessment.correction else {
         return SpellingDecision::silent(assessment.abstain);
     };
+    if current == Language::English
+        && lang == current
+        && case == Case::Title
+        && assessment
+            .best
+            .as_ref()
+            .is_some_and(|best| best.rank > FREQ_COMMON_MAX)
+        && crate::spell::reviewed_repair(en.word, en_dict).is_none()
+        && possible_hebrew_name(en.word, he_dict)
+    {
+        details.push_str("\nPreserved a possible Hebrew name. Its Latin spelling resembles a Hebrew dictionary entry and the proposed English replacement is uncommon.");
+        return SpellingDecision::silent(Some(Abstain {
+            tag: "possible_hebrew_name",
+            lead: Some(lead),
+        }));
+    }
     SpellingDecision::accepted(Proposal {
         plan: compose_spelling(current, lang, correction),
         lead,
