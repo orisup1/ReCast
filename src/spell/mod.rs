@@ -455,20 +455,27 @@ impl Candidate {
         if word.len() < 5 || !word.bytes().all(|b| b.is_ascii_lowercase()) {
             return false;
         }
-        let syllables = word
-            .as_bytes()
-            .split(|&b| !is_vowel(b))
-            .filter(|s| !s.is_empty())
-            .count();
+        if word.bytes().filter(|&c| is_vowel(c)).nth(1).is_none() {
+            return false;
+        }
+        // A single stray key near the beginning can cost more than one
+        // edit after the position penalty. Keep that mechanical case.
+        if self.cost > COST_EDIT {
+            let shared = word
+                .bytes()
+                .zip(self.text.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            return word.len() != self.text.len() + 1
+                || word.as_bytes()[shared + 1..] != self.text.as_bytes()[shared..];
+        }
         uncommon
-            && syllables >= 2
-            && (self.cost > COST_EDIT && self.text.len() >= word.len()
-                || self.cost >= COST_VOWEL
-                    && self.text.len() == word.len()
-                    && word
-                        .bytes()
-                        .zip(self.text.bytes())
-                        .any(|(a, b)| a != b && is_vowel(a)))
+            && self.cost >= COST_VOWEL
+            && self.text.len() == word.len()
+            && word
+                .bytes()
+                .zip(self.text.bytes())
+                .any(|(a, b)| a != b && is_vowel(a))
     }
 
     pub(crate) fn weak_name_evidence(&self, word: &str) -> bool {
@@ -1078,7 +1085,7 @@ impl<'a> Search<'a> {
         let Some((_, cost, _, winner)) = &self.best else {
             return;
         };
-        let costly = *cost > COST_EDIT;
+        let costly = *cost >= COST_EDIT;
         let inflection = winner.len() + 1 == word.len()
             && !word.ends_with('s')
             && word.as_bytes()[word.len() - 2] == b's';
@@ -1128,9 +1135,27 @@ impl<'a> Search<'a> {
                 self.consider(&noun, rank, dict);
             }
         }
+        // For a costly winner, also check whether simply swapping two
+        // letters yields a listed compound of two trusted words.
+        let costly = self
+            .best
+            .as_ref()
+            .is_some_and(|(_, cost, ..)| *cost > COST_EDIT);
         let mut consider = |bytes: &[u8]| {
             let candidate = std::str::from_utf8(bytes).expect("ASCII spelling candidate");
-            if let Some(rank) = morphology::english_derived_rank(candidate, dict, freq) {
+            let rank = morphology::english_derived_rank(candidate, dict, freq).or_else(|| {
+                if costly
+                    && candidate.len() == word.len()
+                    && dict.contains(candidate)
+                    && freq.rank(candidate).is_none()
+                    && typo_class(word, candidate) == Some(0)
+                {
+                    return lexicon::compound_rank(candidate, dict, freq)
+                        .map(|rank| rank.saturating_mul(4).max(10_000));
+                }
+                None
+            });
+            if let Some(rank) = rank {
                 self.consider(candidate, rank, dict);
             }
         };
@@ -3085,6 +3110,23 @@ mod tests {
         let d = dict(&["address"]);
         let f = freq(&[("address", 1_141), ("adress", 42_567)]);
         assert_eq!(fix("adress", d, f).as_deref(), Some("address"));
+    }
+
+    #[test]
+    fn unranked_compound_swaps_require_both_components_and_a_distant_rival() {
+        let d = dict(&["front", "end", "frontend", "friend"]);
+        let f = freq(&[("front", 500), ("end", 350), ("friend", 250)]);
+        assert_eq!(fix("frotnend", d, f).as_deref(), Some("frontend"));
+        for missing in [
+            dict(&["front", "frontend", "friend"]),
+            dict(&["front", "end", "friend"]),
+        ] {
+            assert_ne!(fix("frotnend", missing, f).as_deref(), Some("frontend"));
+        }
+        assert_eq!(
+            fix("frotnend", dict(&["front", "end", "frontend"]), f),
+            None
+        );
     }
 
     #[test]

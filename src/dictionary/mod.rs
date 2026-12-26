@@ -2048,7 +2048,7 @@ fn plan_spelling(
                 }));
             }
             if best.risks_name_change(en.word, uncommon) {
-                details.push_str("\nPreserved a possible name. The proposed change alters a vowel or requires multiple edits to a capitalized word.");
+                details.push_str("\nPreserved a possible name. The proposed change alters a vowel or has a high edit cost for a capitalized word.");
                 return SpellingDecision::silent(Some(Abstain {
                     tag: "possible_name",
                     lead: Some(lead),
@@ -2925,7 +2925,8 @@ fn check_merged_suffix<K: Copy>(
             Some(current),
             layout_only,
             context,
-            switch_layout_to,
+            // A prefix veto must leave the current layout untouched.
+            |_| crate::layout::LayoutSwitch::Switched,
             false,
         );
         // A configured abbreviation applies only when its key is typed as a word.
@@ -2935,10 +2936,18 @@ fn check_merged_suffix<K: Copy>(
         let Some(fix) = outcome.fix.take() else {
             continue;
         };
-        // A short alternate reading is too little evidence to erase a
-        // capitalized prefix, which could be part of a name.
-        if prefix_case == Some(Case::Title) && word_keys - start <= SHORT_MAX {
+        // Do not erase a capitalized prefix, change layouts AND guess the
+        // spelling of the remaining letters. A short suffix is insufficient
+        // evidence even for an exact layout match.
+        if prefix_case == Some(Case::Title)
+            && (word_keys - start <= SHORT_MAX || matches!(fix, Fix::LayoutSpelling { .. }))
+        {
             return None;
+        }
+        if let Fix::Layout { lang, .. } | Fix::LayoutSpelling { lang, .. } = &fix {
+            if !switch_layout_to(*lang).ready() {
+                return None;
+            }
         }
         outcome.fix = Some(match fix {
             Fix::Layout { text, lang, .. } => Fix::Suffix {

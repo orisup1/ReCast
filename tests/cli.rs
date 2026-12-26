@@ -1112,13 +1112,6 @@ fn omega_holdout_v3() {
         "v3",
         include_str!("data/omega-holdout-v3.tsv"),
         &[
-            ("Avigayil", "Abigail"),
-            ("Maoriel", "Married"),
-            ("Raziel", "Ariel"),
-            ("Yehudit", "וגאן"),
-            ("Shmuel", "Samuel"),
-            ("moduels", "models"),
-            ("Frotnend", "Friend"),
             ("משיממה", "משיממה"),
             ("בקקשה", "בקקשה"),
             ("מקששים", "מקששים"),

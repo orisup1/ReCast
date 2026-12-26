@@ -402,6 +402,32 @@ mod tests {
     }
 
     #[test]
+    fn rejected_merged_name_never_calls_the_layout_switcher() {
+        for (word, expected) in [("Yehudit", false), ("Theakuo", true)] {
+            let keys: Vec<_> = word.chars().map(|c| readings(c).unwrap()).collect();
+            let switched = std::cell::Cell::new(0);
+            let result = dictionary::check_and_correct_in_context(
+                &keys,
+                |k| Some(k.0),
+                |k| Some(k.1),
+                |k| k.2,
+                Run::default(),
+                dictionary::en_dict(),
+                dictionary::he_dict(),
+                Some(Language::English),
+                false,
+                None,
+                |_| {
+                    switched.set(switched.get() + 1);
+                    crate::layout::LayoutSwitch::Switched
+                },
+            );
+            assert_eq!(result.fix.is_some(), expected);
+            assert_eq!(switched.get(), usize::from(expected));
+        }
+    }
+
+    #[test]
     fn merged_token_preview_protects_case_in_the_prefix() {
         for (word, expected) in [
             ("heLlorecieve", "heLlorecieve"),
