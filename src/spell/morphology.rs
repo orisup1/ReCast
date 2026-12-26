@@ -53,6 +53,43 @@ pub(super) fn english_derived_rank(word: &str, dict: Dict, freq: Freq) -> Option
     best
 }
 
+/// A dropped i in -ation can leave only distant words in the frequency
+/// sample. Require a listed noun, its verb, and an inflected verb form.
+/// Charge three times the verb rank for the indirect frequency evidence.
+pub(super) fn missing_nominal_i(typed: &str, dict: Dict, freq: Freq) -> Option<(String, u32)> {
+    let root = typed.strip_suffix("aton")?;
+    if root.len() < 5 {
+        return None;
+    }
+    let noun = format!("{root}ation");
+    if !dict.contains(&noun) || freq.rank(&noun).is_some() {
+        return None;
+    }
+    let rank = [
+        ("ification", "ify"),
+        ("ization", "ize"),
+        ("cation", "ke"),
+        ("ation", "ate"),
+    ]
+    .into_iter()
+    .filter_map(|(suffix, ending)| {
+        let verb = format!("{}{ending}", noun.strip_suffix(suffix)?);
+        let rank = freq.rank(&verb)?;
+        let past = if let Some(stem) = verb.strip_suffix('y') {
+            format!("{stem}ied")
+        } else {
+            format!("{verb}d")
+        };
+        (verb.len() >= 6
+            && dict.contains(&verb)
+            && dict.contains(&past)
+            && reviewed_repair(&verb, dict).is_none())
+        .then_some(rank)
+    })
+    .min()?;
+    Some((noun, rank.checked_mul(3)?.max(10_000)))
+}
+
 /// A repeated key can obscure a listed feminine plural whose singular is
 /// much more frequent. Only accept the regular ת / ות alternation, with
 /// optional definite article. Discount the singular's evidence by half.

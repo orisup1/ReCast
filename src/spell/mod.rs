@@ -1117,11 +1117,16 @@ impl<'a> Search<'a> {
     }
 
     /// Cheap exact dictionary derivatives can be absent from the frequency
-    /// sample. Search only doubled letters and transpositions, using ranked
-    /// stems as weaker evidence, before accepting a distant unrelated word.
+    /// sample. Check a missing suffix vowel, doubled letters and adjacent
+    /// swaps using ranked stems before accepting a distant unrelated word.
     fn consider_derivatives(&mut self, word: &str, dict: Dict, freq: Freq) {
         if word.len() + 1 < morphology::MIN_DERIVED_WORD_LEN {
             return;
+        }
+        if word.len() < MAX_LEN {
+            if let Some((noun, rank)) = morphology::missing_nominal_i(word, dict, freq) {
+                self.consider(&noun, rank, dict);
+            }
         }
         let mut consider = |bytes: &[u8]| {
             let candidate = std::str::from_utf8(bytes).expect("ASCII spelling candidate");
@@ -1129,7 +1134,7 @@ impl<'a> Search<'a> {
                 self.consider(candidate, rank, dict);
             }
         };
-        let mut candidate = word.as_bytes().to_vec();
+        let mut candidate = smallvec::SmallVec::<[u8; 32]>::from_slice(word.as_bytes());
         for index in 0..word.len() {
             candidate.insert(index, word.as_bytes()[index]);
             consider(&candidate);
@@ -2346,6 +2351,25 @@ mod tests {
             );
             assert_eq!(correct_with(typed, d, Freq::EMPTY, 4, 50_000, 3), None);
             assert_eq!(correct_with(typed, d, f, 4, 50_000, 0), None);
+        }
+    }
+
+    #[test]
+    fn a_missing_suffix_vowel_requires_dictionary_and_verb_evidence() {
+        for (typed, noun, verb, past) in [
+            ("revocaton", "revocation", "revoke", "revoked"),
+            ("stabilizaton", "stabilization", "stabilize", "stabilized"),
+            ("simplificaton", "simplification", "simplify", "simplified"),
+            ("activaton", "activation", "activate", "activated"),
+        ] {
+            let f = freq(&[(verb, 20_000)]);
+            let d = dict(&[noun, verb, past]);
+            assert_eq!(fix(typed, d, f).as_deref(), Some(noun));
+            assert_eq!(correct_with(typed, d, f, 4, 59_999, 3), None);
+            assert_eq!(fix(typed, dict(&[noun, verb]), f), None);
+            assert_eq!(fix(typed, dict(&[noun, past]), f), None);
+            assert_eq!(fix(typed, dict(&[verb, past]), f), None);
+            assert_eq!(fix(typed, d, freq(&[(noun, 80_000), (verb, 20_000)])), None);
         }
     }
 
