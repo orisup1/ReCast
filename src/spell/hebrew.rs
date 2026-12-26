@@ -1,6 +1,6 @@
 //! Conservative Hebrew spelling with stricter confidence for automatic rewrites.
 
-use super::morphology::possessive_plural;
+use super::morphology::{feminine_plural_base, possessive_plural};
 use crate::complete::{PhraseContext, MAX_CANDIDATES};
 use crate::config::Config;
 use crate::dictionary::{hebrew_stem, ranked_hebrew_stem, Dict, Freq};
@@ -289,7 +289,9 @@ fn unranked_repeat_base(word: &str, proposed: &str, dict: Dict, freq: Freq) -> b
         (dict.contains(&base) || hebrew_stem(&base, dict).is_some())
             && freq.rank(&base).is_none()
             && ranked_hebrew_stem(&base, dict, freq, 1).is_none()
-            && (base != proposed || possessive_plural(&base, dict, freq).is_none())
+            && (base != proposed
+                || (possessive_plural(&base, dict, freq).is_none()
+                    && feminine_plural_base(&base, dict, freq).is_none()))
     })
 }
 
@@ -381,7 +383,13 @@ fn search(
             ranked_hebrew_stem(&text, dict, freq, 1)
                 .map(|(stem, rank)| (stem.to_owned(), rank))
                 .or_else(|| {
-                    if edits == 1 && cost <= super::COST_TRANSPOSE {
+                    if edits == 1
+                        && cost == super::COST_DOUBLE
+                        && candidate.len() + 1 == letters.len()
+                    {
+                        feminine_plural_base(&text, dict, freq)
+                            .or_else(|| possessive_plural(&text, dict, freq))
+                    } else if edits == 1 && cost <= super::COST_TRANSPOSE {
                         possessive_plural(&text, dict, freq)
                     } else {
                         None
@@ -390,7 +398,9 @@ fn search(
         };
         let Some(rank) = direct_rank
             .or_else(|| stem.as_ref().map(|(_, rank)| *rank))
-            .or_else(|| (explicit && known).then_some(100_000))
+            .or_else(|| {
+                (explicit && (known || hebrew_stem(&text, dict).is_some())).then_some(100_000)
+            })
         else {
             return;
         };
@@ -1065,6 +1075,54 @@ mod tests {
             correction_suggestions("וכשמקלדתת", d, f, None).contains(&"וכשמקלדת".to_owned()),
             "explicit correction must reach a directly attested rare word"
         );
+    }
+
+    #[test]
+    fn repeated_key_in_a_listed_plural_obeys_the_discounted_singular_rank() {
+        let d = Dict::of(&["מקלדות", "מקלדת"]);
+        let f = Freq::of(&[("מקלדת", 32_000)]);
+        let mut config = Config::global().as_ref().clone();
+        config.spell_enabled = true;
+        config.spell_max_dist = 1;
+        config.spell_max_rank = 64_000;
+        let accepted = assess_with("המקלדוות", d, f, None, &config);
+        assert_eq!(
+            accepted.correction.as_deref(),
+            Some("המקלדות"),
+            "{}",
+            accepted.details
+        );
+        assert_eq!(accepted.best.unwrap().rank, 64_000);
+        for missing in [Dict::of(&["מקלדת"]), Dict::of(&["מקלדות"])] {
+            assert_eq!(
+                assess_with("המקלדוות", missing, f, None, &config).correction,
+                None
+            );
+        }
+        config.spell_max_rank -= 1;
+        assert_eq!(
+            assess_with("המקלדוות", d, f, None, &config).correction,
+            None
+        );
+    }
+
+    #[test]
+    fn protected_or_ambiguous_hebrew_forms_still_offer_explicit_repairs() {
+        let d = crate::dictionary::he_dict();
+        let f = crate::dictionary::he_freq();
+        for (typed, desired) in [
+            ("הספררים", "הספרים"),
+            ("התכניית", "התכנית"),
+            ("מחשבב", "מחשב"),
+            ("המקלדוות", "המקלדות"),
+            ("הספריימ", "הספרים"),
+        ] {
+            let offers = correction_suggestions(typed, d, f, None);
+            assert!(
+                offers.iter().any(|offer| offer == desired),
+                "{typed}: {offers:?}"
+            );
+        }
     }
 
     #[test]

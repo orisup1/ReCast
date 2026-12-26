@@ -53,6 +53,20 @@ pub(super) fn english_derived_rank(word: &str, dict: Dict, freq: Freq) -> Option
     best
 }
 
+/// A repeated key can obscure a listed feminine plural whose singular is
+/// much more frequent. Only accept the regular ת / ות alternation, with
+/// optional definite article. Discount the singular's evidence by half.
+pub(super) fn feminine_plural_base(word: &str, dict: Dict, freq: Freq) -> Option<(String, u32)> {
+    let plural = word.strip_prefix('ה').unwrap_or(word);
+    let stem = plural.strip_suffix("ות")?;
+    if stem.chars().count() < 4 || !dict.contains(plural) || freq.rank(plural).is_some() {
+        return None;
+    }
+    let singular = format!("{stem}ת");
+    let rank = freq.rank(&singular)?.checked_mul(2)?;
+    dict.contains(&singular).then_some((singular, rank))
+}
+
 /// Recover the free plural behind plural possessives such as מכתביהם / מכתבים
 /// and מחברותיהם / מחברות. Require both surface forms in the dictionary.
 pub(super) fn possessive_plural(word: &str, dict: Dict, freq: Freq) -> Option<(String, u32)> {
