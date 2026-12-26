@@ -512,12 +512,14 @@ impl<P: Platform> Engine<P> {
             }
         }
 
-        if fresh_press
+        let preparation_gap = if fresh_press
             && self.tracks_key_timing(&st, &config)
             && (!P::requires_focus() || focus.is_some())
         {
-            crate::personal::record_key_press(&format!("{key:?}"), timestamp);
-        }
+            crate::personal::record_key_press(&format!("{key:?}"), timestamp)
+        } else {
+            crate::personal::MIN_PREPARATION_GAP
+        };
 
         if key == P::BACKSPACE {
             if st.focus != focus {
@@ -657,7 +659,7 @@ impl<P: Platform> Engine<P> {
                 .last_letter
                 .replace(timestamp)
                 .and_then(|previous| timestamp.duration_since(previous).ok());
-            if gap.is_some_and(|d| d >= std::time::Duration::from_millis(2))
+            if gap.is_some_and(|d| d >= preparation_gap)
                 && self.word_worker.get().is_some()
                 && !st.is_replacing
                 && !st.no_fix

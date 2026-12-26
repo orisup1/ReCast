@@ -747,9 +747,46 @@ fn confusions_text(map: &Confusions) -> String {
 // Typing pattern profile (dwell times, digraph latencies)
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Do not schedule speculative work for events delivered together.
+pub(crate) const MIN_PREPARATION_GAP: Duration = Duration::from_millis(2);
+
+/// Session-only pace estimate. This controls when to spend idle CPU, never
+/// which candidates may win or whether to edit. Store no additional keys.
+#[derive(Clone, Default)]
+struct Pace {
+    interval_us: u64,
+    samples: u8,
+}
+
+impl Pace {
+    fn observe(&mut self, interval: Duration) {
+        // Ignore key rollover, event batches and pauses. Bound the influence
+        // of one interval on the exponentially weighted average.
+        if !(Duration::from_millis(10)..=Duration::from_millis(400)).contains(&interval) {
+            return;
+        }
+        let sample = interval.as_micros() as u64;
+        self.interval_us = if self.samples == 0 {
+            sample
+        } else {
+            (7 * self.interval_us + sample) / 8
+        };
+        self.samples = self.samples.saturating_add(1);
+    }
+
+    fn preparation_gap(&self) -> Duration {
+        if self.samples < 8 {
+            return MIN_PREPARATION_GAP;
+        }
+        Duration::from_micros(self.interval_us / 8)
+            .clamp(MIN_PREPARATION_GAP, Duration::from_millis(20))
+    }
+}
+
 /// In-memory typing profile: aggregated dwell times and digraph intervals.
 #[derive(Clone, Default)]
 struct TypingProfile {
+    pace: Pace,
     /// Key -> list of dwell times (press to release) in microseconds.
     dwells: HashMap<String, VecDeque<u64>>,
     /// Digraph (prev_key, key) -> list of intervals in microseconds.
@@ -766,6 +803,7 @@ impl TypingProfile {
     fn press(&mut self, key: String, time: SystemTime) {
         if let Some((previous, previous_time)) = self.last_press.take() {
             if let Ok(interval) = time.duration_since(previous_time) {
+                self.pace.observe(interval);
                 if interval < Duration::from_secs(1) {
                     let samples = self.digraphs.entry((previous, key.clone())).or_default();
                     push_timing_sample(samples, interval);
@@ -791,6 +829,7 @@ impl TypingProfile {
     }
 
     fn reset_context(&mut self) {
+        self.pace = Pace::default();
         self.last_press = None;
         self.presses.clear();
     }
@@ -818,10 +857,13 @@ pub(crate) fn reset_key_timing() {
     }
 }
 
-pub(crate) fn record_key_press(key_name: &str, time: SystemTime) {
+pub(crate) fn record_key_press(key_name: &str, time: SystemTime) -> Duration {
     if let Ok(mut profile) = typing_profile().lock() {
         profile.press(key_name.to_lowercase(), time);
         PROFILE_DIRTY.store(true, Ordering::Relaxed);
+        profile.pace.preparation_gap()
+    } else {
+        MIN_PREPARATION_GAP
     }
 }
 
@@ -1254,6 +1296,30 @@ mod tests {
         flush_pending();
         assert_eq!(parse_rule_stats(&read_personal(RULE_STATS_FILE))[0], [1, 1]);
         std::fs::remove_dir_all(config_dir().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn pace_only_adapts_after_consistent_samples_and_resets_at_boundaries() {
+        let mut profile = TypingProfile::default();
+        let mut now = SystemTime::UNIX_EPOCH;
+        for _ in 0..8 {
+            profile.press("k".into(), now);
+            now += Duration::from_millis(80);
+        }
+        assert_eq!(profile.pace.preparation_gap(), MIN_PREPARATION_GAP);
+        profile.press("k".into(), now);
+        for gap in [0, 1, 9, 401, 1_000] {
+            now += Duration::from_millis(gap);
+            profile.press("k".into(), now);
+            assert_eq!(profile.pace.preparation_gap(), Duration::from_millis(10));
+        }
+        for _ in 0..300 {
+            profile.pace.observe(Duration::from_millis(400));
+        }
+        assert_eq!(profile.pace.preparation_gap(), Duration::from_millis(20));
+        profile.reset_context();
+        assert_eq!(profile.pace.preparation_gap(), MIN_PREPARATION_GAP);
+        assert_eq!(profile.pace.samples, 0);
     }
 
     #[test]
