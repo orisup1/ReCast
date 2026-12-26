@@ -73,7 +73,10 @@ pub(crate) fn open_user_file(path: &std::path::Path) -> std::io::Result<std::fs:
 
 /// Windows text editors can prefix UTF-8 settings and word lists with a BOM.
 pub(crate) fn read_user_text(path: &std::path::Path) -> std::io::Result<String> {
-    let mut file = open_user_file(path)?;
+    read_text_file(open_user_file(path)?)
+}
+
+pub(crate) fn read_text_file(mut file: std::fs::File) -> std::io::Result<String> {
     let mut text = String::new();
     file.read_to_string(&mut text)?;
     if text.starts_with('\u{feff}') {

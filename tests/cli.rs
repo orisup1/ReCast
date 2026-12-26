@@ -1199,13 +1199,23 @@ fn personal_export_is_private_exclusive_and_limited_to_saved_files() {
     assert!(export(&dest, &[]).status.success());
     assert!(!dest.exists());
     let private = "sentinelquartz\t3\nשלום\t5\n";
-    std::fs::write(personal.join("freq.txt"), private).unwrap();
+    let saved = format!("\u{feff}{private}");
+    std::fs::write(personal.join("freq.txt"), &saved).unwrap();
     std::fs::write(personal.join("freq.123.tmp"), private).unwrap();
     std::fs::write(personal.join("notes.txt"), private).unwrap();
     symlink(personal.join("notes.txt"), personal.join("profile.txt")).unwrap();
     assert!(!export(&dest, &[]).status.success());
     assert!(!dest.exists());
-    std::fs::remove_file(personal.join("profile.txt")).unwrap();
+    let profile = personal.join("profile.txt");
+    std::fs::remove_file(&profile).unwrap();
+    nix::unistd::mkfifo(&profile, nix::sys::stat::Mode::S_IRWXU).unwrap();
+    assert!(!export(&dest, &[]).status.success());
+    assert!(!dest.exists());
+    std::fs::remove_file(&profile).unwrap();
+    std::fs::write(&profile, [0xff]).unwrap();
+    assert!(!export(&dest, &[]).status.success());
+    assert!(!dest.exists());
+    std::fs::remove_file(&profile).unwrap();
     assert_eq!(export(&dest, &["--stop"]).status.code(), Some(2));
     assert!(!dest.exists());
     let result = export(&dest, &[]);
@@ -1223,7 +1233,7 @@ fn personal_export_is_private_exclusive_and_limited_to_saved_files() {
     assert_eq!(std::fs::read_to_string(&copy).unwrap(), "existing");
     assert_eq!(
         std::fs::read_to_string(personal.join("freq.txt")).unwrap(),
-        private
+        saved
     );
     std::fs::remove_dir_all(dir).unwrap();
 }

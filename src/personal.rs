@@ -1176,25 +1176,62 @@ fn read_private(path: &std::path::Path) -> std::io::Result<Option<String>> {
     if let Some(dir) = path.parent() {
         check_personal_directory(dir)?;
     }
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_symlink()) {
-        return Err(std::io::Error::other("Personal data file is a symlink"));
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    check_personal_file(&metadata)?;
+    open_personal_file(path)
+        .and_then(crate::settings::read_text_file)
+        .map(Some)
+}
+
+// Windows junctions and other reparse points can redirect reads or deletion.
+fn is_link(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
-    crate::settings::read_optional_user_text(path)
+    #[cfg(not(windows))]
+    metadata.is_symlink()
+}
+
+fn check_personal_file(metadata: &std::fs::Metadata) -> std::io::Result<()> {
+    if is_link(metadata) || !metadata.is_file() {
+        return Err(std::io::Error::other(
+            "Expected a regular personal data file",
+        ));
+    }
+    Ok(())
+}
+
+// A file can be replaced after the initial check. Reject links at open
+// time and check the resulting handle before reading any personal text.
+fn open_personal_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(winapi::um::winbase::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    check_personal_file(&file.metadata()?)?;
+    Ok(file)
 }
 
 // A linked personal directory can point at unrelated files with the same names.
 fn check_personal_directory(path: &std::path::Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
-            // Windows junctions can redirect clear_data just like symlinks.
-            #[cfg(windows)]
-            let linked = {
-                use std::os::windows::fs::MetadataExt;
-                metadata.file_attributes() & winapi::um::winnt::FILE_ATTRIBUTE_REPARSE_POINT != 0
-            };
-            #[cfg(not(windows))]
-            let linked = metadata.is_symlink();
-            if linked || !metadata.is_dir() {
+            if is_link(&metadata) || !metadata.is_dir() {
                 return Err(std::io::Error::other(
                     "The personal data path must be a directory, not a link or junction",
                 ));
@@ -1508,6 +1545,8 @@ mod tests {
 
             std::fs::remove_file(&path).unwrap();
             std::os::unix::fs::symlink(&unrelated, &path).unwrap();
+            // Bypass the preliminary check as if the link had just appeared.
+            assert!(open_personal_file(&path).is_err());
             assert!(read_private(&path).is_err());
             assert!(flush().is_err());
             assert!(std::fs::symlink_metadata(&path)
