@@ -197,7 +197,18 @@ fn assess_with_visible(
     }
     // An unranked but valid word beneath a repeated key is another plausible
     // original. Do not let a frequent neighbor substitute for that uncertainty.
-    let keep_cost = if unranked_repeat_base(word, &best.evidence.text, dict, freq) {
+    let repeat = unranked_repeat_base(word, &best.evidence.text, dict, freq);
+    let collapse = repeat
+        && result.candidates.len() == 1
+        && best.edits == 2
+        && best.stem.is_none()
+        && internal_triple_collapse(word, &best.evidence.text);
+    if collapse {
+        details.push_str(
+            "\nThe sole ranked candidate collapses an internal triple repeat to one letter.",
+        );
+    }
+    let keep_cost = if repeat && !collapse {
         super::COST_DOUBLE
     } else if best.edits == 2 && word.chars().count() >= TWO_EDIT_MIN_LEN {
         TWO_EDIT_BUDGET
@@ -239,6 +250,30 @@ fn assess_with_visible(
             lead: Some(lead),
         }),
     }
+}
+
+/// An internal run of exactly three vowel letters can be two extra
+/// keystrokes. Require an otherwise identical long word and a single
+/// repeated run. A final run may be deliberate emphasis.
+fn internal_triple_collapse(word: &str, proposed: &str) -> bool {
+    let letters: Vec<_> = word.chars().collect();
+    if letters.len() < 8 {
+        return false;
+    }
+    let mut repeats = letters.windows(2).enumerate().filter(|(_, w)| w[0] == w[1]);
+    let Some((i, pair)) = repeats.next() else {
+        return false;
+    };
+    i > 0
+        && i + 3 < letters.len()
+        && matches!(pair[0], 'י' | 'ו')
+        && repeats.next().is_some_and(|(j, _)| j == i + 1)
+        && repeats.next().is_none()
+        && letters[..i]
+            .iter()
+            .chain(&letters[i + 2..])
+            .copied()
+            .eq(proposed.chars())
 }
 
 fn unranked_repeat_base(word: &str, proposed: &str, dict: Dict, freq: Freq) -> bool {
@@ -1030,6 +1065,39 @@ mod tests {
             correction_suggestions("וכשמקלדתת", d, f, None).contains(&"וכשמקלדת".to_owned()),
             "explicit correction must reach a directly attested rare word"
         );
+    }
+
+    #[test]
+    fn triple_repeat_requires_a_unique_direct_long_internal_collapse() {
+        let d = Dict::of(&["המחשבים", "המחשביים"]);
+        let f = Freq::of(&[("המחשבים", 8_697)]);
+        let mut config = Config::global().as_ref().clone();
+        config.spell_enabled = true;
+        config.spell_max_dist = 2;
+        config.spell_max_rank = 75_000;
+        let assessment = assess_with("המחשבייים", d, f, None, &config);
+        assert_eq!(
+            assessment.correction.as_deref(),
+            Some("המחשבים"),
+            "{}",
+            assessment.details
+        );
+        assert!(assessment.details.contains("triple repeat"));
+        config.spell_max_dist = 1;
+        assert_eq!(
+            assess_with("המחשבייים", d, f, None, &config).correction,
+            None
+        );
+        for (word, proposed) in [
+            ("המחשבייים", "המחקרים"),
+            ("המחשביייים", "המחשביים"),
+            ("המחשביייבב", "המחשביבב"),
+            ("המחשבייי", "המחשבי"),
+            ("היייים", "היים"),
+            ("המחשבבבים", "המחשבים"),
+        ] {
+            assert!(!internal_triple_collapse(word, proposed));
+        }
     }
 
     #[test]
