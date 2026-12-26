@@ -932,7 +932,7 @@ impl Prepared {
                         let limit = budget.min(cost_limit_for_rank(rank, max_rank, word.len()));
                         let bytes = cand.as_bytes();
                         if bytes.len().abs_diff(word.len()) as u32 * COST_DOUBLE <= limit
-                            && letters.bound(bytes) <= limit
+                            && letters.lower_bound(bytes, limit) <= limit
                         {
                             if let Some(cost) = dp.distance(word.as_bytes(), bytes, limit) {
                                 candidates.push((cand, rank, cost));
@@ -1104,7 +1104,7 @@ impl<'a> Search<'a> {
         if len_gap > budget {
             return;
         }
-        let lower_bound = len_gap.max(self.typed_letters.bound(cb));
+        let lower_bound = len_gap.max(self.typed_letters.lower_bound(cb, budget));
         if lower_bound > budget {
             return;
         }
@@ -1503,6 +1503,10 @@ struct Subsequence {
     len: u32,
     removal_discount: u32,
     insertion_discount: u32,
+    // Bit sets of typed letters that need an ordinary edit when absent.
+    ordinary: u32,
+    full_cost: u32,
+    discounted_by: [u32; 26],
 }
 
 impl Subsequence {
@@ -1517,17 +1521,36 @@ impl Subsequence {
             len: word.len() as u32,
             removal_discount: 0,
             insertion_discount: 0,
+            ordinary: 0,
+            full_cost: 0,
+            discounted_by: [0; 26],
         }
     }
 
     fn new(word: &str) -> Self {
         let mut bound = Self::from_letters(word);
+        for (i, c) in word.bytes().enumerate() {
+            let bit = 1 << (c - b'a');
+            let cost = extra_cost(word.as_bytes(), i + 1);
+            if cost > COST_DOUBLE {
+                bound.ordinary |= bit;
+            }
+            if cost == COST_EDIT && i + 1 != word.len() {
+                bound.full_cost |= bit;
+            }
+        }
         // Count every possible use of a cheap block substitution. Different
         // rules can overlap, which only makes the lower bound more generous.
         for rule in RULES {
             let occurrences = word.matches(rule.from).count() as u32;
             if occurrences == 0 {
                 continue;
+            }
+            // Even the first output letter anywhere in the candidate
+            // grants the entire block an exemption from the surcharge.
+            let first = (rule.to.as_bytes()[0] - b'a') as usize;
+            for c in rule.from.bytes() {
+                bound.discounted_by[first] |= 1 << (c - b'a');
             }
             let common = Self::from_letters(rule.from).common(rule.to.as_bytes());
             let saving =
@@ -1555,12 +1578,39 @@ impl Subsequence {
     // at most one unmatched letter on each side. Concatenating the matches
     // of any alignment gives a subsequence no longer than the LCS.
     fn bound(&self, candidate: &[u8]) -> u32 {
+        self.lower_bound(candidate, u32::MAX)
+    }
+
+    fn lower_bound(&self, candidate: &[u8], budget: u32) -> u32 {
         let common = self.common(candidate);
         let removed = (self.len - common) * COST_DOUBLE;
         let added = (candidate.len() as u32 - common) * COST_DOUBLE;
-        removed
-            .saturating_sub(self.removal_discount)
-            .max(added.saturating_sub(self.insertion_discount))
+        let base = removed.saturating_sub(self.removal_discount);
+        let lower = base.max(added.saturating_sub(self.insertion_discount));
+        if lower > budget || self.len < DIST3_MIN_LEN as u32 {
+            return lower;
+        }
+        // A letter missing everywhere cannot participate in a swap or
+        // rotation. Charge one unavoidable edit per distinct absent letter
+        // above the LCS floor. Credit even a distant occurrence of a
+        // neighboring key. A terminal deletion may have the stray-key rate.
+        let mut missing = self.ordinary;
+        let mut adjacent = 0;
+        let table = adjacency_table();
+        for &c in candidate.iter().filter(|c| c.is_ascii_lowercase()) {
+            let index = (c - b'a') as usize;
+            missing &= !((1 << index) | self.discounted_by[index]);
+            let (row, diag) = table[index];
+            adjacent |= row | diag;
+        }
+        let distant = self.full_cost & missing & !adjacent;
+        let vowels = b"aeiouy"
+            .iter()
+            .fold(0u32, |mask, c| mask | (1 << (c - b'a')));
+        let surcharge = missing.count_ones() * (COST_ADJACENT_ROW - COST_DOUBLE)
+            + distant.count_ones() * (COST_VOWEL - COST_ADJACENT_ROW)
+            + (distant & !vowels).count_ones() * (COST_EDIT - COST_VOWEL);
+        lower.max(base + surcharge)
     }
 }
 
@@ -3282,6 +3332,57 @@ mod tests {
         assert_eq!(bound.common(word.as_bytes()), 64);
         assert_eq!(bound.common(b"baab"), 3);
         assert_eq!(bound.common(b"'b"), 1);
+    }
+
+    /// Compare the pruning bound to a full-budget alignment after up to
+    /// three mutations. Include block confusions and punctuation in targets.
+    fn compare_bounds(samples: usize) {
+        let mut state = 12345u64;
+        let mut pick = |limit: usize| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 32) as usize % limit
+        };
+        let mut dp = Dp::default();
+        for seed in 0..samples {
+            let len = 8 + pick(9);
+            let mut word: String = (0..len)
+                .map(|_| char::from(b'a' + pick(26) as u8))
+                .collect();
+            let rule = &RULES[pick(RULES.len())];
+            let at = pick(len);
+            word.insert_str(at, rule.from);
+            let mut candidate = word.as_bytes().to_vec();
+            candidate.splice(at..at + rule.from.len(), rule.to.bytes());
+            for _ in 0..pick(3) {
+                let i = pick(candidate.len());
+                let letter = b"abcdefghijklmnopqrstuvwxyz'"[pick(27)];
+                match pick(4) {
+                    0 => candidate.insert(i, letter),
+                    1 => {
+                        candidate.remove(i);
+                    }
+                    2 => candidate[i] = letter,
+                    _ => candidate[i.saturating_sub(1)..=i].reverse(),
+                }
+            }
+            let bound = Subsequence::new(&word).bound(&candidate);
+            let exact = dp.distance(word.as_bytes(), &candidate, 5000).unwrap();
+            assert!(
+                bound <= exact,
+                "seed {seed}: {word} / {candidate:?}: {bound} > {exact}"
+            );
+        }
+    }
+
+    #[test]
+    fn generated_bound_smoke() {
+        compare_bounds(2048);
+    }
+
+    #[test]
+    #[ignore = "two million full-budget spelling comparisons"]
+    fn omega_alignment_stress() {
+        compare_bounds(2_000_000);
     }
 
     #[test]
