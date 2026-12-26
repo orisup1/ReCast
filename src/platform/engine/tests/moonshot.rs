@@ -834,3 +834,43 @@ fn undo_history_expires_on_lost_reply_focus_drift_or_suffix_overflow() {
         assert!(!crate::complete::suppressed("recieve"));
     }
 }
+
+#[test]
+fn delayed_explicit_edit_reply_cannot_arm_undo_in_another_field() {
+    if !isolated() {
+        return;
+    }
+    for selection in [false, true] {
+        let s = Session::new();
+        let (written, acknowledge) = gate(&INJECT_RETURN_GATE);
+        if selection {
+            *s.engine.injector.text.lock().unwrap() = "akuo".into();
+            *SELECTION.lock().unwrap() = Some(Selection {
+                start: 0,
+                length: 4,
+                text: "akuo".into(),
+            });
+            s.tap(Simulated::CTRL_LEFT);
+            s.tap(Simulated::CTRL_LEFT);
+        } else {
+            s.type_text("keyb");
+            s.tap(Simulated::SHIFT_RIGHT);
+        }
+        s.pending();
+        s.proceed.send(()).unwrap();
+        reached(&written);
+        FOCUS.store(5, Ordering::SeqCst);
+        acknowledge.send(()).unwrap();
+        s.idle();
+        FOCUS.store(1, Ordering::SeqCst);
+        assert_eq!(s.text(), if selection { "שלום" } else { "keyboard" });
+        assert!(
+            s.engine.lock().last_action.is_none(),
+            "selection={selection}"
+        );
+        assert!(s.engine.lock().cycle.is_none());
+        assert!(s.engine.lock().pending_learning.is_none());
+        assert!(s.engine.control.history().is_empty());
+        *SELECTION.lock().unwrap() = None;
+    }
+}

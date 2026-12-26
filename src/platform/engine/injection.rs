@@ -500,13 +500,21 @@ impl<P: Platform> Engine<P> {
         let Some(after) = P::replace_selection(self, &focus, &selected, &text, generation) else {
             return;
         };
+        // A selection write can succeed in the original editor while the
+        // user is already in another field. Do not publish the old range.
+        let still_here = self.validate_replacement(generation, Some(&focus)) == Some(Some(focus));
         let mut st = self.lock();
-        if st.generation == generation {
+        if st.generation != generation {
+            return;
+        }
+        if still_here {
             st.last_action = Some(LastAction::Selection {
                 before: selected.text,
                 after,
             });
             st.no_fix = true;
+        } else {
+            st.invalidate_text();
         }
     }
 
@@ -679,9 +687,7 @@ impl<P: Platform> Engine<P> {
         // A reply describes the write in the original editor. If that
         // editor lost focus while the reply was in flight, never publish
         // undo or learning state, retry the write, or roll back its layout.
-        if (automatic || undoing)
-            && self.validate_replacement(generation, target.as_ref()) != Some(target)
-        {
+        if self.validate_replacement(generation, target.as_ref()) != Some(target) {
             let mut st = self.lock();
             if st.generation == generation {
                 report(AutomaticCheck::Uncertain);

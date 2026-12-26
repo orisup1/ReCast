@@ -40,6 +40,15 @@ static LAYOUT_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static INJECT_RETURN_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static CHECK_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
 static PREPARE_GATE: Mutex<Option<FocusGate>> = Mutex::new(None);
+
+fn pause_injection_reply() {
+    let gate = INJECT_RETURN_GATE.lock().unwrap().take();
+    if let Some(gate) = gate {
+        gate.ready.send(()).unwrap();
+        gate.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+}
+
 pub(super) fn pause_word_check() {
     let gate = CHECK_GATE.lock().unwrap().take();
     if let Some(gate) = gate {
@@ -221,6 +230,9 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
             text: text.to_owned(),
         };
         *selection = Some(after.clone());
+        drop(screen);
+        drop(selection);
+        pause_injection_reply();
         Some(after)
     }
     fn input_empty(screen: &Screen) -> bool {
@@ -345,11 +357,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
         }
         drop(caret);
         drop(screen);
-        let gate = INJECT_RETURN_GATE.lock().unwrap().take();
-        if let Some(gate) = gate {
-            gate.ready.send(()).unwrap();
-            gate.proceed.recv_timeout(Duration::from_secs(3)).unwrap();
-        }
+        pause_injection_reply();
         if engine.injector.lose_ack.load(Ordering::SeqCst) {
             return None;
         }
