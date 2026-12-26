@@ -69,10 +69,31 @@ fn benchmark_capture_allocations() {
     for (mut values, stage) in samples.into_iter().zip(["letter", "space"]) {
         values.sort_unstable();
         let allocations: usize = values.iter().map(|v| v.1).sum();
+        assert_eq!(allocations, 0, "warm {stage} snapshot allocated");
         eprintln!(
             "{stage} n={} allocations={allocations} p99={:?}",
             values.len(),
             values[(values.len() * 99).div_ceil(100) - 1].0
         );
+    }
+}
+
+#[test]
+fn snapshots_spill_without_losing_the_word_or_its_separator() {
+    if !isolated() {
+        return;
+    }
+    for length in [15, 16, 17, crate::types::MAX_WORD_KEYS] {
+        let s = Session::new();
+        let word = "z".repeat(length);
+        s.type_text(&word);
+        s.type_text(" ");
+        assert_eq!(
+            s.engine.lock().deletion_tail.as_ref().unwrap().len(),
+            length + 1
+        );
+        s.backspace();
+        assert_eq!(s.text(), word);
+        assert_eq!(s.engine.lock().keys.len(), length);
     }
 }

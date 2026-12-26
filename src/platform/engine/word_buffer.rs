@@ -30,6 +30,10 @@ pub struct Typed<K> {
     pub shift: bool,
 }
 
+/// Short words plus their separator fit inline. Longer snapshots keep the
+/// existing limits and spill to the heap without truncation.
+pub(super) type KeySnapshot<K> = smallvec::SmallVec<[Typed<K>; 16]>;
+
 /// Tracked text available to the conversion and optional undo gestures.
 /// Corrections carry both visible keys and undo data; skipped words can be
 /// converted by double-tap action. Cursor movement invalidates every variant.
@@ -44,7 +48,7 @@ pub enum LastAction<P: Platform> {
     Skipped(LastSkip<P>),
     /// An unchanged word can be explicitly reconsidered, including ambiguous words.
     Unchanged {
-        keys: Vec<Typed<P::Key>>,
+        keys: KeySnapshot<P::Key>,
         terminator: Option<P::Key>,
         trailing_spaces: Vec<Typed<P::Key>>,
         layout: Option<Language>,
@@ -62,7 +66,7 @@ pub enum LastAction<P: Platform> {
 pub struct LastFix<P: Platform> {
     /// Only confirmed same-layout spelling edits own a history. Entries are
     /// flat snapshots, newest last, each ending at the next original Space.
-    pub(super) history: Option<VecDeque<LastFix<P>>>,
+    pub(super) history: Option<Vec<LastFix<P>>>,
     /// A promoted entry must never use synthetic Backspace fallback.
     pub(super) require_readback: bool,
     /// Exact injected suffix, including its original terminator, for native undo.
@@ -157,7 +161,7 @@ impl<P: Platform> LastAction<P> {
         let end = tail.iter().position(|typed| P::is_terminator(typed.key))?;
         let (separator, spaces) = tail[end..].split_first()?;
         (end > 0 && spaces.len() <= MAX_UNDO_SPACES).then(|| Self::Unchanged {
-            keys: tail[..end].to_vec(),
+            keys: KeySnapshot::from_slice(&tail[..end]),
             terminator: Some(separator.key),
             trailing_spaces: spaces.to_vec(),
             layout: Some(layout),
@@ -250,7 +254,7 @@ impl<P: Platform> LastFix<P> {
         if !self.is_automatic_spelling() || self.terminator.is_none() {
             return;
         }
-        self.history = Some(VecDeque::new());
+        self.history = Some(Vec::new());
         let Some(LastAction::Fixed(mut previous)) = prior else {
             return;
         };
@@ -269,7 +273,7 @@ impl<P: Platform> LastFix<P> {
         {
             return;
         }
-        history.push_back(previous);
+        history.push(previous);
         let mut remaining = MAX_UNDO_SUFFIX;
         let keep = history
             .iter()
@@ -291,7 +295,7 @@ impl<P: Platform> LastFix<P> {
             return None;
         }
         let mut history = self.history?;
-        let mut older = history.pop_back()?;
+        let mut older = history.pop()?;
         older.suffix.push_str(&self.suffix);
         if older.suffix.chars().count() > MAX_UNDO_SUFFIX {
             return None;
@@ -400,7 +404,7 @@ pub struct AppState<P: Platform> {
     /// Last known finished word and separators, retained while the next word is typed.
     /// Some(empty) means the tracked word was fully erased; repeated Backspace
     /// must not suppress the next freshly captured word. None means unknown text.
-    pub(super) deletion_tail: Option<Vec<Typed<P::Key>>>,
+    pub(super) deletion_tail: Option<KeySnapshot<P::Key>>,
     /// Finished word preserved across an earlier correction that retypes it
     /// verbatim, so its own check can still land after that correction.
     pub(super) preserved_word_tail: Option<Vec<Typed<P::Key>>>,
@@ -569,7 +573,7 @@ impl<P: Platform> AppState<P> {
         if !matches!(self.last_action, Some(LastAction::Fixed(_))) {
             return;
         }
-        match layout.and_then(|lang| reading::<P>(&[typed], lang).chars().next()) {
+        match layout.and_then(|lang| visible_char::<P>(typed, lang)) {
             Some(ch) => self.push_fix_suffix(ch),
             None => self.last_action = None,
         }
@@ -687,19 +691,19 @@ pub(super) fn hebrew_char<P: Platform>(typed: Typed<P::Key>) -> Option<char> {
 /// difference nobody chose.
 pub fn reading<P: Platform>(keys: &[Typed<P::Key>], lang: Language) -> String {
     keys.iter()
-        .filter_map(|t| match lang {
-            _ if P::is_terminator(t.key) => Some(if P::is_line_break(t.key) { '\n' } else { ' ' }),
-            Language::English => P::english_char(t.key, t.shift).map(|c| {
-                if t.shift {
-                    c.to_ascii_uppercase()
-                } else {
-                    c
-                }
-            }),
-            // Hebrew has no case, so the shift the user held says nothing.
-            Language::Hebrew => hebrew_char::<P>(*t),
-        })
+        .filter_map(|&t| visible_char::<P>(t, lang))
         .collect()
+}
+
+fn visible_char<P: Platform>(t: Typed<P::Key>, lang: Language) -> Option<char> {
+    match lang {
+        _ if P::is_terminator(t.key) => Some(if P::is_line_break(t.key) { '\n' } else { ' ' }),
+        Language::English => {
+            P::english_char(t.key, t.shift)
+                .map(|c| if t.shift { c.to_ascii_uppercase() } else { c })
+        }
+        Language::Hebrew => hebrew_char::<P>(t),
+    }
 }
 
 pub(super) fn non_empty(s: String) -> Option<String> {

@@ -217,11 +217,10 @@ impl<T> WordBuffer<T> {
 
     /// End the word: drop the keys and start listening again.
     ///
-    /// Also releases the buffer's capacity, so one long token does not leave a
-    /// 64-key allocation behind for the rest of the process's life.
+    /// Reuse the bounded allocation across words. An overlong token
+    /// still releases it in `give_up`.
     pub fn clear(&mut self) {
         self.keys.clear();
-        self.keys.shrink_to_fit();
         self.given_up = false;
     }
 

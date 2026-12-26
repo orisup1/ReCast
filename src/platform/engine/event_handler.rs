@@ -535,7 +535,7 @@ impl<P: Platform> Engine<P> {
                     retype.backspaced = true;
                 }
                 if st.keys.is_empty() && !st.no_fix {
-                    st.deletion_tail.get_or_insert_with(Vec::new);
+                    st.deletion_tail.get_or_insert_default();
                 }
                 st.pop_fix_suffix();
             } else if let Some(mut tail) = st.deletion_tail.take() {
@@ -669,10 +669,7 @@ impl<P: Platform> Engine<P> {
                 && P::english_char_plain(key).is_some_and(|ch| ch.is_ascii_alphabetic())
             {
                 st.speculate = true;
-                if !st.word_check_worker {
-                    drop(st);
-                    self.ensure_word_check_worker();
-                }
+                self.wake_word_check_worker(st);
             }
         }
     }

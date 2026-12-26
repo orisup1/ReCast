@@ -2,8 +2,8 @@
 
 use super::injection::{Commit, RetryContext};
 use super::word_buffer::{
-    hebrew_char, non_empty, Retype, SpellingEdit, MAX_SUGGESTION_REQUESTS, MAX_UNDO_SPACES,
-    MAX_UNDO_SUFFIX,
+    hebrew_char, non_empty, KeySnapshot, Retype, SpellingEdit, MAX_SUGGESTION_REQUESTS,
+    MAX_UNDO_SPACES, MAX_UNDO_SUFFIX,
 };
 use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Plan, Platform, Typed,
@@ -32,11 +32,27 @@ impl<P: Platform> Cycle<P> {
     }
 }
 
+// A live check owns its fresh observation. Only replay needs to share one
+// observation among several checks (native focus handles need not be Clone).
+enum CheckFocus<T> {
+    Live(T),
+    Replay(Arc<T>),
+}
+
+impl<T> CheckFocus<T> {
+    fn target(&self) -> &T {
+        match self {
+            Self::Live(target) => target,
+            Self::Replay(target) => target,
+        }
+    }
+}
+
 pub(super) struct WordCheck<P: Platform> {
-    keys: Vec<Typed<P::Key>>,
+    keys: KeySnapshot<P::Key>,
     key: P::Key,
     shift: bool,
-    focus: Option<Arc<P::Focus>>,
+    focus: Option<CheckFocus<P::Focus>>,
     mode: crate::config::AppMode,
     layout: Option<Language>,
     generation: u64,
@@ -129,10 +145,10 @@ impl<P: Platform> AppState<P> {
                 && following <= MAX_UNDO_SUFFIX
             {
                 self.enqueue_word_check(WordCheck {
-                    keys: text[start..end].to_vec(),
+                    keys: KeySnapshot::from_slice(&text[start..end]),
                     key: typed.key,
                     shift: typed.shift,
-                    focus: focus.clone(),
+                    focus: focus.clone().map(CheckFocus::Replay),
                     mode: self.mode,
                     layout,
                     generation: self.generation,
@@ -302,7 +318,7 @@ impl<P: Platform> Engine<P> {
                 && (!P::requires_focus() || focus.is_some())
             {
                 st.last_action = Some(LastAction::Unchanged {
-                    keys: st.keys.to_vec(),
+                    keys: KeySnapshot::from_slice(&st.keys),
                     terminator: Some(key),
                     trailing_spaces: Vec::new(),
                     layout,
@@ -336,7 +352,7 @@ impl<P: Platform> Engine<P> {
                         // An explicitly chosen word must not be autocorrected on acceptance.
                         st.history.push(lang);
                         st.accept_offer(chosen, pending.manual_pair.as_ref());
-                        let mut tail = st.keys.to_vec();
+                        let mut tail = KeySnapshot::from_slice(&st.keys);
                         tail.push(Typed { key, shift });
                         st.deletion_tail = Some(tail);
                         if P::is_line_break(key) {
@@ -361,7 +377,7 @@ impl<P: Platform> Engine<P> {
         }
 
         st.finish_completion_use(false);
-        let mut tail = st.keys.to_vec();
+        let mut tail = KeySnapshot::from_slice(&st.keys);
         tail.push(Typed { key, shift });
         st.deletion_tail = Some(tail);
         let restored = matches!(st.spelling_edit.take(), Some(SpellingEdit::Corrected(lang, original))
@@ -369,7 +385,7 @@ impl<P: Platform> Engine<P> {
         if restored || st.mode == crate::config::AppMode::ManualOnly {
             st.retype = None;
             st.last_action = Some(LastAction::Unchanged {
-                keys: st.keys.to_vec(),
+                keys: KeySnapshot::from_slice(&st.keys),
                 terminator: Some(key),
                 trailing_spaces: Vec::new(),
                 layout,
@@ -388,7 +404,7 @@ impl<P: Platform> Engine<P> {
         }
         if st.last_action.is_none() {
             st.last_action = Some(LastAction::Unchanged {
-                keys: st.keys.to_vec(),
+                keys: KeySnapshot::from_slice(&st.keys),
                 terminator: Some(key),
                 trailing_spaces: Vec::new(),
                 layout,
@@ -396,10 +412,10 @@ impl<P: Platform> Engine<P> {
         }
         let check = WordCheck {
             prepared,
-            keys: st.keys.to_vec(),
+            keys: KeySnapshot::from_slice(&st.keys),
             key,
             shift,
-            focus: focus.map(Arc::new),
+            focus: focus.map(CheckFocus::Live),
             mode: st.mode,
             layout,
             generation: st.generation,
@@ -409,12 +425,14 @@ impl<P: Platform> Engine<P> {
         };
         st.enqueue_word_check(check);
         st.keys.clear();
-        drop(st);
-        self.ensure_word_check_worker();
+        self.wake_word_check_worker(st);
     }
 
     pub(crate) fn ensure_word_check_worker(self: &Arc<Self>) {
-        let mut st = self.lock();
+        self.wake_word_check_worker(self.lock());
+    }
+
+    pub(super) fn wake_word_check_worker(self: &Arc<Self>, mut st: MutexGuard<'_, AppState<P>>) {
         // Explicit requests and visible offers take priority over automatic checks.
         if st.word_check_worker
             || (st.word_checks.is_empty() && !st.speculate)
@@ -691,7 +709,7 @@ impl<P: Platform> Engine<P> {
             st.interrupt_capture();
             return;
         }
-        if current_focus.as_ref() != focus.as_deref()
+        if current_focus.as_ref() != focus.as_ref().map(CheckFocus::target)
             || st.mode != mode
             || current_layout != layout
             || !self.control.is_enabled()
@@ -780,7 +798,7 @@ impl<P: Platform> Engine<P> {
             if preserved_word {
                 // The intervening finished word stays on screen verbatim;
                 // keep its tail so its own check can land after this one.
-                st.preserved_word_tail = st.deletion_tail.clone();
+                st.preserved_word_tail = st.deletion_tail.as_deref().map(<[_]>::to_vec);
             }
             st.keys.clear();
             self.start_replacement(
@@ -870,7 +888,7 @@ impl<P: Platform> Engine<P> {
             // Nothing happened to this word, and the only reason is that the
             // user has it listed. Keep it available for explicit conversion.
             st.last_action = Some(LastAction::Skipped(LastSkip {
-                keys: keys.clone(),
+                keys: keys.to_vec(),
                 terminator: Some(key),
                 trailing_spaces: Vec::new(),
                 layout: current_layout,
@@ -1035,13 +1053,13 @@ impl<P: Platform> Engine<P> {
             let action = st.last_action.as_ref().or(restored.as_ref());
             let (keys, terminator, spaces, layout) = match action {
                 Some(LastAction::Fixed(fix)) => (
-                    &fix.visible,
+                    fix.visible.as_slice(),
                     fix.terminator,
                     &fix.trailing_spaces,
                     Some(fix.visible_layout),
                 ),
                 Some(LastAction::Skipped(skip)) => (
-                    &skip.keys,
+                    skip.keys.as_slice(),
                     skip.terminator,
                     &skip.trailing_spaces,
                     skip.layout,
@@ -1051,7 +1069,7 @@ impl<P: Platform> Engine<P> {
                     terminator,
                     trailing_spaces,
                     layout,
-                }) => (keys, *terminator, trailing_spaces, *layout),
+                }) => (keys.as_slice(), *terminator, trailing_spaces, *layout),
                 _ => return,
             };
             let mut separators = Vec::with_capacity(spaces.len() + 1);
@@ -1059,7 +1077,7 @@ impl<P: Platform> Engine<P> {
                 separators.push(Typed { key, shift: false });
             }
             separators.extend_from_slice(spaces);
-            (keys.clone(), separators, layout.unwrap_or(active_lang))
+            (keys.to_vec(), separators, layout.unwrap_or(active_lang))
         };
         // Passive cycling never touches the document. Avoid cloning the entire
         // candidate list and undo history for a replacement that cannot run.

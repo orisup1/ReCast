@@ -253,7 +253,14 @@ impl<P: Platform> Engine<P> {
                 layout,
             }) if !single => {
                 if let Some(layout) = layout.or(live_layout) {
-                    self.manual_correct(st, keys, terminator, trailing_spaces, layout, retry);
+                    self.manual_correct(
+                        st,
+                        keys.into_vec(),
+                        terminator,
+                        trailing_spaces,
+                        layout,
+                        retry,
+                    );
                 } else {
                     st.last_action = retry.last_action;
                 }

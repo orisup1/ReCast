@@ -2999,6 +2999,7 @@ dependencies = [
  "rdev",
  "serde_json",
  "signal-hook",
+ "smallvec",
  "tao",
  "tray-icon",
  "wayland-client",

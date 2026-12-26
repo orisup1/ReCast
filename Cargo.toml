@@ -37,6 +37,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-cli
 winresource = "0.1"
 
 [dependencies]
+smallvec = "1.15" # inline short key snapshots during capture
 getrandom = "0.3" # already in the graph; authenticate local status queries
 dirs = "4.0"
 chrono = "0.4"

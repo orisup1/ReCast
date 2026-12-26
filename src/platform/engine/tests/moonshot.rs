@@ -427,36 +427,35 @@ fn moonshot_continuation() {
     measure::<true>("", true, 8);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[test]
-#[ignore = "sample a synthetic listener with no input for two seconds"]
+#[ignore = "run alone to sample an idle synthetic listener"]
 fn moonshot_idle() {
+    fn cpu_time() -> Duration {
+        use nix::libc;
+        let mut time = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: time points to writable storage of the native timespec type.
+        assert_eq!(
+            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) },
+            0
+        );
+        Duration::new(time.tv_sec as u64, time.tv_nsec as u32)
+    }
     let s = Session::new();
     s.type_text("recieve ");
     s.pending();
     s.finish();
-    let ticks = || {
-        let stat = std::fs::read_to_string("/proc/self/stat").unwrap();
-        stat.rsplit_once(") ")
-            .unwrap()
-            .1
-            .split_whitespace()
-            .skip(11)
-            .take(2)
-            .map(|n| n.parse::<u64>().unwrap())
-            .sum::<u64>()
-    };
-    let start = ticks();
+    s.checks_ready();
+    let start = cpu_time();
     thread::sleep(Duration::from_secs(2));
-    eprintln!("idle CPU ticks over 2 s: {}", ticks() - start);
-    for line in std::fs::read_to_string("/proc/self/status")
-        .unwrap()
-        .lines()
-    {
-        if line.starts_with("VmRSS:") || line.starts_with("Threads:") {
-            eprintln!("{line}");
-        }
-    }
+    eprintln!(
+        "idle process CPU over 2 s: {:?}, resident: {:?}",
+        cpu_time() - start,
+        crate::footprint::rss_bytes()
+    );
     assert_eq!(s.text(), "receive ");
 }
 

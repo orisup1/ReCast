@@ -1,6 +1,8 @@
 //! Replacement workers, guarded injection, replay, and retry context.
 
-use super::word_buffer::{PendingLearning, SpellingEdit, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX};
+use super::word_buffer::{
+    KeySnapshot, PendingLearning, SpellingEdit, MAX_UNDO_SPACES, MAX_UNDO_SUFFIX,
+};
 use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Platform, Typed,
     MAX_SELECTION_BYTES,
@@ -16,7 +18,7 @@ pub(super) struct RetryContext<P: Platform> {
     pub(super) finish_completion_on_commit: bool,
     pub(super) clear_context_on_commit: bool,
     pub(super) keys: Vec<Typed<P::Key>>,
-    pub(super) deletion_tail: Option<Vec<Typed<P::Key>>>,
+    pub(super) deletion_tail: Option<KeySnapshot<P::Key>>,
     pub(super) no_fix: bool,
     pub(super) last_action: Option<LastAction<P>>,
     pub(super) cycle: Option<Cycle<P>>,
@@ -221,7 +223,7 @@ impl<P: Platform> AppState<P> {
             self.deletion_tail = ((first_complete || start > 0)
                 && word_end + 1 - start <= crate::types::MAX_WORD_KEYS
                 && end - word_end <= MAX_UNDO_SPACES)
-                .then(|| text[start..=end].to_vec());
+                .then(|| KeySnapshot::from_slice(&text[start..=end]));
         } else if preserves_finished_word {
             if let Some(tail) = &mut self.deletion_tail {
                 if tail.len() + buffered.len() <= crate::types::MAX_WORD_KEYS + MAX_UNDO_SPACES {
@@ -878,7 +880,7 @@ impl<P: Platform> Engine<P> {
                         && end - word_end <= MAX_UNDO_SPACES
                         && !verified_layout_undo
                 })
-                .map(|(start, _, end)| finished[start..=end].to_vec());
+                .map(|(start, _, end)| KeySnapshot::from_slice(&finished[start..=end]));
             let finished_layout = undo.as_ref().map(|fix| fix.visible_layout);
             let tracked_spaces = undo.as_ref().map_or(0, |fix| fix.trailing_spaces.len());
             let only_spaces = tracked_spaces + buffered.len() <= MAX_UNDO_SPACES
@@ -980,7 +982,7 @@ impl<P: Platform> Engine<P> {
                                 cycle.trailing_spaces.iter().skip(1).copied().collect();
                             trailing_spaces.extend_from_slice(&buffered);
                             Some(LastAction::Unchanged {
-                                keys: cycle.typed.clone(),
+                                keys: KeySnapshot::from_slice(&cycle.typed),
                                 terminator: cycle.trailing_spaces.first().map(|typed| typed.key),
                                 trailing_spaces,
                                 layout: Some(cycle.original_lang),
@@ -1010,7 +1012,7 @@ impl<P: Platform> Engine<P> {
                         && fix.terminator.is_some()
                         && !fix.visible.is_empty() =>
                 {
-                    let mut tail = fix.visible.clone();
+                    let mut tail = KeySnapshot::from_slice(&fix.visible);
                     tail.extend(fix.terminator.map(|key| Typed { key, shift: false }));
                     tail.extend_from_slice(&fix.trailing_spaces);
                     Some(tail)
@@ -1041,7 +1043,7 @@ impl<P: Platform> Engine<P> {
                     if !automatic && leading == buffered.len() && !keep_nonempty {
                         st.spelling_edit = previous_layout.map(SpellingEdit::Restored);
                     }
-                    st.deletion_tail = Some(preserved);
+                    st.deletion_tail = Some(preserved.into());
                 }
             }
             #[cfg(target_os = "linux")]
