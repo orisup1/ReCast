@@ -545,6 +545,14 @@ fn search_two_edits(
             24
         };
         let stem_limit = limit.saturating_sub(prefix.chars().count());
+        // Each insertion, deletion, substitution or adjacent swap leaves at
+        // most one unmatched letter on either side. Bound both counts using
+        // the same bit-parallel subsequence calculation as English spelling.
+        const { assert!(crate::types::MAX_WORD_KEYS <= 64) }
+        let mut positions = [0u64; 27];
+        for (i, &(letter, _)) in typed.iter().enumerate() {
+            positions[(letter as u32 - 'א' as u32) as usize] |= 1 << i;
+        }
         let mut intended = Vec::with_capacity(typed.len() + 2);
         let mut visit = |candidate: &str| {
             let len = candidate.chars().count();
@@ -554,7 +562,17 @@ fn search_two_edits(
             // The dictionaries also contain quoted and pointed entries.
             // This channel only aligns plain letters. In particular, keyboard
             // geometry cannot be indexed by a punctuation or combining mark.
-            if !candidate.chars().all(|ch| ('א'..='ת').contains(&ch)) {
+            let mut row = 0;
+            for letter in candidate.chars() {
+                if !('א'..='ת').contains(&letter) {
+                    return;
+                }
+                row =
+                    super::subsequence_step(row, positions[(letter as u32 - 'א' as u32) as usize]);
+            }
+            if len.max(typed.len()) > row.count_ones() as usize + 2
+                || (!explicit && !dict.contains(candidate))
+            {
                 return;
             }
             intended.clear();
@@ -569,7 +587,7 @@ fn search_two_edits(
             dict.for_each_with_prefix(&anchor, visit);
         } else {
             freq.for_each_with_prefix(&anchor, |candidate, rank| {
-                if rank <= max_rank && dict.contains(candidate) {
+                if rank <= max_rank {
                     visit(candidate);
                 }
             });

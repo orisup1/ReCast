@@ -375,17 +375,16 @@ pub(crate) fn hebrew_stem(word: &str, dict: Dict) -> Option<&str> {
 /// Enumerate supported boundaries without greedily committing to one stem.
 /// The same prefix grammar serves guards, ranked inference, and completion.
 pub(crate) fn hebrew_prefix_splits(word: &str) -> impl Iterator<Item = (&str, &str)> {
+    // Every character of a supported stack is itself a prefix letter.
+    // Stop at the first other letter, even when testing a spelling variant.
     word.char_indices()
-        .skip(1)
         .take(4)
+        .take_while(|(_, letter)| HE_PREFIXES.contains(letter))
         .enumerate()
-        .filter_map(move |(index, (boundary, _))| {
-            let (prefix, stem) = word.split_at(boundary);
+        .filter_map(move |(index, (start, letter))| {
+            let (prefix, stem) = word.split_at(start + letter.len_utf8());
             let supported = match index {
-                0 => prefix
-                    .chars()
-                    .next()
-                    .is_some_and(|c| HE_PREFIXES.contains(&c)),
+                0 => !stem.is_empty(),
                 1 => HE_PREFIX_PAIRS.contains(&prefix),
                 2 => HE_PREFIX_TRIPLES.contains(&prefix),
                 3 => HE_PREFIX_QUADS.contains(&prefix),

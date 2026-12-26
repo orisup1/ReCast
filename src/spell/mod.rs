@@ -1493,6 +1493,11 @@ fn position_penalty(i: usize) -> u32 {
 /// typed[i] increases the LCS length for this candidate prefix. Subtracting
 /// the shifted row selects the first matching bit in each gap between ones.
 /// Only the typed word has to fit in a machine word.
+fn subsequence_step(row: u64, matches: u64) -> u64 {
+    let union = row | matches;
+    union & !union.wrapping_sub((row << 1) | 1)
+}
+
 struct Subsequence {
     positions: [u64; 26],
     len: u32,
@@ -1541,8 +1546,7 @@ impl Subsequence {
             } else {
                 0
             };
-            let union = row | matches;
-            row = union & !union.wrapping_sub((row << 1) | 1);
+            row = subsequence_step(row, matches);
         }
         row.count_ones()
     }
