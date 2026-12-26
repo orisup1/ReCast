@@ -259,7 +259,11 @@ deployment/version matching, and failure handling without establishing a memory
 saving. Measure resident memory and page faults before changing this format.
 Apple describes [executable paging and virtual memory](https://developer.apple.com/library/archive/documentation/Performance/Conceptual/ManagingMemory/Articles/AboutMemory.html).
 
-Automatic correction starts only on Space, after a word is finished. Enter clears
+Space authorizes an automatic word check. For eligible words of 7–24 keys,
+the existing worker can prepare English spelling alignments between letters.
+Only matching text and search limits can reuse this work. Scoring and editor
+validation still run at the boundary. See the [Omega ledger](OMEGA-LEDGER.md)
+for the measured cost of preparation and the remaining work. Enter clears
 context without an automatic rewrite. Continued typing during replacement is
 buffered and replayed, with cancellation for stale focus or cursor context.
 Automatic search lazily starts one worker with a queue of up to 32 word checks.

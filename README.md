@@ -1169,6 +1169,14 @@ selection undo, and mixed-language text, are documented in
 [browser fixture](tests/native-editing.html) records local traces; it does not
 simulate physical keyboard capture.
 
+### Omega stress tests
+
+Run `make impossible-minute` for 2,048 bilingual sessions with simulated
+editor failures. Use `RECAST_MINUTE_SEED=42 make impossible-minute` to replay
+one session. `make omega-stress` also runs two million structured-token cases
+and two million spelling comparisons. The [engineering ledger](OMEGA-LEDGER.md)
+records measurements, known errors and the limits of these simulations.
+
 ### Offline correction calibration
 
 Run `cargo test --release --bin recast continuation_report -- --ignored --nocapture`

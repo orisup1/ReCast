@@ -412,6 +412,7 @@ help:
 	@echo "  service            install + register OS autostart unit"
 	@echo "  service-uninstall  remove autostart unit"
 	@echo "  run                cargo run --locked --release (use ARGS=... for flags)"
+	@echo "  omega-stress       run structured tokens, spelling bounds and Impossible Minutes"
 	@echo "  impossible-minute  replay 2,048 seeded bilingual typing sessions"
 	@echo "  bench              run ignored correction/completion microbenchmarks"
 	@echo "  version            print the version from Cargo.toml"
@@ -444,3 +445,7 @@ calibrate:
 .PHONY: impossible-minute
 impossible-minute:
 	$(CARGO) test --locked --release --bin recast impossible_minute_stress -- --ignored --nocapture --test-threads=1
+
+.PHONY: omega-stress
+omega-stress:
+	$(CARGO) test --locked --release --bin recast -- omega_structured_tokens omega_alignment_stress impossible_minute_stress --ignored --nocapture --test-threads=1
