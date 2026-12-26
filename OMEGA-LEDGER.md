@@ -195,9 +195,9 @@ spelling targets and one missed Hebrew correction. ReCast got 27 of 30
 wanted edits right. Edit precision was 75%, recall 90%, and false edits
 were 1,500 per 10,000 tokens on this intentionally difficult sample.
 Charging ten per incorrect change and one per miss gives 91. These figures
-are unsuitable for extrapolation to everyday typing. The CLI regression
-test checks the ten observed errors separately from the immutable labels.
-The holdout was not used to adjust the rule.
+are unsuitable for extrapolation to everyday typing. The first CLI regression
+test recorded the ten observed errors separately from the immutable labels.
+Later changes use these cases as regressions.
 
 An offline reliability experiment grouped leading same-script spelling
 candidates by normalized lead in four-point bins, capped at 16. It used
@@ -208,7 +208,7 @@ The Brier score was 0.0497 across 26 proposals. The highest bin estimated
 This measures the spelling stage before name, context and bilingual gates.
 It does not justify a live probability display or changing thresholds.
 
-## Final paired measurements
+## First paired measurements
 
 For long English words, a typed letter missing everywhere on the other
 side of an alignment cannot be explained by a swap. Refine the subsequence
@@ -220,10 +220,10 @@ punctuation and block rules. Relative to the preceding build, contextual
 English p95 fell from 876 to 440 µs. Mixed English p95 rose slightly from
 197 to 201 µs. The contextual improvement justified the extra checks.
 
-The final comparison used the saved release test binaries for `4bcfc9d`
+The first paired comparison used the saved release test binaries for `4bcfc9d`
 and `d71789b` on the same Mac. Order was baseline, final, final, baseline,
 baseline, final. Values are medians of three runs per revision. Use these
-paired measurements for comparisons across the entire series.
+paired measurements for comparisons through `d71789b`.
 
 | Workload | Baseline | Final |
 | --- | ---: | ---: |
@@ -246,7 +246,7 @@ The prepared spelling benchmark measured 424 µs ordinary search for
 separately timed phases. The direct benchmark also exercises reviewed
 words that the live scheduler skips.
 
-## Verification and remaining work
+## First verification pass
 
 ```sh
 cargo test --locked
@@ -275,13 +275,232 @@ paths and declarations. They do not model native editing. A separate seed
 42 minute replay passed through the Makefile. Cross-target Clippy checks
 used installed rustup toolchain 1.100.0. Native tests used Homebrew 1.100.1.
 
-The work covers selected high-impact paths. Gaps include a complete historical
-audit, personal rhythm modeling, broader bilingual inference, multi-step undo
-ownership and a unified native document identity. The existing single-action
-undo and application safeguards remain in force. No native editor or terminal
-delivery matrix, desktop clipboard audit or long-term personalization study
-was performed. Native layouts were queried on Apple Silicon. Other platforms
-were checked at compile time. The capture path still allocates. Startup, idle
-CPU, allocation counts, cache misses and resident memory targets remain
-unverified. Search speed and synthetic test coverage cannot establish a
-zero-error guarantee.
+## Consecutive undo and delayed replies
+
+An editor acknowledgement proves little about the current target. A focus
+change during a reply could leave a previous field's undo or learning state
+active in the new field. Recheck focus after delivery for automatic edits,
+undo, completion, conversion and selection. The tests change fields while
+the reply is outstanding. A stale reply cannot grant ownership, retry the
+write or change the new field's layout. This cannot retract a write that
+the editor has already made.
+
+Only confirmed, same-layout automatic spelling edits can link together.
+Keep a flat list of earlier edits whose combined restored suffix fits the
+existing 32-character bound. After undo, require native verification of
+the earlier edit and every following character. A mismatch, lost reply,
+focus change or overflow must never become a blind Backspace sequence.
+Never link edits when input was buffered during delivery. Explicit actions
+and layout changes retain single-action behavior. Tests cover intervening
+Unicode, stale suffixes, unsupported controls and rejection of a repeat
+correction. The browser fixture now requires observed intermediate edits
+so an unchanged final string alone cannot pass an undo scenario.
+
+## Follow-up bilingual evaluation
+
+Each new panel was frozen before its own fixes. The initial columns are
+sequential observations at different revisions. The desired outputs remain
+in the TSV files. Only the observed exceptions in the CLI tests changed.
+Each panel contains 30 desired edits and 30 inputs to preserve. A false
+edit costs ten and leaving a desired edit unchanged costs one.
+
+| Panel | Initial correct | Initial false | Initial misses | Initial cost | Current correct | Current false | Current misses | Current cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| omega-holdout-v1 | 27 | 9 | 1 | 91 | 30 | 0 | 0 | 0 |
+| omega-holdout-v2 | 25 | 2 | 5 | 25 | 26 | 0 | 4 | 4 |
+| omega-holdout-v3 | 24 | 7 | 4 | 74 | 26 | 0 | 4 | 4 |
+
+All three are now regression data. Across those 180 cases the 82 automatic
+edits matched the labels, with 91.1% recall. The separate 61-case Omega
+panel still matches all labels. Neither figure estimates field accuracy.
+
+- Check exact adjacent swaps up to the configured rank limit before a
+  costly short-word rewrite or dropping an inflected final s. A competing
+  swap preserving the stem's s receives one minimum score gap. For long
+  words, an unranked swapped compound needs dictionary membership, two
+  trusted components and a distant competitor. An omitted i in an English
+  -ation ending requires a listed noun and evidence from the verb family.
+- A limited Hebrew transcription can protect a title-case name. Expanding
+  the guard too broadly raised extra-letter control errors from 30 to 35
+  of 200. Keep single mechanical deletions available. Block risky capitalized
+  rewrites and dropping a capitalized prefix when the suffix needs both a
+  switch and a spelling repair. The latter had changed Yehudit to וגאן.
+  Exact suffix switches remain possible.
+- For longer Hebrew words, collapse an internal triple yod or vav only
+  with a unique ranked direct repair. A doubled key in a listed feminine
+  plural can use its ranked singular, with an optional definite article.
+  Allow explicit alternatives for supported unranked prefixed forms.
+- Preserve recognized words and close competitors. The eight misses are
+  הספררים, מחשבב, התכניית, הספריימ, משיממה, בקקשה, מקששים and סיכומ.
+  The spelling engine includes the requested repair among the first page
+  of explicit suggestions in each case. This test bypasses the native UI.
+
+On the older name panels, unwanted edits fell from 7 to 5 of 60 and from
+11 to 9 of 50. The capitalized typo and extra-letter controls still have
+4 of 34 and 30 of 200 mismatches. The 79-case Moonshot challenge has four
+remaining errors, down from six in the first pass and seven at baseline.
+Three recognized Hebrew forms remain unchanged. English-layout `neuuo` still becomes מקוום instead of מקום.
+The contextual development corpus retains 358/358 repairs. The evaluation
+corpus retains 50/62, with three wrong edits and nine misses. The offline
+Brier score remains 0.0497 over 26 proposals. None of this warrants a
+general relaxation of the abstention threshold.
+
+## Capture, speculation and privacy
+
+A test-only thread-local allocator counter found 1,000 allocations for
+4,000 letters and 2,500 for 500 Spaces in the original debug capture test.
+Keep up to 16 keys inline, reuse bounded word capacity, carry live focus
+without allocating a replay handle and avoid building a string per visible
+character. Worker wakeup no longer needs to reacquire the state mutex.
+Spill tests cover both sides of the inline limit and the maximum word.
+
+With personal timing enabled, eight eligible press intervals allow the
+worker scheduler to use one eighth of an exponentially smoothed interval,
+clamped to 2–20 ms. Ignore intervals outside 10–400 ms. The estimate is
+reset with typing context and never serialized. It affects preparation
+only. No additional key history or threshold changes are required.
+
+Debug traces now join search, validation, delivery and commit or cancellation
+by a process-local number. Search and validation report time since search
+started. Delivery reports time since validation. The commit event records
+whether undo is available. Acknowledgement and commit are distinct.
+
+`recast --export-personal-data NEW_DIRECTORY` reads only the six known saved
+text files. It skips snapshots, strips a leading UTF-8 BOM and creates a
+fresh destination only after all sources have been read. Unix requests
+0700 for the directory and 0600 for files. Windows inherits permissions.
+The final file open also rejects symlinks or Windows reparse points and
+checks the opened handle. Tests cover links, a pipe, invalid UTF-8, existing
+destinations, unrelated files and private output. Use a trusted parent
+directory. These checks do not pin all ancestor directories. A running
+instance can have unsaved data and the files are read separately. A failed
+write can leave a partial export. Clearing personal data leaves copies intact.
+
+## Second paired measurements
+
+The reverse English alignment bound accounts for distinct intended letters
+missing from the typed word. A unique missing letter cannot be explained by
+a swap or doubled insertion. Exempt possible block outputs and take the
+larger directional bound to avoid charging a substitution twice. The
+reference comparison uses the full alignment budget.
+
+These are medians of three locked release runs on the same M1, in order
+baseline, new, new, baseline, baseline, new. The new test binary was built
+at `c5f955d` before the later file-open checks and documentation. The
+baseline is the saved binary from `4bcfc9d`. The commands at the top cover
+these workloads. Run the 20,000-word typing test separately.
+
+| Workload | Baseline | New |
+| --- | ---: | ---: |
+| Warm dictionary pair, mean | 518 ns | 144 ns |
+| Mixed dictionary pair, mean | 1,020 ns | 594 ns |
+| Mixed English spelling p95 | 2,050 µs | 202 µs |
+| Contextual English spelling p95 | 3,110 µs | 436 µs |
+| Contextual Hebrew spelling p95 | 297 µs | 67 µs |
+| Simulated Space capture p99 | 12.75 µs | 13.96 µs |
+| Simulated Space to mutation p95 | 310 µs | 305 µs |
+| Simulated Space to mutation p99 | 374 µs | 372 µs |
+| Delayed editor Space to mutation p95 | 12.91 ms | 12.83 ms |
+
+Warm lookup met the 200 ns target. Mixed English, contextual English and
+Hebrew search and Space capture still exceed their respective targets.
+Capture p99 rose by 1.21 µs in this comparison. Ranges overlapped at
+12.00–27.79 µs before and 11.75–24.08 µs after. One new run reached
+369 µs mixed English and 138 µs contextual Hebrew p95. The small differences
+in total delivery times are within run-to-run variation. These numbers
+cannot support a claim of faster native editing.
+
+The release capture check counted zero allocations for the same 4,000
+letters and 500 Spaces. The fixed timestamp prevents speculative scans.
+The counter covers the warm key-down call on one simulated thread.
+There was concurrent build activity during the stress run. For `comqztxr`,
+ordinary search took 516 µs, preparation 459 µs and work remaining after
+preparation 47 µs at p95 in that run. A finished scan can shift most of
+the work ahead of Space. The cost still exists and an interrupted scan
+can be wasted.
+
+Alone, the allocation test measured 3.17 µs p99 for letters and 9.58 µs
+for Space. During stress and concurrent builds it reported 7.21 and
+55.67 µs. The 20,000-word simulation measured 4.59 µs p99 for the per-word
+average letter press/release pair and 42.33 µs for Space press/release.
+The separate gated Space capture result above remains the comparison for
+the 10 µs target. Native focus queries returned no usable target in 100
+attempts. Timings for those failures cannot estimate native focus latency.
+
+An isolated two-second idle sample reported 25 µs of process CPU time
+and 8,552,448 resident bytes for the synthetic listener process. After
+stress workloads in the same test process, the reading was 17 µs and
+12,238,848 bytes. On a release application build at `9071e46`, timing
+`recast --explain comqztxr --layout en` with an isolated home directory
+and macOS `/usr/bin/time -l` gave 0.43 s on the first post-build invocation.
+Ten repeats printed 0.00 s at centisecond resolution. Peak resident memory
+across these CLI runs was 7,307,264 bytes. The CLI skips listener startup
+and the experiment did not control filesystem caches.
+
+The release stress tests passed two million structured previews, two million
+alignment comparisons and 2,048 simulated minutes (1,843,200 presses). These
+workloads use the test binary from the paired comparison. The ordinary suite
+and cross-target builds include the subsequent personal-file changes.
+
+## Dictionary audit
+
+The overlapping shard `0/2048` passed 2,215 cases on both revisions. The
+larger `0/64` exploratory test **failed on both revisions**. Of 14,126
+entries, 32 were unsupported on this simulated keyboard. Each build ran
+70,475 cases, recovered 13,956 opposite-layout words and abstained on 134.
+Comparing the failure lines byte for byte yielded the same 19 mismatches.
+The dictionary hypotheses for `fele`, `juts`, `kome`, `welk` and נואף lose
+to common alternatives. The [Moonshot report](MOONSHOT-REPORT.md) describes
+this tradeoff. A dictionary listing alone cannot resolve whether a user
+intended a rare word or a typo. The audit still asserts zero failures.
+Other shards were not run.
+
+```sh
+RECAST_DICTIONARY_SHARD=0/2048 cargo test --locked --release --bin recast dictionary_typing -- --ignored --nocapture
+RECAST_DICTIONARY_SHARD=0/64 cargo test --locked --release --bin recast dictionary_typing -- --ignored --nocapture
+```
+
+## Current verification and limits
+
+Run the first verification commands above, replacing the individual CLI
+filter with `omega_holdout` for all three panels. Additional checks follow.
+
+```sh
+cargo test --release --locked --bin recast benchmark_capture_allocations -- --ignored --nocapture
+cargo test --release --locked --bin recast benchmark_prepared_spelling -- --ignored --nocapture
+cargo test --release --locked --bin recast moonshot_idle -- --ignored --nocapture
+cargo test --locked --test cli omega_holdout -- --nocapture
+cargo test --locked --test cli personal_export
+node scripts/test_native_editing.cjs
+node scripts/test_gnome_extension.cjs
+python3 -m unittest discover -s scripts -p 'test_*.py'
+rustup run 1.100.0 cargo build --locked --offline --target x86_64-pc-windows-gnu
+rustup run 1.100.0 cargo test --locked --offline --target x86_64-pc-windows-gnu --no-run
+x86_64-w64-mingw32-objdump -h target/x86_64-pc-windows-gnu/debug/recast.exe | grep ' .rsrc '
+```
+
+Native Apple Silicon verification passed 599 unit tests, 17 CLI tests,
+the macOS input-source probe, formatting and Clippy. The ordinary suite
+skips 24 opt-in tests. The 68 Python tests and 10 JavaScript fixture outcome
+checks passed. The GNOME protocol fixture passed. The macOS modifier test
+constructed events without posting them. Cross-target Clippy passed
+for Linux GNU, Windows GNU and Intel macOS. The Windows executable and test binaries linked and the
+executable contained a resource section. The existing Cargo future
+compatibility warning for `block 0.1.6` remains.
+
+These results leave several questions open.
+
+- Native editor, terminal, clipboard and physical keyboard delivery across
+  platforms remain unverified. The JavaScript tests validate fixture logic.
+  A reused focus identity and identical visible suffix can still conceal
+  a different document. Native editing APIs cannot atomically bind every
+  stage of verification, write and acknowledgement.
+- The current spelling model still makes wrong edits. The three new CLI
+  panels were used during development. Independent, longitudinal bilingual
+  evaluation remains necessary. The local pace estimate does not establish
+  long-term personalization quality. Sensitive-field protection depends on
+  the platform exposing that information.
+- The historical audit, hardware cache measurements, full native capture
+  allocation counts, true cold daemon startup and steady-state daemon memory
+  remain incomplete. Simulation cannot establish zero lost keystrokes or
+  zero destructive edits on real desktops.
