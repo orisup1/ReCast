@@ -536,3 +536,113 @@ fn moonshot_titles() {
         eprintln!("{name}: {}/{count} mismatches {errors:?}", errors.len());
     }
 }
+
+// Full preview includes context and both layout readings. Keep the desired
+// outputs independent of any thresholds or known misses.
+fn omega_cases(
+) -> impl Iterator<Item = (Language, Option<&'static str>, &'static str, &'static str)> {
+    include_str!("../../tests/data/omega-v1.tsv")
+        .lines()
+        .filter(|row| !row.starts_with('#') && !row.is_empty())
+        .map(|row| {
+            let fields: Vec<_> = row.split('\t').collect();
+            let [layout, context, before, expected] = fields[..] else {
+                panic!("bad row {row}")
+            };
+            let current = match layout {
+                "en" => Language::English,
+                "he" => Language::Hebrew,
+                _ => panic!("bad layout {layout}"),
+            };
+            (
+                current,
+                (context != "-").then_some(context),
+                before,
+                expected,
+            )
+        })
+}
+
+#[test]
+fn omega_evaluation() {
+    let mut metrics = Metrics::default();
+    let mut script_matches = 0;
+    let mut total = 0;
+    let mut misses = Vec::new();
+    for (layout, context, before, expected) in omega_cases() {
+        let (after, reason, _) = crate::explain::preview(before, layout, context).unwrap();
+        metrics.add(before, expected, &after, before);
+        let hebrew = |word: &str| word.chars().any(|ch| ('א'..='ת').contains(&ch));
+        script_matches += usize::from(hebrew(&after) == hebrew(expected));
+        total += 1;
+        if after != expected {
+            println!("{before} expected {expected}, got {after} ({reason})");
+            misses.push((before, after));
+        }
+    }
+    let bad = metrics.unwanted + metrics.wrong;
+    println!("Omega v1 {total} tokens, {metrics:?}, precision {}%, recall {}%, output script {}%, false edits per 10k {:.2}, weighted cost {}",
+        metrics.precision(), metrics.recall(), ratio(script_matches, total),
+        10000.0 * bad as f64 / total as f64, bad * 10 + metrics.missed);
+    assert_eq!(total, 61);
+    // Freeze actual errors separately. They still count against precision.
+    assert_eq!(misses, [("Devron", "Devon".to_owned())]);
+}
+
+/// Offline reliability of the leading same-script spelling proposal, before
+/// the joint layout and context gates. A lead of four is one acceptance gap.
+#[test]
+#[ignore = "offline reliability on synthetic labels"]
+fn omega_reliability() {
+    let observation = |language, word: &str, expected: &str| {
+        let assessment = match language {
+            Language::English if word.bytes().all(|c| c.is_ascii_alphabetic()) => {
+                crate::spell::assess(&word.to_ascii_lowercase(), en_dict(), en_freq(), None)
+            }
+            Language::Hebrew if word.chars().all(|c| ('א'..='ת').contains(&c)) => {
+                crate::spell::hebrew::assess(word, he_dict(), he_freq(), None)
+            }
+            _ => return None,
+        };
+        let best = assessment.best?;
+        Some((
+            (assessment.lead / 4.0) as usize,
+            usize::from(best.text.eq_ignore_ascii_case(expected)),
+        ))
+    };
+    let mut fit = [[0usize; 2]; 5];
+    let mut held = [[0usize; 2]; 5];
+    let reserved: std::collections::HashSet<_> = omega_cases()
+        .map(|(_, _, word, _)| word.to_ascii_lowercase())
+        .collect();
+    for case in parse(include_str!("../../tests/data/corrections.tsv")).unwrap() {
+        if case.layout_only || reserved.contains(&case.before().to_ascii_lowercase()) {
+            continue;
+        }
+        if let Some((bucket, hit)) = observation(case.current, case.before(), case.expected) {
+            fit[bucket][hit] += 1;
+        }
+    }
+    for (language, context, before, expected) in omega_cases() {
+        if context.is_none() {
+            if let Some((bucket, hit)) = observation(language, before, expected) {
+                held[bucket][hit] += 1;
+            }
+        }
+    }
+    let mut error = 0.0;
+    let mut count = 0;
+    for (bucket, ([wrong, right], [misses, hits])) in fit.into_iter().zip(held).enumerate() {
+        // Beta(1,1) prior keeps empty bins neutral and estimates finite.
+        let p = (right + 1) as f64 / (right + wrong + 2) as f64;
+        error += misses as f64 * p * p + hits as f64 * (1.0 - p).powi(2);
+        count += misses + hits;
+        println!(
+            "lead bucket {bucket}, fit {right}/{}, estimate {p:.3}, held {hits}/{}",
+            right + wrong,
+            hits + misses
+        );
+    }
+    assert!(count > 0);
+    println!("Brier {:.4} over {count} proposals", error / count as f64);
+}
