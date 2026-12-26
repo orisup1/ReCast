@@ -1086,3 +1086,62 @@ fn write_config_preserves_existing_files_and_symlink_targets() {
     assert!(!absent.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn omega_holdout_v1() {
+    let dir = std::env::temp_dir().join(format!("recast-omega-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut misses = Vec::new();
+    let mut correct = 0;
+    let mut false_edits = 0;
+    let mut total = 0;
+    for row in include_str!("data/omega-holdout-v1.tsv").lines() {
+        if row.starts_with('#') || row.is_empty() {
+            continue;
+        }
+        let fields: Vec<_> = row.split('\t').collect();
+        let [layout, word, desired] = fields[..] else {
+            panic!("bad row {row}")
+        };
+        let output = fixture_command(env!("CARGO_BIN_EXE_recast"), &dir)
+            .args(["--explain", word, "--layout", layout])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{word}: {:?}", output.stderr);
+        let text = String::from_utf8(output.stdout).unwrap();
+        let actual = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Replacement: \""))
+            .and_then(|word| word.strip_suffix('"'))
+            .unwrap();
+        total += 1;
+        if actual != desired {
+            false_edits += usize::from(actual != word);
+            misses.push((word, actual.to_owned()));
+        } else {
+            correct += usize::from(word != desired);
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    eprintln!("{total} cases, {correct} correct edits, {false_edits} false edits, {} errors, weighted cost {}",
+        misses.len(), misses.len() + 9 * false_edits);
+    assert_eq!(total, 60);
+    // Keep observed failures separate from desired outputs. Changes here
+    // require review, even when the aggregate error count stays constant.
+    assert_eq!(
+        misses,
+        [
+            ("Reutal", "Rental"),
+            ("Sigal", "Signal"),
+            ("Davidi", "David"),
+            ("Daphna", "Daphne"),
+            ("Moranit", "Morality"),
+            ("Meitaly", "Mentally"),
+            ("Talor", "Taylor"),
+            ("complie", "complete"),
+            ("relatse", "relate"),
+            ("המחשבייים", "המחשבייים"),
+        ]
+        .map(|(word, actual)| (word, actual.to_owned()))
+    );
+}
