@@ -502,7 +502,6 @@ fn moonshot_challenge() {
     assert_eq!(
         errors,
         [
-            (5, "Shake"),
             (65, "invitation"),
             (69, "חבריים"),
             (72, "מקוום"),

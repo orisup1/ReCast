@@ -1710,7 +1710,9 @@ fn final_tav(en: Reading, he: Reading) -> bool {
 /// name written in Latin letters. Require an actual Hebrew dictionary hit
 /// before protecting it. The transcription is evidence only, never output.
 fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
-    let bytes = word.as_bytes();
+    // Treat initial sh as one consonant.
+    let shin = word.starts_with("sh");
+    let bytes = &word.as_bytes()[usize::from(shin)..];
     if !(5..=6).contains(&bytes.len()) {
         return false;
     }
@@ -1718,13 +1720,15 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
     // family name. Check the full form, including the Hebrew ending.
     let ending = match bytes {
         [_, _, _, _, _, b'i'] => Some('י'),
-        [_, _, _, _, _, b'a'] => Some('ה'),
+        [_, _, _, _, b'a'] | [_, _, _, _, _, b'a'] => Some('ה'),
         _ => None,
     };
     let bytes = &bytes[..bytes.len() - usize::from(ending.is_some())];
+    // In a four-letter base the second vowel is the ending itself.
+    let second = if bytes.len() == 4 { 4 } else { bytes.len() - 2 };
     let mut letters = [None; 6];
     for (i, &letter) in bytes.iter().enumerate() {
-        if i == 1 || i == bytes.len() - 2 {
+        if i == 1 || i == second {
             letters[i] = match letter {
                 b'i' => Some('י'),
                 b'o' | b'u' => Some('ו'),
@@ -1735,6 +1739,8 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
         }
         let last = i + 1 == bytes.len() && ending.is_none();
         let he = match letter {
+            b'h' if shin && i == 0 => 'ש',
+            b'f' => 'פ',
             b'v' if ending.is_some() => 'ו',
             b'b' | b'v' => 'ב',
             b'd' => 'ד',
@@ -1757,7 +1763,6 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
     }
     // Vowels can be omitted independently in unpointed text.
     let mut candidate = String::with_capacity(12);
-    let second = bytes.len() - 2;
     let vowels = |letter: Option<char>| std::iter::once(None).chain(letter.map(Some));
     for first in vowels(letters[1]) {
         for last in vowels(letters[second]) {
@@ -1766,7 +1771,9 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
             candidate.extend(first);
             candidate.extend(letters[2..second].iter().flatten());
             candidate.extend(last);
-            candidate.extend(letters[second + 1]);
+            if second < bytes.len() {
+                candidate.extend(letters[second + 1]);
+            }
             candidate.extend(ending);
             if dict.contains(&candidate) {
                 return true;
@@ -2028,7 +2035,10 @@ fn plan_spelling(
                 .word
                 .strip_prefix(&best.text)
                 .is_some_and(|end| matches!(end, "a" | "i"));
-            if (uncommon || best.weak_name_evidence(en.word) || drops_ending)
+            if (uncommon
+                || best.weak_name_evidence(en.word)
+                || drops_ending
+                || en.word.starts_with("sh"))
                 && possible_hebrew_name(en.word, he_dict)
             {
                 details.push_str("\nPreserved a possible Hebrew name. Its Latin spelling resembles a Hebrew dictionary entry and the proposed English change lacks strong evidence.");

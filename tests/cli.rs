@@ -1098,8 +1098,6 @@ fn omega_holdout_v2() {
         "v2",
         include_str!("data/omega-holdout-v2.tsv"),
         &[
-            ("Shaked", "Shake"),
-            ("Dafna", "Dana"),
             ("הספררים", "הספררים"),
             ("מחשבב", "מחשבב"),
             ("התכניית", "התכניית"),
