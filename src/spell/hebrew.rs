@@ -1116,10 +1116,20 @@ mod tests {
             ("מחשבב", "מחשב"),
             ("המקלדוות", "המקלדות"),
             ("הספריימ", "הספרים"),
+            ("משיממה", "משימה"),
+            ("בקקשה", "בקשה"),
+            ("מקששים", "מקשים"),
+            ("סיכומ", "סיכום"),
+            ("חבריים", "חברים"),
+            ("מקוום", "מקום"),
+            ("איחורם", "איחורים"),
         ] {
             let offers = correction_suggestions(typed, d, f, None);
             assert!(
-                offers.iter().any(|offer| offer == desired),
+                offers
+                    .iter()
+                    .take(MAX_CANDIDATES)
+                    .any(|offer| offer == desired),
                 "{typed}: {offers:?}"
             );
         }
