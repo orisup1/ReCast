@@ -1055,10 +1055,10 @@ pub fn export_data(destination: &std::path::Path) -> std::io::Result<usize> {
     if saved.is_empty() {
         return Ok(0);
     }
-    let mut directory = std::fs::DirBuilder::new();
     #[cfg(unix)]
-    directory.mode(0o700);
-    directory.create(destination)?;
+    std::fs::DirBuilder::new().mode(0o700).create(destination)?;
+    #[cfg(not(unix))]
+    std::fs::create_dir(destination)?;
     for (name, text) in &saved {
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).write(true);
