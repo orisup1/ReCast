@@ -66,6 +66,7 @@ Options:
                     (no keyboard capture, layout changes, or typing)
       --write-config  Write a commented config.toml with every setting in it
                     (never overwrites an existing one), then exit
+      --export-personal-data DIR  Copy saved personal files to a new directory
       --clear-personal-data  Delete local personalization and rule statistics
                     files, then exit (stop ReCast first)
   -v, --version     Print the version and exit
@@ -193,6 +194,29 @@ fn main() {
         eprintln!("Command-line arguments must be valid Unicode.");
         process::exit(2);
     };
+    if args.iter().any(|arg| arg == "--export-personal-data") {
+        match args.as_slice() {
+            [flag, path]
+                if flag == "--export-personal-data"
+                    && !path.is_empty()
+                    && !path.starts_with('-') =>
+            {
+                match personal::export_data(std::path::Path::new(path)) {
+                    Ok(0) => println!("No saved personal data to export."),
+                    Ok(count) => println!("Exported {count} saved personal files to {path}."),
+                    Err(error) => {
+                        eprintln!("Personal data export failed. Use a new directory. {error}");
+                        process::exit(1);
+                    }
+                }
+                return;
+            }
+            _ => {
+                eprintln!("Usage: recast --export-personal-data NEW_DIRECTORY");
+                process::exit(2);
+            }
+        }
+    }
     if args.iter().any(|arg| {
         arg.starts_with("--explain=")
             || matches!(arg.as_str(), "--explain" | "--layout" | "--context")

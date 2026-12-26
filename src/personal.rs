@@ -1028,6 +1028,49 @@ pub fn data_dir() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(PERSONAL_DIR))
 }
 
+const PERSONAL_FILES: [&str; 6] = [
+    PERSONAL_FREQ_FILE,
+    CONFUSIONS_FILE,
+    PROFILE_FILE,
+    RULE_STATS_FILE,
+    ABSTAIN_FILE,
+    USEFULNESS_FILE,
+];
+
+/// Export saved files only. Read the entire allowlist before creating the
+/// private destination, so a rejected link or bad source leaves no output.
+/// Running instances may still have unsaved edits in memory.
+pub fn export_data(destination: &std::path::Path) -> std::io::Result<usize> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let source = data_dir().ok_or_else(|| std::io::Error::other("No personal data directory"))?;
+    let mut saved = Vec::new();
+    for name in PERSONAL_FILES {
+        if let Some(text) = read_private(&source.join(name))? {
+            saved.push((name, text));
+        }
+    }
+    if saved.is_empty() {
+        return Ok(0);
+    }
+    let mut directory = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    directory.mode(0o700);
+    directory.create(destination)?;
+    for (name, text) in &saved {
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(destination.join(name))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    Ok(saved.len())
+}
+
 /// Delete only files ReCast owns after all other instances have stopped.
 /// A live instance retains its loaded maps and could write deleted data back.
 /// The directory removal is non-recursive, so unexpected files are preserved.
@@ -1046,14 +1089,7 @@ pub fn clear_data() -> Result<Option<PathBuf>, String> {
 
 fn clear_dir(dir: &std::path::Path) -> Result<(), String> {
     check_personal_directory(dir).map_err(|error| format!("{}: {error}", dir.display()))?;
-    let names = [
-        PERSONAL_FREQ_FILE,
-        CONFUSIONS_FILE,
-        PROFILE_FILE,
-        RULE_STATS_FILE,
-        ABSTAIN_FILE,
-        USEFULNESS_FILE,
-    ];
+    let names = PERSONAL_FILES;
     for name in names {
         let path = dir.join(name);
         // Interrupted saves can leave the same private data in their snapshot.

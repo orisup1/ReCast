@@ -1154,3 +1154,55 @@ fn check_omega_previews(version: &str, cases: &str, known_misses: &[(&str, &str)
             .collect::<Vec<_>>()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn personal_export_is_private_exclusive_and_limited_to_saved_files() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("recast-export-{}", std::process::id()));
+    let personal = if cfg!(target_os = "macos") {
+        dir.join("Library/Application Support/recast/personal")
+    } else {
+        dir.join("recast/personal")
+    };
+    let export = |dest: &std::path::Path, extra: &[&str]| {
+        fixture_command(env!("CARGO_BIN_EXE_recast"), &dir)
+            .arg("--export-personal-data")
+            .arg(dest)
+            .args(extra)
+            .output()
+            .unwrap()
+    };
+    std::fs::create_dir_all(&personal).unwrap();
+    let dest = dir.join("private export");
+    assert!(export(&dest, &[]).status.success());
+    assert!(!dest.exists());
+    let private = "sentinelquartz\t3\nשלום\t5\n";
+    std::fs::write(personal.join("freq.txt"), private).unwrap();
+    std::fs::write(personal.join("freq.123.tmp"), private).unwrap();
+    std::fs::write(personal.join("notes.txt"), private).unwrap();
+    symlink(personal.join("notes.txt"), personal.join("profile.txt")).unwrap();
+    assert!(!export(&dest, &[]).status.success());
+    assert!(!dest.exists());
+    std::fs::remove_file(personal.join("profile.txt")).unwrap();
+    assert_eq!(export(&dest, &["--stop"]).status.code(), Some(2));
+    assert!(!dest.exists());
+    let result = export(&dest, &[]);
+    assert!(result.status.success(), "{result:?}");
+    assert!(!String::from_utf8_lossy(&result.stdout).contains("sentinelquartz"));
+    assert!(result.stderr.is_empty());
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+    let copy = dest.join("freq.txt");
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), private);
+    for path in [&dest, &copy] {
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o077, 0);
+    }
+    std::fs::write(&copy, "existing").unwrap();
+    assert!(!export(&dest, &[]).status.success());
+    assert_eq!(std::fs::read_to_string(&copy).unwrap(), "existing");
+    assert_eq!(
+        std::fs::read_to_string(personal.join("freq.txt")).unwrap(),
+        private
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
