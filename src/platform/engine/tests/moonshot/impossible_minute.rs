@@ -271,7 +271,7 @@ fn impossible_minute_smoke() {
 
 #[test]
 #[ignore = "The Impossible Minute: seeded shared engine stress test"]
-fn benchmark_impossible_minute() {
+fn impossible_minute_stress() {
     if !isolated() {
         return;
     }

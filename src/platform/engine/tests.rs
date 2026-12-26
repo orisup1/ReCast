@@ -1017,9 +1017,10 @@ fn benchmark_engine_typing() {
     ] {
         samples.sort_unstable();
         eprintln!(
-            "engine {name}: p50 {:?}, p95 {:?}, max {:?} ({} samples)",
+            "engine {name}: p50 {:?}, p95 {:?}, p99 {:?}, max {:?} ({} samples)",
             samples[9_999],
             samples[18_999],
+            samples[19_799],
             samples[19_999],
             samples.len(),
         );
