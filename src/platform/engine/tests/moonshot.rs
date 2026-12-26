@@ -598,6 +598,30 @@ fn manual_layout_change_during_preparation_retires_automatic_edits() {
 }
 
 #[test]
+fn layout_change_during_second_preparation_keeps_the_following_word() {
+    if !isolated() {
+        return;
+    }
+    let s = Session::new();
+    let (preparing, resume) = gate(&PREPARE_GATE);
+    s.type_while_checking("akuo ");
+    reached(&preparing);
+    // The following letters pin the original layout and force a new plan.
+    s.type_while_checking("next");
+    let (again, finish) = gate(&PREPARE_GATE);
+    resume.send(()).unwrap();
+    reached(&again);
+    SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
+    finish.send(()).unwrap();
+    s.idle();
+    assert_eq!(s.text(), "akuo next");
+    assert_eq!(INJECT_CALLS.load(Ordering::SeqCst), 0);
+    assert_eq!(Simulated::current_layout(), Some(Language::Hebrew));
+    assert!(s.engine.lock().last_action.is_none());
+    assert!(s.engine.lock().pending_learning.is_none());
+}
+
+#[test]
 fn late_acknowledgement_cannot_transfer_undo_or_learning() {
     if !isolated() {
         return;

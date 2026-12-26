@@ -613,6 +613,13 @@ impl<P: Platform> Engine<P> {
             }
             target_layout = None;
             prepared = P::prepare_injection(self, &plan, generation, None);
+            // Pinning is another native round trip. The source observed
+            // before it no longer authorizes even a text-only replacement.
+            if P::current_layout() != Some(source) {
+                report(AutomaticCheck::Refused);
+                self.abort_before_injection(generation, retry, false, gate);
+                return;
+            }
         }
         if !prepared {
             report(AutomaticCheck::Refused);
