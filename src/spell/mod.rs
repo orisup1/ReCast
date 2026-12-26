@@ -1613,6 +1613,9 @@ struct Subsequence {
     ordinary: u32,
     full_cost: u32,
     discounted_by: [u32; 26],
+    // Intended letters that can be matched or produced by a block rule.
+    covered: u32,
+    neighbors: u32,
 }
 
 impl Subsequence {
@@ -1630,13 +1633,19 @@ impl Subsequence {
             ordinary: 0,
             full_cost: 0,
             discounted_by: [0; 26],
+            covered: 0,
+            neighbors: 0,
         }
     }
 
     fn new(word: &str) -> Self {
         let mut bound = Self::from_letters(word);
+        let table = adjacency_table();
         for (i, c) in word.bytes().enumerate() {
             let bit = 1 << (c - b'a');
+            bound.covered |= bit;
+            let (row, diag) = table[(c - b'a') as usize];
+            bound.neighbors |= row | diag;
             let cost = extra_cost(word.as_bytes(), i + 1);
             if cost > COST_DOUBLE {
                 bound.ordinary |= bit;
@@ -1657,6 +1666,9 @@ impl Subsequence {
             let first = (rule.to.as_bytes()[0] - b'a') as usize;
             for c in rule.from.bytes() {
                 bound.discounted_by[first] |= 1 << (c - b'a');
+            }
+            for c in rule.to.bytes() {
+                bound.covered |= 1 << (c - b'a');
             }
             let common = Self::from_letters(rule.from).common(rule.to.as_bytes());
             let saving =
@@ -1692,7 +1704,8 @@ impl Subsequence {
         let removed = (self.len - common) * COST_DOUBLE;
         let added = (candidate.len() as u32 - common) * COST_DOUBLE;
         let base = removed.saturating_sub(self.removal_discount);
-        let lower = base.max(added.saturating_sub(self.insertion_discount));
+        let insertion = added.saturating_sub(self.insertion_discount);
+        let lower = base.max(insertion);
         if lower > budget || self.len < DIST3_MIN_LEN as u32 {
             return lower;
         }
@@ -1702,10 +1715,15 @@ impl Subsequence {
         // neighboring key. A terminal deletion may have the stray-key rate.
         let mut missing = self.ordinary;
         let mut adjacent = 0;
+        let mut seen = 0;
+        let mut repeated = 0;
         let table = adjacency_table();
         for &c in candidate.iter().filter(|c| c.is_ascii_lowercase()) {
             let index = (c - b'a') as usize;
-            missing &= !((1 << index) | self.discounted_by[index]);
+            let bit = 1 << index;
+            repeated |= seen & bit;
+            seen |= bit;
+            missing &= !(bit | self.discounted_by[index]);
             let (row, diag) = table[index];
             adjacent |= row | diag;
         }
@@ -1713,10 +1731,17 @@ impl Subsequence {
         let vowels = b"aeiouy"
             .iter()
             .fold(0u32, |mask, c| mask | (1 << (c - b'a')));
-        let surcharge = missing.count_ones() * (COST_ADJACENT_ROW - COST_DOUBLE)
-            + distant.count_ones() * (COST_VOWEL - COST_ADJACENT_ROW)
-            + (distant & !vowels).count_ones() * (COST_EDIT - COST_VOWEL);
-        lower.max(base + surcharge)
+        let surcharge = |absent: u32, far: u32| {
+            absent.count_ones() * (COST_ADJACENT_ROW - COST_DOUBLE)
+                + far.count_ones() * (COST_VOWEL - COST_ADJACENT_ROW)
+                + (far & !vowels).count_ones() * (COST_EDIT - COST_VOWEL)
+        };
+        // A unique intended letter absent from the typed word cannot be a
+        // dropped double. Exempt every possible rule output. A substitution
+        // can explain both sides, so take the maximum, never their sum.
+        let unique = seen & !repeated & !self.covered;
+        (base + surcharge(missing, distant))
+            .max(insertion + surcharge(unique, unique & !self.neighbors))
     }
 }
 
@@ -3520,6 +3545,18 @@ mod tests {
                 "seed {seed}: {word} / {candidate:?}: {bound} > {exact}"
             );
         }
+    }
+
+    #[test]
+    fn missing_intended_letters_distinguish_doubles_rules_and_distant_keys() {
+        let typed = Subsequence::new("aaaaaaaa");
+        assert_eq!(typed.bound(b"aaaaaaaal"), COST_EDIT);
+        assert_eq!(typed.bound(b"aaaaaaaaa"), COST_DOUBLE);
+        assert_eq!(typed.bound(b"aaaaaaaas"), COST_ADJACENT_ROW);
+        assert_eq!(
+            Subsequence::new("aaaaaaaf").bound(b"aaaaaaaph"),
+            COST_DOUBLE
+        );
     }
 
     #[test]
