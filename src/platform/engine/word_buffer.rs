@@ -60,6 +60,11 @@ pub enum LastAction<P: Platform> {
 /// is dropped because undo erases backwards from the cursor (see
 /// [`super::Engine::key_press`]).
 pub struct LastFix<P: Platform> {
+    /// Only confirmed same-layout spelling edits own a history. Entries are
+    /// flat snapshots, newest last, each ending at the next original Space.
+    pub(super) history: Option<VecDeque<LastFix<P>>>,
+    /// A promoted entry must never use synthetic Backspace fallback.
+    pub(super) require_readback: bool,
     /// Exact injected suffix, including its original terminator, for native undo.
     pub(super) expected: String,
     /// Physical keys of the visible final word, including any unchanged prefix.
@@ -193,6 +198,8 @@ impl<P: Platform> Clone for Cycle<P> {
 impl<P: Platform> Clone for LastFix<P> {
     fn clone(&self) -> Self {
         Self {
+            history: self.history.clone(),
+            require_readback: self.require_readback,
             expected: self.expected.clone(),
             visible: self.visible.clone(),
             visible_layout: self.visible_layout,
@@ -237,6 +244,63 @@ pub(super) struct Retype {
 }
 
 impl<P: Platform> LastFix<P> {
+    /// The previous suffix already includes the original word and Space.
+    /// Retain only entries whose restored suffix can still fit the undo bound.
+    pub(super) fn confirm_spelling(&mut self, prior: Option<LastAction<P>>) {
+        if !self.is_automatic_spelling() || self.terminator.is_none() {
+            return;
+        }
+        self.history = Some(VecDeque::new());
+        let Some(LastAction::Fixed(mut previous)) = prior else {
+            return;
+        };
+        let Some(mut history) = previous.history.take() else {
+            return;
+        };
+        if previous.visible_layout != self.restore_layout || !self.suffix.is_empty() {
+            return;
+        }
+        let original = reading::<P>(&self.restore, self.restore_layout);
+        if original.chars().count() != self.restore.len()
+            || !previous
+                .suffix
+                .strip_suffix(' ')
+                .is_some_and(|tail| tail.ends_with(&original))
+        {
+            return;
+        }
+        history.push_back(previous);
+        let mut remaining = MAX_UNDO_SUFFIX;
+        let keep = history
+            .iter()
+            .rev()
+            .take_while(|entry| {
+                let Some(left) = remaining.checked_sub(entry.suffix.chars().count()) else {
+                    return false;
+                };
+                remaining = left;
+                true
+            })
+            .count();
+        history.drain(..history.len() - keep);
+        self.history = Some(history);
+    }
+
+    pub(super) fn after_verified_undo(self, layout: Language) -> Option<Self> {
+        if self.visible_layout != layout {
+            return None;
+        }
+        let mut history = self.history?;
+        let mut older = history.pop_back()?;
+        older.suffix.push_str(&self.suffix);
+        if older.suffix.chars().count() > MAX_UNDO_SUFFIX {
+            return None;
+        }
+        older.history = Some(history);
+        older.require_readback = true;
+        Some(older)
+    }
+
     /// Same-layout automatic spelling stores the complete original word.
     pub(super) fn is_automatic_spelling(&self) -> bool {
         self.rule == Some("spelling") && self.restore_layout == self.visible_layout

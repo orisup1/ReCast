@@ -652,6 +652,7 @@ impl<P: Platform> Engine<P> {
                     ..
                 })
             );
+        let undoing = matches!(commit, Some(Commit::Undo { .. }));
         let check_kept_word = automatic
             || (plan.verify.is_some()
                 && matches!(&commit, Some(Commit::Undo { layout: None, .. })));
@@ -672,7 +673,9 @@ impl<P: Platform> Engine<P> {
         // A reply describes the write in the original editor. If that
         // editor lost focus while the reply was in flight, never publish
         // undo or learning state, retry the write, or roll back its layout.
-        if automatic && self.validate_replacement(generation, target.as_ref()) != Some(target) {
+        if (automatic || undoing)
+            && self.validate_replacement(generation, target.as_ref()) != Some(target)
+        {
             let mut st = self.lock();
             if st.generation == generation {
                 report(AutomaticCheck::Uncertain);
@@ -680,15 +683,15 @@ impl<P: Platform> Engine<P> {
             }
             return;
         }
-        let (mut buffered, may_extend) = match injected {
+        let (mut buffered, may_extend, verified) = match injected {
             Injection::Verified(keys) => {
                 report(AutomaticCheck::Verified);
-                (keys, layout_stayed)
+                (keys, layout_stayed, true)
             }
             #[cfg(any(test, not(target_os = "macos")))]
             Injection::Queued(keys) => {
                 report(AutomaticCheck::Queued);
-                (keys, false)
+                (keys, false, false)
             }
         };
         let (practice, mode) = {
@@ -948,8 +951,21 @@ impl<P: Platform> Engine<P> {
                 .as_ref()
                 .filter(|fix| fix.is_automatic_spelling() && fix.suffix.chars().all(|ch| ch == ' '))
                 .map(|fix| SpellingEdit::Corrected(fix.restore_layout, fix.restore.clone()));
-            // Keep one correction and its exact bounded suffix for undo.
+            // An unacknowledged write never links two edits. Do not infer
+            // the text of intervening input during an Undo transaction.
+            let mut previous = None;
+            if verified && target_layout.is_none() && buffered.is_empty() {
+                let prior = retry.and_then(|snapshot| snapshot.last_action);
+                if let Some(fix) = &mut undo {
+                    fix.confirm_spelling(prior);
+                } else if undoing {
+                    if let (Some(LastAction::Fixed(fix)), Some(layout)) = (prior, previous_layout) {
+                        previous = fix.after_verified_undo(layout);
+                    }
+                }
+            }
             st.last_action = undo
+                .or(previous)
                 .map(LastAction::Fixed)
                 .or_else(|| {
                     if only_spaces {

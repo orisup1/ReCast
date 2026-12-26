@@ -1401,6 +1401,8 @@ impl<P: Platform> Engine<P> {
         // when it has just handed back the user's own text, which is nothing to
         // undo.
         let undo = (!back_to_typed).then(|| LastFix {
+            history: None,
+            require_readback: false,
             expected: format!(
                 "{}{}",
                 target,
@@ -1600,7 +1602,8 @@ impl<P: Platform> Engine<P> {
         let extended = suffix.chars().any(|ch| ch != ' ');
         // If the user switched layouts since the fix, physical replay can
         // corrupt the original. Verify using the layout of new buffered keys.
-        let verify = (extended || layout != fix.visible_layout).then_some(layout);
+        let verify =
+            (extended || fix.require_readback || layout != fix.visible_layout).then_some(layout);
         let mut restore = fix.restore.clone();
         if let Some(key) = fix.terminator {
             restore.push(Typed { key, shift: false });
@@ -1761,6 +1764,8 @@ pub(super) fn undo_of<P: Platform>(
             .unwrap_or_default()
     };
     LastFix {
+        history: None,
+        require_readback: false,
         expected: format!(
             "{}{}",
             rep.text,

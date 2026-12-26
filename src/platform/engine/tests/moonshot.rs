@@ -708,3 +708,129 @@ fn preparation_never_edits_and_is_retired_by_input_or_focus_loss() {
     s.finish();
     assert_eq!(s.text(), "this comqztxrcomputer ");
 }
+
+#[test]
+fn consecutive_verified_undo_preserves_every_later_character() {
+    if !isolated() {
+        return;
+    }
+    let s = Session::new();
+    for word in ["recieve, ", "keyboad ", "langauge! "] {
+        s.type_text(word);
+        s.pending();
+        s.finish();
+    }
+    s.type_text("  xyz");
+    assert_eq!(s.text(), "receive, keyboard language!   xyz");
+    for expected in [
+        "receive, keyboard langauge!   xyz",
+        "receive, keyboad langauge!   xyz",
+        "recieve, keyboad langauge!   xyz",
+    ] {
+        assert!(
+            matches!(s.engine.lock().last_action, Some(LastAction::Fixed(_))),
+            "{expected}"
+        );
+        s.undo();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), expected);
+    }
+    assert_eq!(s.engine.control.undo_count(), 3);
+    assert_eq!(s.engine.control.fixed_count(), 0);
+    assert!(s.engine.control.history().iter().all(|edit| edit.undone));
+    for word in ["recieve", "keyboad", "langauge"] {
+        assert!(crate::complete::suppressed(word));
+    }
+}
+
+#[test]
+fn older_undo_requires_native_ownership_and_exact_suffix() {
+    if !isolated() {
+        return;
+    }
+    let s = Session::new();
+    for word in ["recieve ", "keyboad "] {
+        s.type_text(word);
+        s.pending();
+        s.finish();
+    }
+    s.undo();
+    s.pending();
+    s.finish();
+    assert!(matches!(
+        s.engine.lock().last_action,
+        Some(LastAction::Fixed(_))
+    ));
+    *s.engine.injector.text.lock().unwrap() = "receive someone ".into();
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "receive someone ");
+    assert_eq!(s.engine.control.undo_count(), 1);
+    assert!(s.engine.lock().last_action.is_none());
+    assert!(!crate::complete::suppressed("recieve"));
+
+    crate::complete::unlist("keyboad");
+    let queued = SessionWithPolicy::<false, false>::new();
+    for word in ["recieve ", "keyboad "] {
+        queued.type_text(word);
+        queued.pending();
+        queued.finish();
+    }
+    queued.undo();
+    queued.pending();
+    queued.finish();
+    assert_eq!(queued.text(), "receive keyboad ");
+    assert!(!matches!(
+        queued.engine.lock().last_action,
+        Some(LastAction::Fixed(_))
+    ));
+}
+
+#[test]
+fn undo_history_expires_on_lost_reply_focus_drift_or_suffix_overflow() {
+    if !isolated() {
+        return;
+    }
+    for fault in ["lost", "drift", "overflow", "click"] {
+        crate::complete::unlist("keyboad");
+        let s = Session::new();
+        for word in ["recieve ", "keyboad "] {
+            s.type_text(word);
+            s.pending();
+            s.finish();
+        }
+        if fault == "overflow" {
+            s.type_text(&"x".repeat(super::super::word_buffer::MAX_UNDO_SUFFIX - 1));
+        }
+        s.undo();
+        s.pending();
+        match fault {
+            "lost" => {
+                s.engine.injector.lose_ack.store(true, Ordering::SeqCst);
+                s.finish();
+            }
+            "drift" => {
+                let (written, ack) = gate(&INJECT_RETURN_GATE);
+                s.proceed.send(()).unwrap();
+                reached(&written);
+                FOCUS.store(5, Ordering::SeqCst);
+                ack.send(()).unwrap();
+                s.idle();
+                FOCUS.store(1, Ordering::SeqCst);
+            }
+            "click" => {
+                s.finish();
+                s.engine.mouse_click();
+            }
+            _ => s.finish(),
+        }
+        assert!(s.text().starts_with("receive keyboad "));
+        assert!(
+            !matches!(s.engine.lock().last_action, Some(LastAction::Fixed(_))),
+            "{fault}"
+        );
+        assert!(!crate::complete::suppressed("recieve"));
+    }
+}
