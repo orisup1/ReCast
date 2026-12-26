@@ -1,6 +1,7 @@
 //! Deterministic editor traces. All input, focus and editor state is synthetic.
 use super::*;
 
+mod capture;
 mod impossible_minute;
 
 fn isolated() -> bool {
