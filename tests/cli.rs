@@ -1106,6 +1106,27 @@ fn omega_holdout_v2() {
     );
 }
 
+#[test]
+fn omega_holdout_v3() {
+    check_omega_previews(
+        "v3",
+        include_str!("data/omega-holdout-v3.tsv"),
+        &[
+            ("Avigayil", "Abigail"),
+            ("Maoriel", "Married"),
+            ("Raziel", "Ariel"),
+            ("Yehudit", "וגאן"),
+            ("Shmuel", "Samuel"),
+            ("moduels", "models"),
+            ("Frotnend", "Friend"),
+            ("משיממה", "משיממה"),
+            ("בקקשה", "בקקשה"),
+            ("מקששים", "מקששים"),
+            ("סיכומ", "סיכומ"),
+        ],
+    );
+}
+
 // The fixture contains desired results. Record unresolved cases separately so
 // a new false edit cannot hide behind an improvement elsewhere.
 fn check_omega_previews(version: &str, cases: &str, known_misses: &[(&str, &str)]) {
@@ -1123,8 +1144,15 @@ fn check_omega_previews(version: &str, cases: &str, known_misses: &[(&str, &str)
         let [layout, word, desired] = fields[..] else {
             panic!("bad row {row}")
         };
+        // The physical W key produces geresh on macOS and ASCII apostrophe
+        // on the other Hebrew layouts. Keep the same physical test input.
+        let visible = if cfg!(target_os = "macos") && layout == "he" {
+            word.replace('\'', "׳")
+        } else {
+            word.to_owned()
+        };
         let output = fixture_command(env!("CARGO_BIN_EXE_recast"), &dir)
-            .args(["--explain", word, "--layout", layout])
+            .args(["--explain", &visible, "--layout", layout])
             .output()
             .unwrap();
         assert!(output.status.success(), "{word}: {:?}", output.stderr);
@@ -1136,7 +1164,7 @@ fn check_omega_previews(version: &str, cases: &str, known_misses: &[(&str, &str)
             .unwrap();
         total += 1;
         if actual != desired {
-            false_edits += usize::from(actual != word);
+            false_edits += usize::from(actual != visible);
             misses.push((word, actual.to_owned()));
         } else {
             correct += usize::from(word != desired);
