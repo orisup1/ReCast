@@ -644,3 +644,103 @@ fn omega_reliability() {
     assert!(count > 0);
     println!("Brier {:.4} over {count} proposals", error / count as f64);
 }
+
+/// Replay independent physical readings through the full preview planner.
+/// A failed case can be replayed alone with RECAST_TOKEN_SEED.
+fn protected_token(seed: usize) {
+    // Enumerate the cross product instead of drawing with replacement. Each
+    // component is a tempting repair, a layout collision or a technical term.
+    const WORDS: [&str; 50] = [
+        "akuo",
+        "neks",
+        "keyboad",
+        "recieve",
+        "teh",
+        "guko",
+        "comqztxr",
+        "hte",
+        "mispell",
+        "depoy",
+        "moudle",
+        "evaluatoin",
+        "name",
+        "rust",
+        "fn",
+        "def",
+        "let",
+        "var",
+        "enum",
+        "drop",
+        "table",
+        "where",
+        "sql",
+        "git",
+        "commit",
+        "push",
+        "force",
+        "head",
+        "origin",
+        "main",
+        "switch",
+        "backup",
+        "diff",
+        "http",
+        "data",
+        "key",
+        "email",
+        "json",
+        "file",
+        "false",
+        "true",
+        "null",
+        "default",
+        "sababa",
+        "shalom",
+        "server",
+        "path",
+        "cache",
+        "user",
+        "token",
+    ];
+    let [a, b, c] = [1, 50, 2500].map(|stride| WORDS[(seed / 16 / stride) % WORDS.len()]);
+    let token = match seed % 16 {
+        0 => format!("https://{a}.{b}/{c}"),
+        1 => format!("{a}@{b}.{c}"),
+        2 => format!("{a}::{b}({c})"),
+        3 => format!("{a}_{b}_{c}"),
+        4 => format!("--{a}-{b}={c}"),
+        5 => format!("./{a}/{b}.{c}"),
+        6 => format!(r#"{{"{a}":"{b}.{c}"}}"#),
+        7 => format!("[{a}]({b}/{c})"),
+        8 => format!("refs/heads/{a}-{b}-{c}"),
+        9 => format!("${{{a}:-{b}/{c}}}"),
+        10 => format!("SELECT({a}.{b},{c})"),
+        11 => format!("{a}[{b}].{c}"),
+        12 => format!("{a}+{b}@{c}.dev"),
+        13 => format!("?{a}={b}&{c}"),
+        14 => format!("{a}://{b}..{c}"),
+        _ => format!("{a}{b}{c}"),
+    };
+    let context = (seed % 16 == 15).then_some("let mut");
+    let (after, reason, _) = crate::explain::preview(&token, Language::English, context).unwrap();
+    assert_eq!(after, token, "seed {seed}, {reason}");
+}
+
+#[test]
+fn structured_token_smoke() {
+    for seed in 0..128 {
+        protected_token(seed * 15401);
+    }
+}
+
+#[test]
+#[ignore = "two million structured token readings"]
+fn omega_structured_tokens() {
+    if let Ok(seed) = std::env::var("RECAST_TOKEN_SEED") {
+        protected_token(seed.parse().expect("numeric token seed"));
+    } else {
+        for seed in 0..2_000_000 {
+            protected_token(seed);
+        }
+    }
+}
