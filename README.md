@@ -285,6 +285,11 @@ On supported macOS text fields, Windows native Edit/RichEdit controls, and Linux
 AT-SPI editable controls, undo also survives up to 32 following characters.
 Those characters are preserved verbatim; the text before the caret must still
 match. Controls without native suffix support retain undo across spaces only.
+In controls that verify the text, repeat Double-Ctrl to undo consecutive
+automatic spelling corrections in the same layout, newest first. Each earlier
+undo requires the restored text and everything following it to match within
+the same 32-character limit. ReCast never sends blind Backspaces for an
+earlier undo. Layout changes, manual choices and unverified edits break the chain.
 Linux automatically tries AT-SPI when available; `desktop_helper = false`
 disables it. Its multi-call edits and keyboard fallback have the limitations
 described in [Linux desktop integration](integrations/README.md).
@@ -510,9 +515,17 @@ For example, `hellorecieve` becomes `receive`, and `helloakuo` becomes `שלום
 Trailing punctuation and the final word's capitalization are preserved. Undo
 restores the entire original token. Recognized whole tokens take priority. Set
 `split = false` or `RECAST_SPLIT=0` to disable this fallback.
+For capitalized tokens, ReCast avoids discarding the prefix if the remaining
+text would need both a layout switch and a spelling change. It can still
+switch an exact match. Some plausible names also block automatic spelling
+and suffix replacement. Use explicit suggestions to review alternatives.
 
 Spelling defaults to words of at least 4 characters and suggestions ranked within
-75,000 for English words of at least eight letters (20,000 for shorter words).
+75,000 for English words of at least eight letters (normally 20,000 for shorter words).
+Before a costly short-word edit or a repair that would lose a final `s`,
+ReCast can check adjacent letter swaps up to the configured rank limit.
+Some listed words without their own rank can use evidence from ranked
+relatives, including English compounds and Hebrew feminine plurals.
 Cheap two-edit repairs can use the full rank limit from eight letters; more
 speculative two-edit repairs of long words are limited to rank 15,000. Completion
 defaults to prefixes of at least 2 characters and rank 100,000.
@@ -736,8 +749,12 @@ busy or unable to identify a field. For browsers and custom controls
 that do not expose these protections, add the application to the Off list.
 
 `RECAST_DEBUG=1` prints a text-free trace of automatic search and delivery to
-standard output. It includes elapsed time, layout, whether phrase context was
-available, the selected rule or abstention gate, and delivery status. A score
+standard output. A process-local ID links search, validation, delivery and
+commit or cancellation. Search reports the layout, proposed language, presence
+of phrase context and selected rule or abstention gate. Search and validation
+times count from the start of the search. Delivery time starts at validation.
+Check the commit event for undo eligibility. An editor can acknowledge a write
+before ReCast detects that focus changed. A score
 lead is a policy margin, not a probability. The trace omits keys, words,
 candidate strings, application names and document identities. Leave it off
 when timing or language information is sensitive. A slow reader can miss
@@ -781,6 +798,11 @@ detection, the word data can include sensitive text. Personal files are user-onl
 on Unix. Pausing or disabling correction stops tracking words and timing samples.
 It also cancels queued corrections and discards pending learning, even if you
 resume before pressing another key.
+After eight eligible press intervals, ReCast also uses recent typing speed
+to space out speculative English searches. The minimum gap ranges from 2 to
+20 milliseconds. This running estimate stays in memory and changes only
+when preparation can run. It cannot authorize an edit.
+
 Automatic corrections train word frequency and replacement
 pairs only after subsequent typing retains the result; undo, deletion, and detected
 focus changes cancel pending learning. Completion offers do not train replacement
@@ -974,7 +996,24 @@ Completion remains an explicit shortcut action and uses the same contextual
 evidence for ranking; it is never inserted automatically while typing a prefix.
 
 With personalization enabled, words retained at least twice also become completion
-candidates even when absent from the bundled dictionary. To clear these files,
+candidates even when absent from the bundled dictionary.
+
+To inspect saved personal data, choose a new directory under a private parent.
+Quit ReCast first for a consistent copy that includes pending changes.
+
+```bash
+recast --export-personal-data NEW_DIRECTORY
+```
+
+This exports any saved vocabulary, correction pairs, timing profile and rule,
+abstention and usefulness counts as text. It skips temporary snapshots and
+unrelated files. It creates no directory if there is nothing to export and
+never overwrites an existing directory. Unix permissions are owner-only.
+On Windows, choose a parent directory with appropriate inherited permissions.
+An interrupted write can leave a partial copy. **Exports can contain sensitive
+text.** Keep them private and delete them separately when no longer needed.
+
+To clear ReCast's own files,
 **stop ReCast first**, then run:
 
 ```bash

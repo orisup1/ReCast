@@ -2,6 +2,10 @@
 
 ## Correction latency on Apple Silicon
 
+For newer paired measurements, including speculative preparation and
+capture overhead, see the [Omega ledger](OMEGA-LEDGER.md). Each comparison
+uses its own baseline because machine load can materially affect the timings.
+
 The search tests compared `eb67981` and `6a248a4` on an Apple M1 running
 macOS 14.8.9. The table gives the median of six release runs per revision.
 The order alternated between pairs. These benchmarks call the search
@@ -289,12 +293,25 @@ each request. The extra control lookup still incurs provider latency.
 See the [Moonshot measurements](MOONSHOT-REPORT.md) for the synthetic editor,
 helper pipe and idle worker results. Run `make bench` for the gated Space-to-edit
 test and helper echo test. Run the following separately for the simulated held
-Space and continued typing cases, and for a two-second Linux idle sample.
+Space and continued typing cases, a two-second Unix idle sample and a
+capture-thread allocation check.
 
 ```sh
 cargo test --release --locked --bin recast moonshot_continuation -- --ignored --nocapture
 cargo test --release --locked --bin recast moonshot_idle -- --ignored --nocapture
+cargo test --release --locked --bin recast benchmark_capture_allocations -- --ignored --nocapture
 ```
+
+The idle sample reports process CPU time and resident bytes for the test
+process after a simulated edit. Run it alone to avoid counting memory
+retained by other tests. The allocation check uses a test-only allocator
+counter on the calling thread around each synchronous key-down event.
+It types `keyboard ` 500 times after warmup, with a fixed event timestamp
+to suppress speculative work. It excludes key releases, editor changes,
+background work, native platform calls and optional personalization.
+Snapshots hold 16 keys inline. Longer inputs can allocate, including the
+separator when it no longer fits. Use the gated delivery benchmark to
+measure handoff and mutation latency separately.
 
 ## Correctness checks
 
