@@ -1089,13 +1089,36 @@ fn write_config_preserves_existing_files_and_symlink_targets() {
 
 #[test]
 fn omega_holdout_v1() {
-    let dir = std::env::temp_dir().join(format!("recast-omega-{}", std::process::id()));
+    check_omega_previews("v1", include_str!("data/omega-holdout-v1.tsv"), &[]);
+}
+
+#[test]
+fn omega_holdout_v2() {
+    check_omega_previews(
+        "v2",
+        include_str!("data/omega-holdout-v2.tsv"),
+        &[
+            ("Shaked", "Shake"),
+            ("Dafna", "Dana"),
+            ("הספררים", "הספררים"),
+            ("מחשבב", "מחשבב"),
+            ("התכניית", "התכניית"),
+            ("המקלדוות", "המקלדוות"),
+            ("הספריימ", "הספריימ"),
+        ],
+    );
+}
+
+// The fixture contains desired results. Record unresolved cases separately so
+// a new false edit cannot hide behind an improvement elsewhere.
+fn check_omega_previews(version: &str, cases: &str, known_misses: &[(&str, &str)]) {
+    let dir = std::env::temp_dir().join(format!("recast-omega-{version}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let mut misses = Vec::new();
     let mut correct = 0;
     let mut false_edits = 0;
     let mut total = 0;
-    for row in include_str!("data/omega-holdout-v1.tsv").lines() {
+    for row in cases.lines() {
         if row.starts_with('#') || row.is_empty() {
             continue;
         }
@@ -1126,5 +1149,11 @@ fn omega_holdout_v1() {
     eprintln!("{total} cases, {correct} correct edits, {false_edits} false edits, {} errors, weighted cost {}",
         misses.len(), misses.len() + 9 * false_edits);
     assert_eq!(total, 60);
-    assert!(misses.is_empty(), "{misses:?}");
+    assert_eq!(
+        misses,
+        known_misses
+            .iter()
+            .map(|&(word, actual)| (word, actual.to_owned()))
+            .collect::<Vec<_>>()
+    );
 }
