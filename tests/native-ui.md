@@ -89,7 +89,12 @@ must never occur. Explicit conversion/completion/undo must remain available.
 
 Open `tests/native-editing.html` locally for a browser fixture with a textarea,
 rich-text chat, a second focus target, password and read-only probes. It provides
-eight scenarios and exports bounded event traces locally. Type physically:
+ten scenarios and exports bounded event traces locally. The two round-trip
+checks require intermediate text observations in the original field. The
+consecutive undo check also requires a collapsed caret after the suffix. If
+native edits produce no observable intermediate events, record the run as
+unverified. Use a fresh session for the undo check to avoid prior suppression.
+Type physically.
 JavaScript keyboard events do not exercise OS capture, and Windows ignores
 foreign injected keyboard events. An unchanged selection counts as unsupported,
 not a passing conversion test. Exported traces contain fixture text; use sample
