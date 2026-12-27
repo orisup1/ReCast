@@ -22,19 +22,15 @@ fn write_config_can_retry_after_an_incomplete_write() {
     use nix::libc;
     use std::os::unix::process::CommandExt;
 
-    let binary = isolated_binary("write-config-retry");
-    let dir = binary.parent().unwrap();
+    let dir = fixture_dir("write-config-retry");
     let config = if cfg!(target_os = "macos") {
         dir.join("Library/Application Support/recast/config.toml")
     } else {
         dir.join("recast/config.toml")
     };
     let command = || {
-        let mut command = Command::new(&binary);
-        command
-            .arg("--write-config")
-            .env("HOME", dir)
-            .env("XDG_CONFIG_HOME", dir);
+        let mut command = fixture_command(env!("CARGO_BIN_EXE_recast"), &dir);
+        command.arg("--write-config");
         command
     };
     let mut limited = command();
@@ -115,8 +111,7 @@ fn cli_rejects_non_unicode_arguments_without_panicking() {
 #[cfg(unix)]
 #[test]
 fn file_commands_reject_extra_options_before_changing_files() {
-    let binary = isolated_binary("file-options");
-    let dir = binary.parent().unwrap();
+    let dir = fixture_dir("file-options");
     let config_dir = if cfg!(target_os = "macos") {
         dir.join("Library/Application Support/recast")
     } else {
@@ -127,10 +122,8 @@ fn file_commands_reject_extra_options_before_changing_files() {
     std::fs::write(&personal, "keep this fixture\n").unwrap();
 
     for command in ["--write-config", "--clear-personal-data"] {
-        let result = Command::new(&binary)
+        let result = fixture_command(env!("CARGO_BIN_EXE_recast"), &dir)
             .args([command, "--unknown-check"])
-            .env("HOME", dir)
-            .env("XDG_CONFIG_HOME", dir)
             .output()
             .unwrap();
         assert_eq!(result.status.code(), Some(2));
@@ -290,6 +283,24 @@ fn language_preference_supports_file_environment_status_and_preview() {
     std::fs::remove_dir_all(binary.parent().unwrap()).unwrap();
 }
 
+// File-only tests need a private home but can reuse Cargo's executable.
+fn fixture_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(env!("CARGO_BIN_EXE_recast"))
+        .parent()
+        .unwrap()
+        .join(format!("recast-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    fixture_dir(name).join(format!(
+        "rc-{}-{name}{}",
+        std::process::id(),
+        std::env::consts::EXE_SUFFIX
+    ))
+}
+
 // A unique executable name keeps status tests from discovering a developer's
 // actual ReCast instance or another CLI test running in parallel.
 fn isolated_binary(name: &str) -> std::path::PathBuf {
@@ -298,16 +309,7 @@ fn isolated_binary(name: &str) -> std::path::PathBuf {
     // macOS derives proc_pidpath from the executable's vnode, so hard links can
     // all report the same name. A copy gives each fixture its own identity.
     let source = std::path::Path::new(env!("CARGO_BIN_EXE_recast"));
-    let dir = source
-        .parent()
-        .unwrap()
-        .join(format!("recast-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!(
-        "rc-{}-{name}{}",
-        std::process::id(),
-        std::env::consts::EXE_SUFFIX
-    ));
+    let path = fixture_path(name);
     #[cfg(target_os = "macos")]
     std::fs::copy(source, &path).unwrap();
     #[cfg(not(target_os = "macos"))]
@@ -448,7 +450,7 @@ fn personal_data_cannot_be_cleared_while_another_instance_can_rewrite_it() {
 #[cfg(unix)]
 #[test]
 fn status_does_not_discover_another_isolated_cli_binary() {
-    let held_binary = isolated_binary("held");
+    let held_binary = fixture_path("held");
     let viewer_binary = isolated_binary("view");
     let viewer_home = viewer_binary.parent().unwrap().join("home");
     std::fs::create_dir_all(&viewer_home).unwrap();

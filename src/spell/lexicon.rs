@@ -191,7 +191,7 @@ pub(crate) fn reviewed_repair(word: &str, dict: Dict) -> Option<String> {
 }
 
 fn technical() -> Dict {
-    Dict::new(include_str!(concat!(env!("OUT_DIR"), "/en_tech.blob")))
+    Dict::new(recast_data::EN_TECH)
 }
 
 pub(super) fn trust(word: &str, dict: Dict, freq: Freq) -> Trust {

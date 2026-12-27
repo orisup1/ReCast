@@ -10,16 +10,27 @@ license = "Apache-2.0"
 keywords = ["keyboard", "layout", "hebrew", "typing", "productivity"]
 categories = ["command-line-utilities", "text-processing"]
 
+# Cache the generated data independently of edits to application code.
+[lib]
+name = "recast_data"
+path = "src/embedded.rs"
+test = false
+doctest = false
+bench = false
+
 [[test]]
 name = "macos_layout"
 harness = false # Carbon and the dispatch main queue need the process main thread
 
-# Smaller, faster release binary — the embedded dictionaries dominate size,
-# but LTO + a single codegen unit still shave several MB and help the hot
-# dictionary-lookup path.
+# Keep file and line numbers in development and test backtraces. Use
+# CARGO_PROFILE_DEV_DEBUG=2 when inspecting local variables in a debugger.
+[profile.dev]
+debug = "line-tables-only"
+
+# Keep release optimizations and reuse unchanged code across local edits.
+# The Binaries workflow enables whole-program LTO for published downloads.
 [profile.release]
-lto = "fat"
-codegen-units = 1
+incremental = true
 strip = true
 
 # `objc` 0.2's `msg_send!` / `class!` macros expand to a
@@ -33,17 +44,18 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("cargo-cli
 
 [build-dependencies]
 # Embeds the app icon + version metadata into the Windows .exe (see build.rs).
-# Build-only and host-compiled; a no-op for non-Windows targets.
-winresource = "0.1"
+# build.rs sets the properties directly. There is no package.metadata.winresource
+# table to parse, so host builds can skip the TOML parser.
+winresource = { version = "0.1", default-features = false }
 
 [dependencies]
 smallvec = "1.15" # inline short key snapshots during capture
 getrandom = "0.3" # already in the graph; authenticate local status queries
 dirs = "4.0"
 chrono = "0.4"
-crossterm = "0.28"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
+crossterm = "0.28"
 ratatui = { version = "0.26", features = ["crossterm"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -53,6 +65,8 @@ nix = { version = "0.27", features = ["process", "fs", "inotify", "signal", "pol
 signal-hook = "0.3" # Notify the shutdown worker without doing file I/O in a signal handler.
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# The banner only queries terminal size. The interactive dashboard runs elsewhere.
+crossterm = { version = "0.28", default-features = false }
 dispatch = "0.2" # already in the dependency graph; Carbon input sources require the main queue
 rdev = "0.5.3"
 core-foundation = "0.9"

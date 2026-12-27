@@ -64,8 +64,8 @@ fn benchmark_dictionary_lookup_mixed() {
     // Sample both corpora outside the timed loop, rather than repeatedly
     // touching only the few cache-hot words in the smaller benchmark.
     let (en, he) = (en_dict(), he_dict());
-    let en_blob = include_str!(concat!(env!("OUT_DIR"), "/en_dict.blob"));
-    let he_blob = include_str!(concat!(env!("OUT_DIR"), "/he_dict.blob"));
+    let en_blob = recast_data::EN_DICT;
+    let he_blob = recast_data::HE_DICT;
     let words: Vec<_> = en_blob
         .lines()
         .step_by(97)

@@ -25,7 +25,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Keep the compact whole-program build for all published downloads.
   CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_RELEASE_LTO: fat
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '1'
 
 jobs:
   prepare:

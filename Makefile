@@ -1,11 +1,12 @@
 # recast — build / install / deploy
 #
 # The binary is self-contained: dictionaries are embedded at compile time
-# (prepared by build.rs, embedded in src/dictionary/blob.rs) so it can be invoked
+# (prepared by build.rs, embedded in src/embedded.rs) so it can be invoked
 # from any directory without a wrapper or environment variable.
 #
 # Common targets:
 #   make              build (release)
+#   make test         run unit and integration tests in parallel
 #   make install      build + copy bin to $(BINDIR)
 #   make deploy       clean + build + install
 #   make service      install + register an OS autostart unit
@@ -148,6 +149,19 @@ deploy: clean
 
 run:
 	$(CARGO) run --locked --release --target-dir target -- $(ARGS)
+
+# Compile once with Cargo's normal job limit, then overlap the two suites.
+# Keep Cargo in charge of executable paths and the test environment.
+.PHONY: test test-unit test-integration
+test:
+	$(CARGO) test --locked --no-run
+	$(MAKE) -j2 test-unit test-integration
+
+test-unit:
+	$(CARGO) test --locked --quiet --bin recast
+
+test-integration:
+	$(CARGO) test --locked --quiet --test '*'
 
 # Stable, opt-in microbenchmarks. They print latency/throughput without making
 # timing-sensitive assertions that would be unreliable on shared CI runners.
@@ -412,6 +426,7 @@ help:
 	@echo "  service            install + register OS autostart unit"
 	@echo "  service-uninstall  remove autostart unit"
 	@echo "  run                cargo run --locked --release (use ARGS=... for flags)"
+	@echo "  test               run unit and integration tests in parallel"
 	@echo "  omega-stress       run structured tokens, spelling bounds and Impossible Minutes"
 	@echo "  impossible-minute  replay 2,048 seeded bilingual typing sessions"
 	@echo "  bench              run ignored correction/completion microbenchmarks"

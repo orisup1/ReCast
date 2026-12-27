@@ -82,7 +82,7 @@ impl Dict {
     }
 
     /// Visit the contiguous sorted run without allocating or scanning unrelated words.
-    pub fn for_each_with_prefix(self, prefix: &str, mut visit: impl FnMut(&str)) {
+    pub fn for_each_with_prefix(self, prefix: &str, mut visit: impl FnMut(&'static str)) {
         let prefix = super::quotes::canonical(prefix);
         let prefix = prefix.as_ref();
         let range = self.index.range(prefix, self.blob.len());
@@ -162,7 +162,7 @@ impl Freq {
         (self.word(i) == word).then(|| self.rank_at(i))
     }
 
-    pub fn for_each_with_prefix(self, prefix: &str, mut visit: impl FnMut(&str, u32)) {
+    pub fn for_each_with_prefix(self, prefix: &str, mut visit: impl FnMut(&'static str, u32)) {
         self.visit_prefix(prefix, |word, rank| {
             visit(word, rank);
             true
@@ -271,12 +271,10 @@ fn lower_bound(blob: &[u8], needle: &[u8]) -> usize {
 
 pub const fn en_dict() -> Dict {
     Dict {
-        blob: include_str!(concat!(env!("OUT_DIR"), "/en_dict.blob")),
-        filter: include_bytes!(concat!(env!("OUT_DIR"), "/en_dict.filter"))
-            .as_chunks::<8>()
-            .0,
+        blob: recast_data::EN_DICT,
+        filter: recast_data::EN_DICT_FILTER.as_chunks::<8>().0,
         index: PrefixIndex {
-            ranges: include_bytes!(concat!(env!("OUT_DIR"), "/en_dict.prefix")),
+            ranges: recast_data::EN_DICT_PREFIX,
             first: 'a',
             letters: 26,
         },
@@ -285,12 +283,10 @@ pub const fn en_dict() -> Dict {
 
 pub const fn he_dict() -> Dict {
     Dict {
-        blob: include_str!(concat!(env!("OUT_DIR"), "/he_dict.blob")),
-        filter: include_bytes!(concat!(env!("OUT_DIR"), "/he_dict.filter"))
-            .as_chunks::<8>()
-            .0,
+        blob: recast_data::HE_DICT,
+        filter: recast_data::HE_DICT_FILTER.as_chunks::<8>().0,
         index: PrefixIndex {
-            ranges: include_bytes!(concat!(env!("OUT_DIR"), "/he_dict.prefix")),
+            ranges: recast_data::HE_DICT_PREFIX,
             first: 'א',
             letters: 27,
         },
@@ -299,15 +295,11 @@ pub const fn he_dict() -> Dict {
 
 pub const fn en_freq() -> Freq {
     Freq {
-        words: include_str!(concat!(env!("OUT_DIR"), "/en_freq.blob")),
-        signatures: include_bytes!(concat!(env!("OUT_DIR"), "/en_freq.signatures"))
-            .as_chunks::<12>()
-            .0,
-        records: include_bytes!(concat!(env!("OUT_DIR"), "/en_freq.ranks"))
-            .as_chunks::<8>()
-            .0,
+        words: recast_data::EN_FREQ,
+        signatures: recast_data::EN_FREQ_SIGNATURES.as_chunks::<12>().0,
+        records: recast_data::EN_FREQ_RANKS.as_chunks::<8>().0,
         index: PrefixIndex {
-            ranges: include_bytes!(concat!(env!("OUT_DIR"), "/en_freq.prefix")),
+            ranges: recast_data::EN_FREQ_PREFIX,
             first: 'a',
             letters: 26,
         },
@@ -316,13 +308,11 @@ pub const fn en_freq() -> Freq {
 
 pub const fn he_freq() -> Freq {
     Freq {
-        words: include_str!(concat!(env!("OUT_DIR"), "/he_freq.blob")),
+        words: recast_data::HE_FREQ,
         signatures: &[],
-        records: include_bytes!(concat!(env!("OUT_DIR"), "/he_freq.ranks"))
-            .as_chunks::<8>()
-            .0,
+        records: recast_data::HE_FREQ_RANKS.as_chunks::<8>().0,
         index: PrefixIndex {
-            ranges: include_bytes!(concat!(env!("OUT_DIR"), "/he_freq.prefix")),
+            ranges: recast_data::HE_FREQ_PREFIX,
             first: 'א',
             letters: 27,
         },
@@ -457,7 +447,7 @@ mod tests {
             let plain = Dict::new(dict.blob);
             let collect = |dict: Dict, prefix: &str| {
                 let mut found = Vec::new();
-                dict.for_each_with_prefix(prefix, |word| found.push(word.to_owned()));
+                dict.for_each_with_prefix(prefix, |word| found.push(word));
                 found
             };
             for prefix in ["", "a", "z", "א", "ת", "don't", "שלו", "~", "🙂"] {
@@ -483,7 +473,7 @@ mod tests {
             let collect = |freq: Freq, prefix: &str| {
                 let mut found = Vec::new();
                 freq.for_each_with_prefix(prefix, |word, rank| {
-                    found.push((word.to_owned(), rank));
+                    found.push((word, rank));
                 });
                 found
             };

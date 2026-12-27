@@ -735,7 +735,7 @@ fn within_two_prefix_edits(typed: &[char], word: &str) -> bool {
 }
 
 fn technical_words() -> Dict {
-    Dict::new(include_str!(concat!(env!("OUT_DIR"), "/en_tech.blob")))
+    Dict::new(recast_data::EN_TECH)
 }
 
 /// Quoted Hebrew words are exact dictionary lookups, not English suffix forms.
@@ -2580,9 +2580,16 @@ mod tests {
     #[test]
     fn phrase_memory_and_weights_are_bounded() {
         let mut context = PhraseContext::default();
-        for _ in 0..100_000 {
+        context.retain("my");
+        context.retain("keyboard");
+        // Exercise both reaching the limit and incrementing past it without
+        // scoring hundreds of thousands of unrelated context predictions.
+        let pairs = Arc::make_mut(&mut context.pairs);
+        *pairs.get_mut("my").unwrap().get_mut("keyboard").unwrap() = u16::MAX - 1;
+        for _ in 0..2 {
             context.retain("my");
             context.retain("keyboard");
+            assert_eq!(context.pairs["my"]["keyboard"], u16::MAX);
         }
         context.retain("my");
         assert_eq!(context.boost("keyboard"), 3.0);

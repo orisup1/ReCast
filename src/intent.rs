@@ -18,7 +18,7 @@ struct Model(&'static str);
 
 impl Model {
     fn bundled() -> Self {
-        Self(include_str!(concat!(env!("OUT_DIR"), "/intent.blob")))
+        Self(recast_data::INTENT)
     }
 
     /// Search newline-aligned bytes so a probe never slices a Hebrew character.
@@ -480,10 +480,7 @@ impl Context {
         let Some(previous) = self.words.back() else {
             return;
         };
-        let phrases = Model(include_str!(concat!(
-            env!("OUT_DIR"),
-            "/offer_phrases.blob"
-        )));
+        let phrases = Model(recast_data::OFFER_PHRASES);
         let prefix = format!("{previous} ");
         for row in phrases.0[phrases.lower_bound(&prefix)..].lines() {
             let Some((key, weight)) = row.split_once('\t') else {
@@ -818,25 +815,25 @@ mod tests {
         use std::collections::HashSet;
 
         let mut allowed = HashSet::new();
-        for (dictionary, frequency) in [
-            (
-                include_str!("../en_dict.txt"),
-                include_str!("../en_freq.txt"),
-            ),
-            (
-                include_str!("../he_dict.txt"),
-                include_str!("../he_freq.txt"),
-            ),
-        ] {
-            let dictionary: HashSet<_> = dictionary.lines().map(str::to_lowercase).collect();
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for language in ["en", "he"] {
+            // Read raw fixtures at test time to avoid embedding another copy
+            // of both dictionaries. Only the top 20,000 entries can qualify.
+            let frequency =
+                std::fs::read_to_string(root.join(format!("{language}_freq.txt"))).unwrap();
+            let mut candidates: HashSet<_> = frequency
+                .lines()
+                .take(20_000)
+                .map(str::to_lowercase)
+                .filter(|word| (2..=20).contains(&word.chars().count()))
+                .collect();
+            let dictionary =
+                std::fs::read_to_string(root.join(format!("{language}_dict.txt"))).unwrap();
             allowed.extend(
-                frequency
+                dictionary
+                    .to_lowercase()
                     .lines()
-                    .take(20_000)
-                    .map(str::to_lowercase)
-                    .filter(|word| {
-                        dictionary.contains(word) && (2..=20).contains(&word.chars().count())
-                    }),
+                    .filter_map(|word| candidates.take(word)),
             );
         }
         // Runtime typing blobs accept these quote-stripped aliases. They must
@@ -859,7 +856,7 @@ mod tests {
         }
 
         let model = Model::bundled();
-        let table = include_str!(concat!(env!("OUT_DIR"), "/offer_phrases.blob"));
+        let table = recast_data::OFFER_PHRASES;
         let mut actual = HashMap::new();
         let mut successors = HashMap::<_, usize>::new();
         let mut previous_key = "";

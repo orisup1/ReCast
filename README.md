@@ -1055,6 +1055,27 @@ permissions or UTF-8 encoding and restart ReCast to load it again.
 
 ## Development
 
+For quick feedback while editing, run `cargo check --locked` or a focused unit
+test such as `cargo test --locked --bin recast phrase_memory_and_weights_are_bounded`.
+On macOS and Linux, `make test` compiles the tests once and runs the unit and
+integration suites in parallel. Use `cargo test --locked` on any platform to
+run the same suites in sequence.
+
+Cargo caches the embedded dictionaries and language model separately so editing
+application code can reuse them. Development and test builds keep file and line
+numbers in backtraces. For full debugger support, set
+`CARGO_PROFILE_DEV_DEBUG=2` for builds or `CARGO_PROFILE_TEST_DEBUG=2` for tests.
+
+For local releases, `cargo build --locked --release` keeps optimization level 3
+and reuses compiled code across edits. Keep the `target` directory between builds.
+The Binaries workflow uses fat link-time optimization and a single codegen unit
+for smaller downloads. To build with those settings in a separate cache, run
+
+```sh
+CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+    cargo build --locked --release --target-dir target/distribution
+```
+
 `cargo test independent_correction_evaluation -- --nocapture` reports unwanted
 changes, missed fixes, wrong fixes, precision, and recall on independently authored
 evaluation cases in `tests/data/evaluation.tsv`. Standalone cases were frozen before

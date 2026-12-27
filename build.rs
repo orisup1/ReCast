@@ -69,18 +69,17 @@ fn prepare_dictionaries() {
             content.push('\n');
             content.push_str(&read("en_tech.txt"));
         }
-        let mut words: Vec<String> = Vec::with_capacity(content.len() / 8);
-        for line in content.lines() {
-            let word = line.trim();
-            if word.is_empty() {
-                continue;
-            }
-            let lower = quotes::canonical(word).to_ascii_lowercase();
-            if let Some(stripped) = strip_quotes(&lower) {
-                words.push(stripped);
-            }
-            words.push(lower);
-        }
+        // Normalize the buffer once and sort borrowed slices. Only words
+        // with a second, quote-free spelling need a separate allocation.
+        content.make_ascii_lowercase();
+        let content = quotes::canonical(&content);
+        let mut words: Vec<_> = content
+            .lines()
+            .map(str::trim)
+            .filter(|word| !word.is_empty())
+            .collect();
+        let variants: Vec<_> = words.iter().filter_map(|word| strip_quotes(word)).collect();
+        words.extend(variants.iter().map(String::as_str));
         words.sort_unstable();
         words.dedup();
         let path = out_dir.join(dst);
@@ -181,16 +180,19 @@ fn prepare_intent() {
     // Lexical trust matches build_phrases.py before technical additions or folding.
     let mut allowed = HashSet::new();
     for language in ["en", "he"] {
-        let dictionary = read(&format!("{language}_dict.txt")).to_lowercase();
-        let dictionary: HashSet<_> = dictionary.lines().collect();
         let frequency = read(&format!("{language}_freq.txt")).to_lowercase();
+        // Index only the frequency shortlist, then intersect it with the
+        // raw dictionary without building a hash table for every word.
+        let mut candidates: HashSet<_> = frequency
+            .lines()
+            .take(20_000)
+            .filter(|word| (2..=20).contains(&word.chars().count()))
+            .collect();
+        let dictionary = read(&format!("{language}_dict.txt")).to_lowercase();
         allowed.extend(
-            frequency
+            dictionary
                 .lines()
-                .take(20_000)
-                .filter(|word| {
-                    dictionary.contains(word) && (2..=20).contains(&word.chars().count())
-                })
+                .filter_map(|word| candidates.take(word))
                 .map(str::to_owned),
         );
     }
