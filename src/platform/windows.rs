@@ -173,8 +173,8 @@ impl Platform for Windows {
         correction_tint::cancel();
         inject(engine, plan, generation)
     }
-    fn show_correction(focus: Focus, start: isize, text: &str) {
-        correction_tint::show(focus, start, text);
+    fn show_correction(focus: Focus, start: isize, text: &str, feedback: engine::Feedback) {
+        correction_tint::show(focus, start, text, feedback);
     }
 }
 pub fn attach_parent_console() {

@@ -310,7 +310,14 @@ impl<P: Platform> Engine<P> {
         }
         if st.cycle.as_ref().is_some_and(|cycle| cycle.preview) {
             let text = P::english_char_plain(key).is_some() || P::hebrew_char(key).is_some();
-            if !chorded_shortcut && !P::is_line_break(key) && (text || P::is_terminator(key)) {
+            let skip = P::is_terminator(key)
+                && (st.held_keys.contains(&P::SHIFT_LEFT)
+                    || st.held_keys.contains(&P::SHIFT_RIGHT));
+            if !skip
+                && !chorded_shortcut
+                && !P::is_line_break(key)
+                && (text || P::is_terminator(key))
+            {
                 self.accept_preview(st);
                 st = self.lock();
             } else if !is_correction && !is_completion && !is_shift {

@@ -1,5 +1,6 @@
 //! Nonactivating, click-through layered window in UI Automation screen pixels.
 use super::{Focus, Platform, Windows};
+use crate::platform::engine::Feedback;
 use crate::platform::{correction_word, windows_selection};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,7 +16,7 @@ pub(super) fn cancel() {
     EPOCH.fetch_add(1, Ordering::Relaxed);
 }
 
-pub(super) fn show(focus: Focus, start: isize, text: &str) {
+pub(super) fn show(focus: Focus, start: isize, text: &str, feedback: Feedback) {
     let Some((prefix, word)) = correction_word(text) else {
         return;
     };
@@ -50,6 +51,7 @@ pub(super) fn show(focus: Focus, start: isize, text: &str) {
                     y.round() as i32,
                     w.ceil() as i32,
                     h.ceil() as i32,
+                    feedback,
                     current,
                 )
             };
@@ -65,16 +67,22 @@ fn opacity(ms: u128) -> u8 {
     (61. * gain).round() as u8
 }
 
-unsafe fn animate(x: i32, y: i32, w: i32, h: i32, current: impl Fn() -> bool) {
-    static CLASS: OnceLock<u16> = OnceLock::new();
+unsafe fn animate(x: i32, y: i32, w: i32, h: i32, feedback: Feedback, current: impl Fn() -> bool) {
+    static CLASSES: [OnceLock<u16>; 2] = [OnceLock::new(), OnceLock::new()];
     let instance = GetModuleHandleW(null());
-    let atom = *CLASS.get_or_init(|| {
-        let name: Vec<_> = "ReCastCorrectionTint\0".encode_utf16().collect();
+    let atom = *CLASSES[feedback.undo as usize].get_or_init(|| {
+        let name: Vec<_> = format!("ReCastCorrectionTint{}\0", feedback.undo)
+            .encode_utf16()
+            .collect();
         let mut class: WNDCLASSW = std::mem::zeroed();
         class.lpfnWndProc = Some(DefWindowProcW);
         class.hInstance = instance;
         class.lpszClassName = name.as_ptr();
-        class.hbrBackground = CreateSolidBrush(0x00a4c645);
+        class.hbrBackground = CreateSolidBrush(if feedback.undo {
+            0x0026adff
+        } else {
+            0x00a4c645
+        });
         if class.hbrBackground.is_null() {
             return 0;
         }
@@ -112,14 +120,53 @@ unsafe fn animate(x: i32, y: i32, w: i32, h: i32, current: impl Fn() -> bool) {
     }
     if SetLayeredWindowAttributes(window, 0, 0, LWA_ALPHA) != 0 {
         ShowWindow(window, SW_SHOWNOACTIVATE);
+        let badge = feedback.badge().map_or(null_mut(), |label| {
+            let class: Vec<_> = "STATIC\0".encode_utf16().collect();
+            let title: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
+            let left = if label == "HE" {
+                x
+            } else {
+                x.saturating_add(w - 30)
+            };
+            let badge = CreateWindowExW(
+                WS_EX_LAYERED
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_TOPMOST,
+                class.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP | SS_CENTER | SS_CENTERIMAGE,
+                left,
+                y.saturating_add(h + 3),
+                30,
+                20,
+                null_mut(),
+                null_mut(),
+                instance,
+                null_mut(),
+            );
+            if !badge.is_null() {
+                SetLayeredWindowAttributes(badge, 0, 0, LWA_ALPHA);
+                ShowWindow(badge, SW_SHOWNOACTIVATE);
+            }
+            badge
+        });
         let start = Instant::now();
         let mut msg: MSG = std::mem::zeroed();
         while current() && start.elapsed().as_millis() < 650 {
-            while PeekMessageW(&mut msg, window, 0, 0, PM_REMOVE) != 0 {
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
                 DispatchMessageW(&msg);
             }
-            SetLayeredWindowAttributes(window, 0, opacity(start.elapsed().as_millis()), LWA_ALPHA);
+            let ms = start.elapsed().as_millis();
+            SetLayeredWindowAttributes(window, 0, opacity(ms), LWA_ALPHA);
+            if !badge.is_null() {
+                SetLayeredWindowAttributes(badge, 0, opacity(ms * 650 / 600) * 4, LWA_ALPHA);
+            }
             std::thread::sleep(Duration::from_millis(16));
+        }
+        if !badge.is_null() {
+            DestroyWindow(badge);
         }
     }
     DestroyWindow(window);

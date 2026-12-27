@@ -232,6 +232,12 @@ class TintTests(unittest.TestCase):
                     layer.set_margin.assert_any_call(window, layer.Edge.LEFT, 100)
                 else:
                     window.move.assert_called_once_with(-700, 20)
+                undo = show(-700, 20, 60, 18, undo=True)
+                undo.get_style_context().add_class.assert_called_with('undo')
+                badge = show(-700, 41, 30, 18, badge='HE')
+                repo.Gtk.Label.assert_called_once_with(label='HE')
+                badge.get_style_context().add_class.assert_called_with('badge')
+                badge.get_window().set_pass_through.assert_called_with(True)
 
     def test_tint_rejects_missing_or_field_sized_bounds(self):
         from linux_desktop import tint_rect, tint_opacity

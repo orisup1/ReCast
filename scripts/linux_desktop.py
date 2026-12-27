@@ -273,9 +273,11 @@ def gtk_tint(gi, wayland):
     if visual is None or not screen.is_composited():
         return None
     css = Gtk.CssProvider()
-    css.load_from_data(b'window {background: #45c6a4; border-radius: 4px; border: none; box-shadow: none;}')
+    css.load_from_data(b'window {background: #45c6a4; border-radius: 4px; border: none; box-shadow: none;}'
+                       b'window.undo {background: #ffad26;} window.badge {background: #303238;}'
+                       b'window.badge label {color: white; font: bold 11px sans-serif;}')
 
-    def show(x, y, width, height):
+    def show(x, y, width, height, undo=False, badge=None):
         monitor = display.get_monitor_at_point(x, y)
         if not monitor:
             return None
@@ -291,6 +293,14 @@ def gtk_tint(gi, wayland):
         window.set_resizable(False)
         window.set_default_size(width, height)
         window.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        if badge:
+            window.get_style_context().add_class('badge')
+            label = Gtk.Label(label=badge)
+            label.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            window.add(label)
+            label.show()
+        elif undo:
+            window.get_style_context().add_class('undo')
         if wayland:
             layer.init_for_window(window)
             layer.set_monitor(window, monitor)
@@ -309,7 +319,8 @@ def gtk_tint(gi, wayland):
 
         def tick(widget, _clock):
             elapsed = time.monotonic() - started
-            widget.set_opacity(tint_opacity(elapsed))
+            alpha = tint_opacity(elapsed * 650 / 600) * 3.7 if badge else tint_opacity(elapsed)
+            widget.set_opacity(alpha)
             return elapsed < .650
 
         window.add_tick_callback(tick)
@@ -332,7 +343,7 @@ def main():
 
     wayland = os.environ.get('XDG_SESSION_TYPE') == 'wayland'
     shell = wayland and 'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '').upper()
-    overlay = None
+    overlays = []
     last_edit = None
     renderer = None
     if not shell:
@@ -342,11 +353,10 @@ def main():
             pass  # Optional presentation must never disable editing.
 
     def dismiss():
-        nonlocal overlay, last_edit
+        nonlocal last_edit
         last_edit = None
-        if overlay is not None:
-            overlay.destroy()
-            overlay = None
+        while overlays:
+            overlays.pop().destroy()
 
     def changed(event, *_args):
         nonlocal focus, revision
@@ -460,8 +470,7 @@ def main():
                 return self.reader.set_selection(0, start, end)
             return self.reader.add_selection(start, end)
 
-    def paint(edit, start, length):
-        nonlocal overlay
+    def paint(edit, start, length, undo, badge):
         try:
             if edit is not last_edit or time.monotonic() > edit.expires:
                 return False
@@ -472,11 +481,21 @@ def main():
             rect = tint_rect(bounds, length)
             if rect and edit is last_edit and time.monotonic() <= edit.expires:
                 if shell:
-                    gnome('Tint', GLib.Variant('(iiii)', rect))
+                    if undo or badge:
+                        gnome('Feedback', GLib.Variant('(iiiibs)', (*rect, undo, badge or '')))
+                    else:
+                        gnome('Tint', GLib.Variant('(iiii)', rect))
                 elif renderer:
-                    overlay = renderer(*rect)
+                    overlay = renderer(*rect, undo=undo)
                     if overlay is not None:
+                        overlays.append(overlay)
                         GLib.timeout_add(650, lambda: dismiss() if edit is last_edit else False)
+                        if badge:
+                            x, y, width, height = rect
+                            left = x if badge == 'HE' else x + width - 30
+                            label = renderer(left, y + height + 3, 30, 18, badge=badge)
+                            if label is not None:
+                                overlays.append(label)
         except Exception:
             pass  # Missing geometry or display support only suppresses the tint.
         return False
@@ -494,7 +513,9 @@ def main():
             start, length = request['start'], request['length']
             if (edit and (renderer or shell) and request['focus'] == f'a11y:{session}:{revision}'
                     and edit.start <= start < start + length <= edit.end):
-                GLib.idle_add(paint, edit, start, length)
+                badge = request.get('badge')
+                GLib.idle_add(paint, edit, start, length, request.get('undo') is True,
+                              badge if badge in ('EN', 'HE') else None)
             return True
         if action in ('replace_suffix', 'replace'):
             dismiss()

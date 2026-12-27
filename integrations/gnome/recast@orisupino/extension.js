@@ -13,6 +13,12 @@ const XML = `<node><interface name="org.recast.Gnome">
 <arg type="i" direction="in"/><arg type="i" direction="in"/>
 <arg type="s" direction="out"/>
 </method>
+<method name="Feedback">
+<arg type="i" direction="in"/><arg type="i" direction="in"/>
+<arg type="i" direction="in"/><arg type="i" direction="in"/>
+<arg type="b" direction="in"/><arg type="s" direction="in"/>
+<arg type="s" direction="out"/>
+</method>
 </interface></node>`;
 
 export default class ReCast extends Extension {
@@ -30,22 +36,36 @@ export default class ReCast extends Extension {
         this._object = null;
     }
     _clearTint() {
+        this._badge?.destroy();
+        this._badge = null;
         this._tint?.destroy();
         this._tint = null;
     }
     Tint(x, y, width, height) {
+        return this.Feedback(x, y, width, height, false, '');
+    }
+    Feedback(x, y, width, height, undo, badge) {
+        if (!['', 'HE', 'EN'].includes(badge)) return 'false';
         if (Main.sessionMode.isLocked || Main.sessionMode.isGreeter) return 'false';
-        // Only a fixed, noninteractive color inside the focused window. The
-        // helper sends screen geometry alone, never the corrected text.
+        // Fixed labels and colors only. No corrected text crosses D-Bus.
         const frame = global.display.focus_window?.get_frame_rect();
         if (!frame || width < 2 || width > 2404 || height < 2 || height > 200
             || x < frame.x || y < frame.y || x + width > frame.x + frame.width
             || y + height > frame.y + frame.height) return 'false';
         this._clearTint();
         const tint = new St.Widget({x, y, width, height, reactive: false, opacity: 0,
-            style: 'background-color: #45c6a4; border-radius: 4px;'});
+            style: `background-color: ${undo ? '#ffad26' : '#45c6a4'}; border-radius: 4px;`});
         this._tint = tint;
         Main.uiGroup.add_child(tint);
+        if (badge && frame.width >= 30 && y + height + 21 <= frame.y + frame.height) {
+            const left = badge === 'HE' ? x : x + width - 30;
+            const label = new St.Label({text: badge, reactive: false, opacity: 225,
+                x: Math.max(frame.x, Math.min(left, frame.x + frame.width - 30)), y: y + height + 3,
+                style: 'background-color: #303238; color: white; font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 4px;'});
+            this._badge = label;
+            Main.uiGroup.add_child(label);
+            label.ease({opacity: 0, delay: 240, duration: 360, mode: Clutter.AnimationMode.LINEAR});
+        }
         tint.ease({opacity: 61, duration: 78, mode: Clutter.AnimationMode.LINEAR,
             onComplete: () => {
                 if (this._tint !== tint) return;

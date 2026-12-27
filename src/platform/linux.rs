@@ -343,7 +343,7 @@ impl Platform for Linux {
     fn injecting_flag(_: &Self::Injector) -> Option<&std::sync::atomic::AtomicBool> {
         None
     }
-    fn show_correction(focus: Self::Focus, start: isize, text: &str) {
+    fn show_correction(focus: Self::Focus, start: isize, text: &str, feedback: engine::Feedback) {
         let (Some(control), Some((prefix, word))) = (focus.control, super::correction_word(text))
         else {
             return;
@@ -352,7 +352,7 @@ impl Platform for Linux {
         crate::layout::desktop::request(serde_json::json!({
             "action": "tint", "focus": control,
             "start": start + prefix.chars().count() as isize,
-            "length": word.chars().count(),
+            "length": word.chars().count(), "undo": feedback.undo, "badge": feedback.badge(),
         }));
     }
     fn focus() -> Option<Self::Focus> {

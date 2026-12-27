@@ -90,6 +90,7 @@ pub(super) enum Commit {
         deferred_layout: Option<Language>,
     },
     Undo {
+        restored: Option<String>,
         suppress: Option<String>,
         layout: Option<Language>,
         rule: Option<&'static str>,
@@ -650,14 +651,18 @@ impl<P: Platform> Engine<P> {
             return;
         }
         let layout_stayed = target_layout.is_none() || previous_layout == target_layout;
-        if !self.confirm_replacement_layout(commit.as_ref(), generation)
-            || !plan.preserves_buffered_layout(&self.buffered(), previous_layout, target_layout)
-        {
+        let Some(switched) = self
+            .confirm_replacement_layout(commit.as_ref(), generation)
+            .ok()
+            .filter(|_| {
+                plan.preserves_buffered_layout(&self.buffered(), previous_layout, target_layout)
+            })
+        else {
             self.restore_unedited_layout(generation, previous_layout, target_layout);
             report(AutomaticCheck::Refused);
             self.abort_before_injection(generation, retry, layout_stayed, gate);
             return;
-        }
+        };
         let phrase_boundary = plan.terminator.is_some_and(P::is_line_break);
         let verified_layout_undo = plan.verify.is_some()
             && matches!(
@@ -760,7 +765,15 @@ impl<P: Platform> Engine<P> {
                     FixKind::Layout | FixKind::LayoutSpelling | FixKind::Spelling
                 ) {
                     if let (Some(focus), Some(start)) = (target, start) {
-                        P::show_correction(focus, start, &to);
+                        P::show_correction(
+                            focus,
+                            start,
+                            &to,
+                            super::Feedback {
+                                undo: false,
+                                switched,
+                            },
+                        );
                     }
                 }
                 if practice {
@@ -804,11 +817,23 @@ impl<P: Platform> Engine<P> {
                 }
             }
             Some(Commit::Undo {
+                restored,
                 suppress,
                 rule,
                 learning_pair,
                 ..
             }) => {
+                if let (Some(focus), Some(start), Some(text)) = (target, start, restored) {
+                    P::show_correction(
+                        focus,
+                        start,
+                        &text,
+                        super::Feedback {
+                            undo: true,
+                            switched,
+                        },
+                    );
+                }
                 if !practice && mode == crate::config::AppMode::Full {
                     if let Some((from, to)) = learning_pair {
                         crate::personal::reject_confusion(&from, &to);

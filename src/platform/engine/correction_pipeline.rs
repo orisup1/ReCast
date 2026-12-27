@@ -105,7 +105,8 @@ impl<P: Platform> AppState<P> {
             );
         let binding = std::mem::replace(&mut self.expects_identifier, keyword);
         self.last_identifier = english && binding;
-        if keyword || self.last_identifier {
+        // Shift+Space keeps just this word, even during buffered replay.
+        if check.shift || keyword || self.last_identifier {
             self.retype = None;
             self.history.clear();
             self.phrase.clear();
@@ -1380,6 +1381,7 @@ impl<P: Platform> Engine<P> {
         let was = reading::<P>(&typed, original_lang);
         let commit = if back_to_typed {
             Some(Commit::Undo {
+                restored: None,
                 suppress: None,
                 layout: (active_lang != target_lang).then_some(target_lang),
                 rule: None,
@@ -1704,6 +1706,7 @@ impl<P: Platform> Engine<P> {
             // Undoing an undo would be a redo, which is a different gesture.
             None,
             Some(Commit::Undo {
+                restored: Some(reading::<P>(&fix.restore, fix.restore_layout)),
                 suppress: fix.suppress,
                 layout: fix.layout,
                 rule: fix.rule,

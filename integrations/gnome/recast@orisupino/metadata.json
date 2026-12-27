@@ -3,5 +3,5 @@
   "name": "ReCast keyboard layout access",
   "description": "Expose live input-source queries, switching, and correction feedback to the local ReCast desktop helper.",
   "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
-  "version": 2
+  "version": 3
 }

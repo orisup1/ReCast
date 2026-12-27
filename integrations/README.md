@@ -30,7 +30,8 @@ AT-SPI edit. Missing bounds or overlay support leave correction and undo intact.
 - On X11, use a compositing window manager and GTK 3 introspection data
   (`gir1.2-gtk-3.0` on Debian/Ubuntu).
 - On GNOME Wayland, update the [ReCast Shell extension](#replacement-delivery)
-  to version 2 or later. It receives only the rectangle, with no word text.
+  to version 3 or later for amber undo and language badges. It receives only
+  geometry, undo status and the EN/HE label. Word text stays out of D-Bus messages to the extension.
 - On other Wayland desktops, the compositor must support layer shell. Install
   GTK 3 and GtkLayerShell introspection data (`gir1.2-gtklayershell-0.1` on
   Debian/Ubuntu).

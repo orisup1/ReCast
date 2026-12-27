@@ -11,7 +11,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-static FEEDBACK: Mutex<Option<(isize, String)>> = Mutex::new(None);
+static FEEDBACK: Mutex<Option<(isize, String, Feedback)>> = Mutex::new(None);
 static SELECTION: Mutex<Option<Selection>> = Mutex::new(None);
 static FOCUS: AtomicUsize = AtomicUsize::new(1);
 static SIMULATED_LAYOUT: AtomicUsize = AtomicUsize::new(0);
@@ -293,8 +293,8 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn injection_started(_: &Screen) -> bool {
         EDIT_STARTED.load(Ordering::SeqCst)
     }
-    fn show_correction(_: usize, start: isize, text: &str) {
-        *FEEDBACK.lock().unwrap() = Some((start, text.to_owned()));
+    fn show_correction(_: usize, start: isize, text: &str, feedback: Feedback) {
+        *FEEDBACK.lock().unwrap() = Some((start, text.to_owned(), feedback));
     }
     fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<char>> {
         INJECT_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -3043,9 +3043,24 @@ fn revised_words_do_not_establish_a_language_run() {
             "undo" => {
                 s.pending();
                 s.finish();
+                assert_eq!(
+                    FEEDBACK.lock().unwrap().take().unwrap().2.badge(),
+                    Some("HE")
+                );
                 s.undo();
                 s.pending();
                 s.finish();
+                assert_eq!(
+                    FEEDBACK.lock().unwrap().take(),
+                    Some((
+                        0,
+                        "akuo".into(),
+                        Feedback {
+                            undo: true,
+                            switched: Some(Language::English)
+                        }
+                    ))
+                );
                 assert_eq!(s.text(), "akuo ");
                 SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
                 s.type_text("guko ");
@@ -4710,6 +4725,20 @@ fn completions_and_learning_require_retained_choices() {
 }
 
 #[test]
+fn shifted_space_skips_only_its_own_replayed_word() {
+    let mut state = AppState::<Simulated>::new();
+    let keys: Vec<_> = "recieve keyboad "
+        .chars()
+        .enumerate()
+        .map(|(i, key)| Typed { key, shift: i == 7 })
+        .collect();
+    state.recheck_replayed_words(&keys[..8], true, None, Some(Language::English));
+    assert!(state.word_checks.is_empty());
+    state.recheck_replayed_words(&keys, true, None, Some(Language::English));
+    assert_eq!(state.word_checks.len(), 1);
+}
+
+#[test]
 fn continued_typing_during_automatic_search_keeps_the_correction() {
     const CHILD: &str = "RECAST_CONTINUED_SEARCH_TEST";
     if std::env::var_os(CHILD).is_none() {
@@ -4728,6 +4757,20 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
             String::from_utf8_lossy(&output.stderr)
         );
         return;
+    }
+    for shift in [Simulated::SHIFT_LEFT, Simulated::SHIFT_RIGHT] {
+        let s = Session::new();
+        s.type_text("recieve");
+        s.engine.key_press(shift);
+        s.type_text(" ");
+        s.engine.key_release(shift);
+        s.checks_ready();
+        assert!(!s.engine.lock().is_replacing);
+        assert_eq!(s.text(), "recieve ");
+        s.type_text("recieve ");
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), "recieve receive ");
     }
     for (layout, typo, corrected) in [
         (0, "recieve", "receive"),
@@ -4793,7 +4836,14 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                 assert_eq!(s.text(), format!("{corrected} {suffix}"), "{phase}");
                 assert_eq!(
                     FEEDBACK.lock().unwrap().take(),
-                    Some((0, corrected.to_owned()))
+                    Some((
+                        0,
+                        corrected.to_owned(),
+                        Feedback {
+                            undo: false,
+                            switched: None
+                        }
+                    ))
                 );
                 assert_eq!(
                     reading::<Simulated>(
@@ -4812,7 +4862,11 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                         FEEDBACK.lock().unwrap().take(),
                         Some((
                             corrected.encode_utf16().count() as isize + 1,
-                            "keyboard".into()
+                            "keyboard".into(),
+                            Feedback {
+                                undo: false,
+                                switched: None
+                            }
                         ))
                     );
                 } else {
@@ -4820,7 +4874,17 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                     s.pending();
                     s.finish();
                     assert_eq!(s.text(), format!("{typo} {suffix}"));
-                    assert!(FEEDBACK.lock().unwrap().is_none());
+                    assert_eq!(
+                        FEEDBACK.lock().unwrap().take(),
+                        Some((
+                            0,
+                            typo.into(),
+                            Feedback {
+                                undo: true,
+                                switched: None
+                            }
+                        ))
+                    );
                     crate::complete::unlist(typo);
                 }
             }

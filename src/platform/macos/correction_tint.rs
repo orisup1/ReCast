@@ -1,6 +1,7 @@
 //! Click-through feedback over a verified edit. AX coordinates are in screen
 //! points from the primary display's top left, AppKit uses its bottom left.
 use super::{bounds_for_range, secure_input_active, Focus, Mac, Platform};
+use crate::platform::engine::Feedback;
 use cocoa::base::{id, nil};
 use cocoa::foundation::NSAutoreleasePool;
 use cocoa::foundation::{NSArray, NSPoint, NSRect, NSSize, NSString};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 const DURATION: Duration = Duration::from_millis(650);
 static EPOCH: AtomicU64 = AtomicU64::new(0);
-thread_local! { static PANEL: Cell<id> = const { Cell::new(nil) }; }
+thread_local! { static PANELS: Cell<[id; 2]> = const { Cell::new([nil; 2]) }; }
 
 fn word_range(start: isize, text: &str) -> Option<CFRange> {
     let (prefix, word) = crate::platform::correction_word(text)?;
@@ -30,7 +31,7 @@ pub(super) fn begin_edit() {
     Queue::main().exec_async(close);
 }
 
-pub(super) fn show(focus: Focus, start: isize, text: &str) {
+pub(super) fn show(focus: Focus, start: isize, text: &str, feedback: Feedback) {
     let Some(range) = word_range(start, text) else {
         return;
     };
@@ -58,7 +59,7 @@ pub(super) fn show(focus: Focus, start: isize, text: &str) {
             {
                 return;
             }
-            present(rect, spotlight);
+            present(rect, spotlight, feedback);
             Queue::main().exec_after(DURATION, move || {
                 if current() {
                     close();
@@ -82,16 +83,17 @@ pub(super) fn hide() {
 }
 
 fn close() {
-    PANEL.with(|slot| unsafe {
-        let panel = slot.replace(nil);
-        if panel != nil {
-            let _: () = msg_send![panel, close];
-            let _: () = msg_send![panel, release];
+    PANELS.with(|slot| unsafe {
+        for panel in slot.replace([nil; 2]) {
+            if panel != nil {
+                let _: () = msg_send![panel, close];
+                let _: () = msg_send![panel, release];
+            }
         }
     });
 }
 
-unsafe fn present(rect: NSRect, spotlight: bool) {
+unsafe fn present(rect: NSRect, spotlight: bool, feedback: Feedback) {
     let screens: id = msg_send![class!(NSScreen), screens];
     let first: id = msg_send![screens, firstObject];
     if first == nil {
@@ -105,14 +107,36 @@ unsafe fn present(rect: NSRect, spotlight: bool) {
         ),
         NSSize::new(rect.size.width + 4., rect.size.height),
     );
+    let tint = panel_for(frame, spotlight, feedback.undo, None);
+    let badge = feedback.badge().map_or(nil, |label| {
+        let x = if label == "HE" {
+            frame.origin.x
+        } else {
+            frame.origin.x + frame.size.width - 28.
+        };
+        let y = if frame.origin.y >= 24. {
+            frame.origin.y - 21.
+        } else {
+            frame.origin.y + frame.size.height + 3.
+        };
+        panel_for(
+            NSRect::new(NSPoint::new(x, y), NSSize::new(28., 18.)),
+            spotlight,
+            false,
+            Some(label),
+        )
+    });
+    PANELS.with(|slot| slot.set([tint, badge]));
+}
+
+unsafe fn panel_for(frame: NSRect, spotlight: bool, undo: bool, badge: Option<&str>) -> id {
     // Borderless NSWindowStyleMaskNonactivatingPanel, like the candidate strip.
     let panel: id = msg_send![class!(NSPanel), alloc];
     let panel: id =
         msg_send![panel, initWithContentRect: frame styleMask: 128u64 backing: 2u64 defer: false];
     if panel == nil {
-        return;
+        return nil;
     }
-    PANEL.with(|slot| slot.set(panel));
     let _: () = msg_send![panel, setReleasedWhenClosed: false];
     let _: () = msg_send![panel, setIgnoresMouseEvents: true];
     let _: () = msg_send![panel, setHasShadow: false];
@@ -132,7 +156,23 @@ unsafe fn present(rect: NSRect, spotlight: bool) {
     let view: id = msg_send![panel, contentView];
     let _: () = msg_send![view, setWantsLayer: true];
     let layer: id = msg_send![view, layer];
-    let color: id = msg_send![class!(NSColor), colorWithSRGBRed: 0.27f64 green: 0.776f64 blue: 0.643f64 alpha: 0.24f64];
+    let color: id = if let Some(label) = badge {
+        let string = NSString::alloc(nil).init_str(label).autorelease();
+        let field: id = msg_send![class!(NSTextField), labelWithString: string];
+        let font: id = msg_send![class!(NSFont), boldSystemFontOfSize: 11.0f64];
+        let white: id = msg_send![class!(NSColor), whiteColor];
+        let _: () = msg_send![field, setFont: font];
+        let _: () = msg_send![field, setTextColor: white];
+        let _: () = msg_send![field, setAlignment: 1i64];
+        let _: () =
+            msg_send![field, setFrame: NSRect::new(NSPoint::new(0.,1.), NSSize::new(28.,16.))];
+        let _: () = msg_send![view, addSubview: field];
+        msg_send![class!(NSColor), colorWithWhite: 0.18f64 alpha: 0.88f64]
+    } else if undo {
+        msg_send![class!(NSColor), colorWithSRGBRed: 1.0f64 green: 0.68f64 blue: 0.15f64 alpha: 0.26f64]
+    } else {
+        msg_send![class!(NSColor), colorWithSRGBRed: 0.27f64 green: 0.776f64 blue: 0.643f64 alpha: 0.24f64]
+    };
     let background: id = msg_send![color, CGColor];
     let _: () = msg_send![layer, setBackgroundColor: background];
     let _: () = msg_send![layer, setCornerRadius: 4.0f64];
@@ -147,9 +187,15 @@ unsafe fn present(rect: NSRect, spotlight: bool) {
     };
     let _: () = msg_send![fade, setValues: numbers([0., 1., 1., 0.])];
     let _: () = msg_send![fade, setKeyTimes: numbers([0., 0.12, 0.44, 1.])];
-    let _: () = msg_send![fade, setDuration: DURATION.as_secs_f64()];
+    let seconds = if badge.is_some() {
+        0.6
+    } else {
+        DURATION.as_secs_f64()
+    };
+    let _: () = msg_send![fade, setDuration: seconds];
     let _: () = msg_send![layer, addAnimation: fade forKey: opacity];
     let _: () = msg_send![panel, orderFrontRegardless];
+    panel
 }
 
 #[cfg(test)]

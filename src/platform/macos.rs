@@ -24,8 +24,8 @@ impl Platform for Mac {
     fn show_preview(engine: Arc<Engine<Self>>, generation: u64, choices: engine::Preview) {
         candidate_strip::show(engine, generation, choices);
     }
-    fn show_correction(focus: Focus, start: isize, text: &str) {
-        correction_tint::show(focus, start, text);
+    fn show_correction(focus: Focus, start: isize, text: &str, feedback: engine::Feedback) {
+        correction_tint::show(focus, start, text, feedback);
     }
     fn hide_preview() {
         candidate_strip::hide();
@@ -930,6 +930,7 @@ unsafe extern "C" fn tap_callback(
 
 fn preview_acceptance_key(key: Key, flags: u64) -> bool {
     key != Key::Return
+        && !(key == Key::Space && flags & FLAG_SHIFT != 0)
         && flags & SHORTCUT_FLAGS == 0
         && (Mac::is_terminator(key)
             || Mac::english_char_plain(key).is_some()
@@ -2207,7 +2208,7 @@ mod setup_tests {
     fn preview_acceptance_defers_space_and_letters_but_never_enter_or_shortcuts() {
         for key in [Key::Space, Key::KeyA, Key::Dot] {
             assert!(preview_acceptance_key(key, 0));
-            assert!(preview_acceptance_key(key, 0x0002_0000));
+            assert_eq!(preview_acceptance_key(key, FLAG_SHIFT), key != Key::Space);
             for flags in [0x0004_0000, 0x0008_0000, 0x0010_0000, 0x0080_0000] {
                 assert!(!preview_acceptance_key(key, flags));
             }

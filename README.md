@@ -15,7 +15,9 @@ clipboard is never touched.
 ReCast checks words when you finish them with Space, preserving trailing punctuation.
 
 After a verified spelling or layout fix, a soft mint tint fades over the corrected
-word in 650 ms. It lets clicks pass through and leaves document formatting
+word in 650 ms. Undo briefly highlights the restored word in amber. When a fix
+or undo switches the keyboard layout, a small **EN** or **HE** badge appears
+for 600 ms. Both indicators let clicks pass through and leave document formatting
 untouched. This works in macOS accessibility editors, Windows Edit/RichEdit
 controls with UI Automation, and [Linux AT-SPI editors](integrations/README.md#correction-feedback).
 ReCast skips the tint for keyboard-only replay or missing word bounds.
@@ -269,6 +271,7 @@ layout conversion can still use the latest fully tracked finished word.
 
 | Action | Gesture or control |
 | --- | --- |
+| Keep the current word once | Hold either **Shift** and press **Space**. Skips automatic correction and expansion for this occurrence only. On macOS this also dismisses a pending preview. |
 | Request spelling alternatives | Tap **Left Shift** before or after Space; on macOS, preview choices in a quiet caret strip, repeat to advance, type or Space to accept. Windows/Linux cycle replacements directly. |
 | Complete an English or Hebrew word | Tap your completion key (**Right Shift** by default) before or after Space. On macOS, preview choices; repeat to advance, type or Space to accept. Windows/Linux cycle replacements directly. |
 | Reconsider an unchanged word | Tap **Ctrl twice** immediately, before or after its Space |

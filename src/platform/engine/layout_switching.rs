@@ -74,7 +74,7 @@ impl<P: Platform> Engine<P> {
         &self,
         commit: Option<&Commit>,
         generation: u64,
-    ) -> bool {
+    ) -> Result<Option<crate::types::Language>, ()> {
         // Layout confirmation can block. Keep it off the capture callback and
         // outside the state lock so releases and cancellation remain responsive.
         let switch = match commit {
@@ -87,11 +87,15 @@ impl<P: Platform> Engine<P> {
             }) => Some((*lang, true)),
             _ => None,
         };
+        let mut switched = None;
         if let Some((lang, required)) = switch {
             if !self.replacement_valid(generation) {
-                return false;
+                return Err(());
             }
             let outcome = P::switch_layout_to(lang);
+            if matches!(outcome, crate::layout::LayoutSwitch::Switched) {
+                switched = Some(lang);
+            }
             if outcome.ready() {
                 let mut st = self.lock();
                 if st.generation == generation {
@@ -101,9 +105,9 @@ impl<P: Platform> Engine<P> {
                 }
             }
             if (required && !outcome.ready()) || !self.replacement_valid(generation) {
-                return false;
+                return Err(());
             }
         }
-        true
+        Ok(switched)
     }
 }
