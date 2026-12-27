@@ -226,8 +226,8 @@ pub(crate) struct Ranking<'a> {
     pub all: bool,
 }
 
-/// Frequency and retained personal evidence estimate likelihood. Each prefix edit
-/// receives a tenfold penalty. Letters saved give a small, bounded benefit after
+/// Frequency and retained personal evidence estimate likelihood. Edited prefixes
+/// limit the influence of very common words. Letters saved give a bounded benefit after
 /// accounting for cycle taps. Even one-letter completions retain their frequency
 /// weight, so long suffixes cannot overwhelm common short words.
 struct Candidate {
@@ -436,32 +436,6 @@ fn completions_from(
             }
         })
     };
-    // Exact and edited matches compete in the same pool. A typo needs much
-    // stronger frequency evidence to beat an equally useful exact match.
-    // Editing a three-letter prefix is too ambiguous to compete with an exact
-    // offer. Keep short-prefix recovery only when there is no exact candidate.
-    let exact = if len < 4 {
-        let mut exact = false;
-        freq.for_each_with_prefix(prefix, |word, rank| {
-            exact |= rank <= max_rank && candidate_len(word).is_some() && dict.contains(word);
-        });
-        exact |= saved.iter().any(|word| {
-            word.starts_with(prefix) && candidate_len(word).is_some() && valid_saved(word)
-        });
-        if english {
-            technical_words().for_each_with_prefix(prefix, |word| {
-                exact |= candidate_len(word).is_some() && dict.contains(word);
-            });
-        }
-        exact
-    } else {
-        false
-    };
-    let prefixes = if len < 3 || exact || len > MAX_EDITED_PREFIX_LEN {
-        HashSet::from([prefix.to_owned()])
-    } else {
-        edited_prefixes(prefix, english)
-    };
     let mut consider = |word: &str, rank: u32, explicit: bool, fallback: bool, penalty: f64| {
         let Some(word_len) = candidate_len(word) else {
             return;
@@ -471,17 +445,25 @@ fn completions_from(
         {
             return;
         }
-        let penalty = if word.starts_with(prefix) {
-            1.0
+        let personal = f64::from(crate::personal::personal_boost(word));
+        let context = ranking.context.map_or(1.0, |ctx| ctx.offer_boost(word));
+        let weight = if word.starts_with(prefix) {
+            // Give repeated local use and strong phrase evidence a vote even
+            // when the corpus rarely sees the word. Keep weak cues proportional.
+            let local = (personal - 1.0).max(0.0) / 250.0;
+            let phrase = (context - 1.0).clamp(0.0, 3.0) / 600.0;
+            personal * context / (f64::from(rank) + 1.0) + local + phrase
         } else {
-            penalty
+            // A single changed letter can open a whole unrelated prefix run.
+            // Smooth the head of the frequency distribution for edits only.
+            // A rank-100 typo can still beat a rank-10,000 exact match.
+            let opening = if word.chars().next() == prefix.chars().next() {
+                1.0
+            } else {
+                0.25
+            };
+            opening * penalty * personal * context / (f64::from(rank) + 650.0)
         };
-        let weight = penalty
-            * f64::from(crate::personal::personal_boost(word))
-            * ranking
-                .context
-                .map_or(1.0, |context| context.offer_boost(word))
-            / (f64::from(rank) + 1.0);
         candidates.insert(
             word.to_owned(),
             Candidate {
@@ -493,14 +475,74 @@ fn completions_from(
             },
         );
     };
+    let mut exact = false;
+    // Register exact personal and curated matches before the corpus walk
+    // deduplicates them. A rare corpus entry should never demote a saved word.
+    for word in saved {
+        if word.starts_with(prefix) && valid_saved(word) {
+            exact |= len == 3 && candidate_len(word).is_some();
+            consider(
+                word,
+                freq.rank(word).unwrap_or(1_000).min(1_000),
+                true,
+                false,
+                1.0,
+            );
+        }
+    }
+    // Common written and technical terms are underrepresented in dialogue.
+    // Keep these exact-only offers separate from automatic spelling and layout.
+    let curated_min = if english { 4 } else { 3 };
+    if len >= curated_min {
+        Dict::new(include_str!("completion_words.txt")).for_each_with_prefix(prefix, |word| {
+            let rank = freq.rank(word);
+            if rank.is_none_or(|rank| rank <= max_rank) {
+                exact |= len == 3 && candidate_len(word).is_some();
+                consider(word, rank.unwrap_or(8_000).min(8_000), true, false, 1.0);
+            }
+        });
+    }
+    // Exact and edited matches compete in the same pool. A typo needs much
+    // stronger frequency evidence to beat an equally useful exact match.
+    // Editing a three-letter prefix is too ambiguous to compete with an exact
+    // offer. Keep short-prefix recovery only when there is no exact candidate.
+    if len == 3 && !exact {
+        freq.for_each_with_prefix(prefix, |word, rank| {
+            exact |= rank <= max_rank && candidate_len(word).is_some() && dict.contains(word);
+        });
+        if english {
+            technical_words().for_each_with_prefix(prefix, |word| {
+                exact |= candidate_len(word).is_some() && dict.contains(word);
+            });
+        }
+    }
+    let prefixes = if len < 3 || exact || len > MAX_EDITED_PREFIX_LEN {
+        HashSet::from([prefix.to_owned()])
+    } else {
+        edited_prefixes(prefix, english)
+    };
     for matching in &prefixes {
         freq.for_each_with_prefix(matching, |word, rank| {
             consider(word, rank, false, false, 0.1);
         });
     }
-    for word in saved {
-        if valid_saved(word) && prefixes.iter().any(|p| word.starts_with(p)) {
-            consider(word, freq.rank(word).unwrap_or(1_000), true, false, 0.1);
+    // Single-edit runs have only three possible lengths. Look them up
+    // directly instead of scanning every variant for every personal word.
+    if prefixes.len() > 1 {
+        for word in saved {
+            if word.starts_with(prefix) || !valid_saved(word) {
+                continue;
+            }
+            if word
+                .char_indices()
+                .map(|(i, _)| i)
+                .chain(std::iter::once(word.len()))
+                .skip(len - 1)
+                .take(3)
+                .any(|end| prefixes.contains(&word[..end]))
+            {
+                consider(word, freq.rank(word).unwrap_or(1_000), true, false, 0.1);
+            }
         }
     }
     if english {
@@ -509,7 +551,13 @@ fn completions_from(
         for matching in &prefixes {
             technical_words().for_each_with_prefix(matching, |word| {
                 if dict.contains(word) {
-                    consider(word, freq.rank(word).unwrap_or(20_000), false, true, 0.1);
+                    consider(
+                        word,
+                        freq.rank(word).unwrap_or(20_000),
+                        false,
+                        !word.starts_with(prefix) || len < 4,
+                        0.1,
+                    );
                 }
             });
         }
@@ -2443,6 +2491,23 @@ mod tests {
     }
 
     #[test]
+    fn saved_words_keep_priority_without_hiding_typo_recovery() {
+        let d = dict(&["keyboard", "keybinding"]);
+        let f = freq(&[("keyboard", 2_000), ("keybinding", 45_000)]);
+        let saved = ["keybinding".to_owned(), "keyvintage".to_owned()];
+        let choices =
+            |prefix| completions_from(prefix, d, f, 2, 30_000, &saved, Ranking::default());
+        assert_eq!(choices("keyb")[0], "keybinding");
+        assert!(choices("keyv").iter().any(|word| word == "keyboard"));
+        for prefix in ["keyib", "keyxbi", "kybi", "keybinx"] {
+            assert!(
+                choices(prefix).iter().any(|word| word == "keybinding"),
+                "{prefix}"
+            );
+        }
+    }
+
+    #[test]
     fn strong_typo_matches_compete_with_weak_exact_matches() {
         let d = dict(&["keyvine", "keyboard"]);
         let f = freq(&[("keyvine", 10_000), ("keyboard", 100)]);
@@ -3262,6 +3327,69 @@ mod real_data {
             crate::config::DEFAULT_COMPLETE_MIN_LEN,
             crate::config::DEFAULT_COMPLETE_MAX_RANK,
         )
+    }
+
+    #[test]
+    fn useful_exact_matches_survive_common_near_misses() {
+        for (prefix, expected) in [
+            ("func", "function"),
+            ("repl", "replace"),
+            ("keyb", "keyboard"),
+            ("java", "javascript"),
+            ("dock", "docker"),
+            ("kube", "kubernetes"),
+            ("impl", "implementation"),
+            ("data", "database"),
+        ] {
+            assert_eq!(offers(prefix)[0], expected, "{prefix}");
+        }
+        assert!(offers("deve").iter().all(|word| word.starts_with("deve")));
+        for (prefix, expected) in [
+            ("מקל", "מקלדת"),
+            ("תזכ", "תזכורת"),
+            ("קיש", "קישור"),
+            ("הגדר", "הגדרות"),
+        ] {
+            let words = completions_with(
+                prefix,
+                crate::dictionary::he_dict(),
+                crate::dictionary::he_freq(),
+                2,
+                100_000,
+            );
+            assert!(
+                words.iter().any(|word| word == expected),
+                "{prefix}: {words:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn written_vocabulary_is_sorted_unique_and_reachable() {
+        let mut previous = "";
+        for word in include_str!("completion_words.txt").lines() {
+            assert!(word > previous, "{word}");
+            previous = word;
+            let len = if word.is_ascii() { 4 } else { 3 };
+            let prefix: String = word.chars().take(len).collect();
+            let words = completions_with(&prefix, Dict::of(&[]), Freq::EMPTY, 2, 100_000);
+            assert!(words.iter().any(|w| w == word), "{prefix}: {word}");
+        }
+    }
+
+    #[test]
+    fn phrases_can_outweigh_common_short_completions() {
+        for (previous, prefix, expected) in [
+            ("artificial", "in", "intelligence"),
+            ("machine", "lea", "learning"),
+            ("best", "reg", "regards"),
+            ("good", "mo", "morning"),
+        ] {
+            let mut context = PhraseContext::default();
+            context.observe(previous, false);
+            let words = completions_in_context(prefix, en_dict(), en_freq(), Some(&context));
+            assert_eq!(words[0], expected, "{previous} {prefix}");
+        }
     }
 
     #[test]
