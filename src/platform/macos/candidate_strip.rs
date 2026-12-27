@@ -154,7 +154,7 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: engine::P
                 let mut panel = slot.get();
                 if panel == nil {
                     panel = msg_send![class!(NSPanel), alloc];
-                    panel = msg_send![panel, initWithContentRect: NSRect::new(NSPoint::new(0.,0.), NSSize::new(400.,28.)) styleMask: 128u64 backing: 2u64 defer: false];
+                    panel = msg_send![panel, initWithContentRect: NSRect::new(NSPoint::new(0.,0.), NSSize::new(1.,STRIP_HEIGHT)) styleMask: 128u64 backing: 2u64 defer: false];
                     let _: () = msg_send![panel, setReleasedWhenClosed: false];
                     let _: () = msg_send![panel, setHidesOnDeactivate: true];
                     let _: () = msg_send![panel, setIgnoresMouseEvents: true];
@@ -179,7 +179,7 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: engine::P
     }
 }
 
-const STRIP_HEIGHT: f64 = 52.;
+const STRIP_HEIGHT: f64 = 30.;
 
 // Main thread only. The panel owns the content view, which owns these
 // subviews. Discard the page before replacing or releasing the view.
@@ -188,7 +188,7 @@ struct Page {
     available: f64,
     width: f64,
     highlight: id,
-    cells: Vec<(id, NSRect)>,
+    cells: Vec<NSRect>,
 }
 
 fn same_page(current: &engine::Preview, next: &engine::Preview) -> bool {
@@ -214,18 +214,12 @@ unsafe fn present_page(
         let page = slot.as_mut().unwrap();
         // During a cycle only the selection changes. Keep the material,
         // labels, window and their positions intact between taps.
-        let previous = page.cells[page.choices.selected].0;
-        let (label, frame) = page.cells[selected];
-        let normal: id = msg_send![class!(NSColor), labelColor];
-        let active: id = msg_send![class!(NSColor), alternateSelectedControlTextColor];
-        let _: () = msg_send![previous, setTextColor: normal];
-        let _: () = msg_send![label, setTextColor: active];
-        let _: () = msg_send![page.highlight, setFrame: frame];
+        let _: () = msg_send![page.highlight, setFrame: page.cells[selected]];
         let layer: id = msg_send![page.highlight, layer];
-        let color: id = msg_send![class!(NSColor), selectedContentBackgroundColor];
-        let background: *const c_void = msg_send![color, CGColor];
+        let accent: id = msg_send![class!(NSColor), controlAccentColor];
+        let tint: id = msg_send![accent, colorWithAlphaComponent: 0.20f64];
+        let background: *const c_void = msg_send![tint, CGColor];
         let _: () = msg_send![layer, setBackgroundColor: background];
-        page.choices.selected = selected;
         let width = page.width;
         let x = point
             .x
@@ -264,30 +258,11 @@ unsafe fn build_page(panel: id, choices: engine::Preview, available: f64) -> Pag
         let cell: id = msg_send![label, cell];
         let _: () = msg_send![cell, setLineBreakMode: 4u64];
         let size: NSSize = msg_send![label, fittingSize];
-        widths.push((size.width + 24.).clamp(56., 200.));
+        widths.push((size.width + 16.).clamp(36., 200.));
         labels.push(label);
     }
-    let page = if choices.pages > 1 {
-        format!("{} / {}     ", choices.page + 1, choices.pages)
-    } else {
-        String::new()
-    };
-    let hint =
-        format!("{page}Tap again to cycle   ·   Type or Space to accept   ·   Esc to dismiss");
-    let hint_string = NSString::alloc(nil).init_str(&hint);
-    let hint_label: id = msg_send![class!(NSTextField), labelWithString: hint_string];
-    let _: () = msg_send![hint_string, release];
-    let hint_font: id = msg_send![class!(NSFont), systemFontOfSize: 11.0f64];
-    let label_color: id = msg_send![class!(NSColor), labelColor];
-    let hint_color: id = msg_send![label_color, colorWithAlphaComponent: 0.82f64];
-    let _: () = msg_send![hint_label, setFont: hint_font];
-    let _: () = msg_send![hint_label, setTextColor: hint_color];
-    let hint_size: NSSize = msg_send![hint_label, fittingSize];
     let total: f64 = widths.iter().sum();
-    let width = (total + 16.)
-        .max(hint_size.width + 24.)
-        .ceil()
-        .min(available);
+    let width = (total + 6.).ceil().min(available);
     let height = STRIP_HEIGHT;
     let view: id = msg_send![class!(NSVisualEffectView), alloc];
     let view: id =
@@ -297,9 +272,9 @@ unsafe fn build_page(panel: id, choices: engine::Preview, available: f64) -> Pag
     let _: () = msg_send![view, setState: 1i64];
     let _: () = msg_send![view, setWantsLayer: true];
     let layer: id = msg_send![view, layer];
-    let _: () = msg_send![layer, setCornerRadius: 10.0f64];
+    let _: () = msg_send![layer, setCornerRadius: 8.0f64];
     let _: () = msg_send![layer, setMasksToBounds: true];
-    let scale = ((width - 16.) / total).min(1.);
+    let scale = ((width - 6.) / total).clamp(0., 1.);
     let mut left = (width - total * scale) / 2.;
     let highlight: id = msg_send![class!(NSView), new];
     let _: () = msg_send![highlight, setWantsLayer: true];
@@ -311,17 +286,14 @@ unsafe fn build_page(panel: id, choices: engine::Preview, available: f64) -> Pag
     for (label, cell_width) in labels.into_iter().zip(widths) {
         let cell_width = cell_width * scale;
         let frame = NSRect::new(
-            NSPoint::new(left, 22.),
-            NSSize::new((cell_width - 4.).max(0.), 25.),
+            NSPoint::new(left, 3.),
+            NSSize::new((cell_width - 2.).max(0.), STRIP_HEIGHT - 6.),
         );
-        cells.push((label, frame));
-        let _: () = msg_send![label, setFrame: NSRect::new(NSPoint::new(left + 8.,25.), NSSize::new((cell_width - 20.).max(0.),18.))];
+        cells.push(frame);
+        let _: () = msg_send![label, setFrame: NSRect::new(NSPoint::new(left + 5.,6.), NSSize::new((cell_width - 12.).max(0.),18.))];
         let _: () = msg_send![view, addSubview: label];
         left += cell_width;
     }
-    let _: () = msg_send![hint_label, setAlignment: 1i64];
-    let _: () = msg_send![hint_label, setFrame: NSRect::new(NSPoint::new(12.,5.), NSSize::new(width - 24.,14.))];
-    let _: () = msg_send![view, addSubview: hint_label];
     let _: () = msg_send![panel, setContentView: view];
     let _: () = msg_send![view, release];
     Page {
@@ -396,10 +368,10 @@ mod tests {
 
     #[test]
     fn strip_avoids_caret_at_screen_edges() {
-        assert_eq!(strip_y(300., 18., STRIP_HEIGHT, 0., 800.), 244.);
+        assert_eq!(strip_y(300., 18., STRIP_HEIGHT, 0., 800.), 266.);
         assert_eq!(strip_y(20., 18., STRIP_HEIGHT, 0., 800.), 42.);
         assert_eq!(strip_y(-780., 18., STRIP_HEIGHT, -800., 800.), -758.);
-        assert_eq!(strip_y(20., 18., STRIP_HEIGHT, 0., 50.), 0.);
+        assert_eq!(strip_y(20., 18., STRIP_HEIGHT, 0., 50.), 20.);
     }
 }
 
