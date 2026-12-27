@@ -107,3 +107,7 @@ eframe = { version = "0.28", default-features = false, features = ["default_font
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 xkbcommon-dl = "0.4.2" # validate generated compositor maps without a desktop
+
+[patch.crates-io]
+# Both Cocoa versions use block 0.1.6, whose extern static has an uninhabited type.
+block = { path = "vendor/block" }
