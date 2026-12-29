@@ -254,6 +254,16 @@ def children_before(parent, deadline, limit=None):
             yield child
 
 
+def preview_matches(target, start, expected, valid):
+    """Only disclose an original while the same suffix is still undoable."""
+    def unchanged():
+        return (valid() and not target.has_selection()
+                and target.caret() == start + len(expected))
+
+    return (start >= 0 and 0 < len(expected) <= MAX_TEXT
+            and range_matches(target, start, expected, unchanged))
+
+
 def tint_rect(rect, length):
     """AT-SPI can return an empty caret, the field, or invalid coordinates."""
     if (rect is None or not 2 <= rect.height <= 200
@@ -285,13 +295,16 @@ def gtk_tint(gi, wayland):
     css = Gtk.CssProvider()
     css.load_from_data(b'window {background: #45c6a4; border-radius: 4px; border: none; box-shadow: none;}'
                        b'window.undo {background: #ffad26;} window.badge {background: #303238;}'
-                       b'window.badge label {color: white; font: bold 11px sans-serif;}')
+                       b'window.badge label {color: white; font: bold 11px sans-serif;}'
+                       b'window.preview label {color: #ffd488;}')
 
-    def show(x, y, width, height, undo=False, badge=None):
+    def show(x, y, width, height, undo=False, badge=None, duration=.650, preview=False):
         monitor = display.get_monitor_at_point(x, y)
         if not monitor:
             return None
         frame = monitor.get_geometry()
+        if badge:
+            x = max(frame.x, min(x, frame.x + frame.width - width))
         if not (frame.x <= x and frame.y <= y and x + width <= frame.x + frame.width
                 and y + height <= frame.y + frame.height):
             return None
@@ -307,6 +320,9 @@ def gtk_tint(gi, wayland):
             window.get_style_context().add_class('badge')
             label = Gtk.Label(label=badge)
             label.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            if preview:
+                window.get_style_context().add_class('preview')
+                label.set_ellipsize(3)  # Pango.EllipsizeMode.END
             window.add(label)
             label.show()
         elif undo:
@@ -329,18 +345,43 @@ def gtk_tint(gi, wayland):
 
         def tick(widget, _clock):
             elapsed = time.monotonic() - started
-            alpha = tint_opacity(elapsed * 650 / 600) * 3.7 if badge else tint_opacity(elapsed)
-            widget.set_opacity(alpha)
-            return elapsed < .650
+            lifetime = min(duration, .600) if badge else duration
+            widget.set_opacity(tint_opacity(elapsed * .650 / lifetime) * (3.7 if badge else 1))
+            return elapsed < lifetime
 
+        window.tint_tick = None
         if Gtk.Settings.get_default().get_property('gtk-enable-animations'):
-            window.add_tick_callback(tick)
+            window.tint_tick = window.add_tick_callback(tick)
         else:
             # The edit's existing expiry timer also dismisses static feedback.
             window.set_opacity(.89 if badge else .24)
         window.show()
         return window
     return show
+
+
+def consume_requests(buffer, data, dispatch):
+    """Process coalesced notifications and RPCs without losing an incomplete line."""
+    buffer.extend(data)
+    while b'\n' in buffer:
+        end = buffer.index(b'\n') + 1
+        if end > MAX_REQUEST:
+            return False
+        line = buffer[:end]
+        del buffer[:end]
+        try:
+            request = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(request, dict):
+            return False
+        try:
+            answer = dispatch(request)
+        except Exception:
+            answer = None
+        if not request.get('notify'):
+            print(json.dumps({'sequence': request.get('sequence'), 'answer': answer}), flush=True)
+    return len(buffer) <= MAX_REQUEST
 
 
 def main():
@@ -372,8 +413,46 @@ def main():
         while overlays:
             overlays.pop().destroy()
 
+    def shell_feedback(method, argument=None):
+        # Display-only calls, including calls to an older extension, must
+        # never hold up a subsequent focus or replacement request.
+        try:
+            bus.call('org.recast.Gnome', '/org/recast/Gnome', 'org.recast.Gnome',
+                     method, argument, None, Gio.DBusCallFlags.NO_AUTO_START, 50, None, None)
+        except Exception:
+            pass
+
+    def fade():
+        nonlocal last_edit
+        if not last_edit:
+            return
+        last_edit = None
+        if shell:
+            shell_feedback('Fade')
+        if not overlays or overlays[0].tint_tick is None:
+            dismiss()
+            return
+        fading = [(window, window.get_opacity()) for window in overlays]
+        for window, _ in fading:
+            window.remove_tick_callback(window.tint_tick)
+        started = time.monotonic()
+
+        def step():
+            gain = max(0, 1 - (time.monotonic() - started) / .064)
+            for window, opacity in fading:
+                if window in overlays:
+                    if gain:
+                        window.set_opacity(opacity * gain)
+                    else:
+                        overlays.remove(window)
+                        window.destroy()
+            return bool(gain)
+
+        GLib.timeout_add(16, step)
+
     def changed(event, *_args):
         nonlocal focus, revision
+        fade()
         dismiss()
         revision += 1
         if event.detail1:
@@ -484,34 +563,76 @@ def main():
                 return self.reader.set_selection(0, start, end)
             return self.reader.add_selection(start, end)
 
-    def paint(edit, start, length, undo, badge):
+    def shell_preview(rect, original, duration):
+        # Keep the word out of D-Bus parameters and off disk. Only the Shell
+        # process receives the read end, never a separately claimed helper name.
+        data = original.encode('utf-8')
+        if not 0 < len(data) <= 256:
+            return
+        read, write = os.pipe()
+        with os.fdopen(read, 'rb') as reader:
+            with os.fdopen(write, 'wb') as writer:
+                writer.write(data)
+            fds = Gio.UnixFDList.new()
+            handle = fds.append(reader.fileno())
+        bus.call_with_unix_fd_list(
+            'org.gnome.Shell', '/org/recast/Gnome', 'org.recast.Gnome', 'UndoPreview',
+            GLib.Variant('(iiiihu)', (*rect, handle, int(duration * 1000))),
+            None, Gio.DBusCallFlags.NO_AUTO_START, 50, fds, None, None)
+
+    def paint(edit, ranges, undo, badge, preview, expires):
+        def valid():
+            return (edit is last_edit and time.monotonic() <= edit.expires
+                    and current() == edit.node and edit.node.get_role() != Atspi.Role.PASSWORD_TEXT)
+
         try:
-            if edit is not last_edit or time.monotonic() > edit.expires:
+            if not valid():
                 return False
-            node = current()
-            if node is None or node != edit.node or node.get_role() == Atspi.Role.PASSWORD_TEXT:
+            rects = []
+            reader = edit.node.get_text_iface()
+            for start, length in ranges:
+                if time.monotonic() > edit.expires:
+                    return False
+                bounds = reader.get_range_extents(start, start + length, Atspi.CoordType.SCREEN)
+                rect = tint_rect(bounds, length)
+                if rect:
+                    rects.append(rect)
+            if not rects:
                 return False
-            bounds = node.get_text_iface().get_range_extents(start, start + length, Atspi.CoordType.SCREEN)
-            rect = tint_rect(bounds, length)
-            if rect and edit is last_edit and time.monotonic() <= edit.expires:
-                if shell:
-                    if undo or badge:
-                        gnome('Feedback', GLib.Variant('(iiiibs)', (*rect, undo, badge or '')))
-                    else:
-                        gnome('Tint', GLib.Variant('(iiii)', rect))
-                elif renderer:
-                    overlay = renderer(*rect, undo=undo)
+            if preview:
+                if not preview_matches(Target(edit.node), edit.start, preview['expected'], valid):
+                    return False
+                badge = preview['original']
+            elif not valid():
+                return False
+            duration = expires - time.time() if preview else .650
+            if duration <= 0 or time.monotonic() > edit.expires:
+                return False
+            if shell:
+                if preview:
+                    shell_preview(rects[0], badge, duration)
+                elif len(rects) > 1:
+                    shell_feedback('Spans', GLib.Variant('(a(iiii))', (rects,)))
+                elif undo or badge:
+                    shell_feedback('Feedback', GLib.Variant('(iiiibs)', (*rects[0], undo, badge or '')))
+                else:
+                    shell_feedback('Tint', GLib.Variant('(iiii)', rects[0]))
+            elif renderer:
+                GLib.timeout_add(int(duration * 1000), lambda: dismiss() if edit is last_edit else False)
+                for rect in rects:
+                    overlay = renderer(*rect, undo=undo, duration=duration)
                     if overlay is not None:
                         overlays.append(overlay)
-                        GLib.timeout_add(650, lambda: dismiss() if edit is last_edit else False)
-                        if badge:
-                            x, y, width, height = rect
-                            left = x if badge == 'HE' else x + width - 30
-                            label = renderer(left, y + height + 3, 30, 18, badge=badge)
-                            if label is None:
-                                label = renderer(left, y - 21, 30, 18, badge=badge)
-                            if label is not None:
-                                overlays.append(label)
+                if overlays and badge:
+                    x, y, width, height = rects[0]
+                    size = min(480, max(32, 14 + len(badge) * 10)) if preview else 30
+                    left = x if badge == 'HE' else x + width - size
+                    for top in (y + height + 3, y - 21):
+                        label = renderer(left, top, size, 18, badge=badge,
+                                         duration=duration, preview=bool(preview))
+                        if label is not None:
+                            overlays.append(label)
+                            break
         except Exception:
             pass  # Missing geometry or display support only suppresses the tint.
         return False
@@ -522,16 +643,29 @@ def main():
         if time.time() >= deadline:
             return None
         action = request['action']
+        if action == 'fade':
+            fade()
+            return True
         if action == 'tint':
-            # Acknowledge before querying optional geometry. Only the most recent
-            # verified replacement can supply an anchor, never the live caret.
+            if not (renderer or shell) or request['focus'] != f'a11y:{session}:{revision}':
+                return None
+            preview = request.get('preview')
+            if preview:
+                start = preview['start']
+                if (focus is None or not preview['original'].isprintable()
+                        or not 0 < len(preview['original']) <= 64):
+                    return None
+                dismiss()
+                last_edit = TintAnchor(focus, start, start + len(preview['expected']),
+                                       time.monotonic() + .2)
             edit = last_edit
-            start, length = request['start'], request['length']
-            if (edit and (renderer or shell) and request['focus'] == f'a11y:{session}:{revision}'
-                    and edit.start <= start < start + length <= edit.end):
+            ranges = request['ranges']
+            if (edit and 0 < len(ranges) <= 64
+                    and all(edit.start <= start < start + length <= edit.end for start, length in ranges)):
                 badge = request.get('badge')
-                GLib.idle_add(paint, edit, start, length, request.get('undo') is True,
-                              badge if badge in ('EN', 'HE') else None)
+                GLib.idle_add(paint, edit, ranges, request.get('undo') is True,
+                              badge if badge in ('EN', 'HE') else None,
+                              preview, deadline - .2 + request['duration'])
             return True
         if action in ('replace_suffix', 'replace'):
             dismiss()
@@ -594,21 +728,16 @@ def main():
             return None
         return dict(zip(('start', 'length', 'text'), selected))
 
+    buffer = bytearray()
+
     def incoming(_source, condition):
         if condition & (GLib.IO_HUP | GLib.IO_ERR):
             loop.quit()
             return False
-        line = sys.stdin.buffer.readline(MAX_REQUEST + 1)
-        if not line or len(line) > MAX_REQUEST:
+        data = os.read(sys.stdin.fileno(), 65536)
+        if not data or not consume_requests(buffer, data, dispatch):
             loop.quit()
             return False
-        request = {}
-        try:
-            request = json.loads(line)
-            answer = dispatch(request)
-        except (Exception,):
-            answer = None
-        print(json.dumps({'sequence': request.get('sequence'), 'answer': answer}, ensure_ascii=True), flush=True)
         return True
 
     # A listener receives future changes, not the already-focused control.

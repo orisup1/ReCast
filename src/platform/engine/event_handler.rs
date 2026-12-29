@@ -213,6 +213,9 @@ impl<P: Platform> Engine<P> {
         if duplicate {
             return;
         }
+        if !P::is_modifier(key) || st.last_action_tap.is_some() {
+            P::fade_feedback();
+        }
         st.speculate = false;
         if !P::is_terminator(key) || P::is_line_break(key) {
             st.prepared = None;

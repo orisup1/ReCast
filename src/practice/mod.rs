@@ -109,6 +109,8 @@ pub fn step(control: &AppControl, config: &Config) -> Step {
             "An earlier undo paused akuo. Resume this word to try again. Saved rules stay unchanged.", Some(Recovery::ResumeExample)),
         0 => ("With your English keyboard, type akuo and press Space.".into(),
             "Watch for שלום and a switch to Hebrew. Keep the cursor here for undo."),
+        1 if config.undo_shortcut == "none" => (format!("To restore akuo, {}.", config.undo_gesture()),
+            "The first tap can preview akuo in amber. Tap again within half a second to undo."),
         1 => (format!("To restore akuo, {}.", config.undo_gesture()),
             "Undo switches back to English. If you moved the cursor, choose Start over."),
         _ if !config.complete_enabled => return blocked(
@@ -172,6 +174,12 @@ mod tests {
         assert_eq!(control.practice_stage.load(Ordering::Relaxed), 0);
         fixed(&control, "akuo", "שלום", FixKind::Layout);
         assert!(instruction().contains("restore akuo"));
+        assert!(step(&control, &config).tip.contains("preview akuo"));
+        let single = Config {
+            undo_shortcut: "right_ctrl".into(),
+            ..Default::default()
+        };
+        assert!(!step(&control, &single).tip.contains("preview"));
         fixed(&control, "שלום", "akuo", FixKind::Layout);
         assert!(instruction().contains("type keyb"));
         assert!(!instruction().contains("delete"));

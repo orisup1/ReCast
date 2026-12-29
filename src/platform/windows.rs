@@ -177,8 +177,11 @@ impl Platform for Windows {
         correction_tint::cancel();
         inject(engine, plan, generation)
     }
-    fn show_correction(focus: Focus, start: isize, text: &str, feedback: engine::Feedback) {
-        correction_tint::show(focus, start, text, feedback);
+    fn show_feedback(focus: &Focus, feedback: engine::Feedback) {
+        correction_tint::show(*focus, feedback);
+    }
+    fn fade_feedback() {
+        correction_tint::fade();
     }
 }
 pub fn attach_parent_console() {

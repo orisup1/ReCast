@@ -24,7 +24,7 @@ pub fn shortcuts() -> String {
     };
     format!(
         "{actions}\n\nRequest suggestions before or after Space. {browse}\n\n\
-         Mint marks a correction. Amber marks undo. EN and HE show a layout change.\n\n\
+         Mint marks changed letters or a layout fix. EN and HE show the new layout. The first tap of a double-tap undo previews the original in amber.\n\n\
          Undo keeps the original for this session. Choose Resume word in Recent corrections to check it again. Moving the cursor, changing fields or pressing Enter ends undo.\n\n\
          Change keys in Settings > Shortcuts. Hold modifiers for normal shortcuts."
     )

@@ -22,6 +22,8 @@ type Typed = engine::Typed<KeyCode>;
 
 pub struct Linux;
 
+static FEEDBACK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
 pub struct Injector {
     device: Mutex<VirtualDevice>,
     started: AtomicBool,
@@ -343,17 +345,31 @@ impl Platform for Linux {
     fn injecting_flag(_: &Self::Injector) -> Option<&std::sync::atomic::AtomicBool> {
         None
     }
-    fn show_correction(focus: Self::Focus, start: isize, text: &str, feedback: engine::Feedback) {
-        let (Some(control), Some((prefix, word))) = (focus.control, super::correction_word(text))
-        else {
+    fn show_feedback(focus: &Self::Focus, feedback: engine::Feedback) {
+        let Some(control) = focus.control.as_deref().filter(|_| !focus.blocked) else {
             return;
         };
-        // AT-SPI counts Unicode characters, not UTF-16 code units.
-        crate::layout::desktop::request(serde_json::json!({
-            "action": "tint", "focus": control,
-            "start": start + prefix.chars().count() as isize,
-            "length": word.chars().count(), "undo": feedback.undo, "badge": feedback.badge(),
+        let ranges: Vec<_> = feedback
+            .ranges
+            .iter()
+            .map(|r| [r.start, r.length])
+            .collect();
+        let preview = feedback.preview.as_ref().map(|p| {
+            serde_json::json!({
+                "start": p.start, "expected": p.expected, "original": p.original,
+            })
+        });
+        FEEDBACK_ACTIVE.store(true, Ordering::Release);
+        crate::layout::desktop::notify(serde_json::json!({
+            "action": "tint", "focus": control, "ranges": ranges,
+            "undo": feedback.undo, "badge": feedback.badge(),
+            "preview": preview, "duration": feedback.remaining().as_secs_f64(),
         }));
+    }
+    fn fade_feedback() {
+        if FEEDBACK_ACTIVE.swap(false, Ordering::AcqRel) {
+            crate::layout::desktop::notify(serde_json::json!({"action": "fade"}));
+        }
     }
     fn focus() -> Option<Self::Focus> {
         crate::layout::focused_target()

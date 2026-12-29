@@ -64,6 +64,9 @@ pub enum LastAction<P: Platform> {
 /// is dropped because undo erases backwards from the cursor (see
 /// [`super::Engine::key_press`]).
 pub struct LastFix<P: Platform> {
+    /// One-based native position keeps the optional anchor to four bytes
+    /// in each history entry. Missing for keyboard-only replay.
+    pub(super) native_position: Option<std::num::NonZeroU32>,
     /// Only confirmed same-layout spelling edits own a history. Entries are
     /// flat snapshots, newest last, each ending at the next original Space.
     pub(super) history: Option<Vec<LastFix<P>>>,
@@ -204,6 +207,7 @@ impl<P: Platform> Clone for Cycle<P> {
 impl<P: Platform> Clone for LastFix<P> {
     fn clone(&self) -> Self {
         Self {
+            native_position: self.native_position,
             history: self.history.clone(),
             require_readback: self.require_readback,
             expected: self.expected.clone(),
@@ -250,6 +254,10 @@ pub(super) struct Retype {
 }
 
 impl<P: Platform> LastFix<P> {
+    pub(super) fn converts_on_double_tap(&self) -> bool {
+        self.manual_conversion && self.trailing_spaces.is_empty() && self.suffix.is_empty()
+    }
+
     /// The previous suffix already includes the original word and Space.
     /// Retain only entries whose restored suffix can still fit the undo bound.
     pub(super) fn confirm_spelling(&mut self, prior: Option<LastAction<P>>) {
@@ -619,6 +627,7 @@ impl<P: Platform> AppState<P> {
     }
 
     pub(super) fn invalidate_text(&mut self) {
+        P::fade_feedback();
         crate::personal::reset_key_timing();
         self.finish_completion_use(false);
         self.revision = self.revision.wrapping_add(1);

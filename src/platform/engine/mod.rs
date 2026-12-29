@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 mod correction_pipeline;
 mod event_handler;
+mod feedback;
 mod gesture_detector;
 mod injection;
 mod layout_switching;
@@ -26,9 +27,10 @@ mod platform;
 mod trace;
 mod word_buffer;
 
+pub use feedback::Feedback;
 pub use gesture_detector::{DOUBLE_TAP_WINDOW, TAP_MAX};
 pub use injection::{Injection, Plan};
-pub use platform::{Feedback, Platform, Preview, Selection, TimingKey, MAX_SELECTION_BYTES};
+pub use platform::{Platform, Preview, Selection, TimingKey, MAX_SELECTION_BYTES};
 pub use word_buffer::{reading, AppState, Cycle, LastAction, LastFix, LastSkip, Typed};
 
 // Resource exhaustion must never unwind through a native input callback.
@@ -82,6 +84,7 @@ impl<P: Platform> Engine<P> {
         let listener = Arc::downgrade(&engine);
         engine.control.on_capture_change(move |change| {
             if let Some(engine) = listener.upgrade() {
+                P::fade_feedback();
                 let mut st = engine.lock();
                 // Keep a completed edit undoable when no decision is pending.
                 if matches!(change, crate::types::CaptureChange::Interrupt)

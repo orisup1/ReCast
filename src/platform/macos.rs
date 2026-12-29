@@ -32,8 +32,11 @@ impl Platform for Mac {
     ) {
         candidate_strip::show(engine, generation, choices, reuse_anchor);
     }
-    fn show_correction(focus: Focus, start: isize, text: &str, feedback: engine::Feedback) {
-        correction_tint::show(focus, start, text, feedback);
+    fn show_feedback(focus: &Focus, feedback: engine::Feedback) {
+        correction_tint::show(focus, feedback);
+    }
+    fn fade_feedback() {
+        correction_tint::fade();
     }
     fn hide_preview() {
         candidate_strip::hide();

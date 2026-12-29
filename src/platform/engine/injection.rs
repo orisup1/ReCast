@@ -749,6 +749,11 @@ impl<P: Platform> Engine<P> {
                 (keys, false, false, None)
             }
         };
+        if let Some(fix) = &mut undo {
+            fix.native_position = start.and_then(|offset| {
+                std::num::NonZeroU32::new(u32::try_from(offset).ok()?.checked_add(1)?)
+            });
+        }
         let (practice, mode) = {
             let mut st = self.lock();
             if st.generation != generation {
@@ -798,15 +803,12 @@ impl<P: Platform> Engine<P> {
                     FixKind::Layout | FixKind::LayoutSpelling | FixKind::Spelling
                 ) {
                     if let (Some(focus), Some(start)) = (target, start) {
-                        P::show_correction(
-                            focus,
-                            start,
-                            &to,
-                            super::Feedback {
-                                undo: false,
-                                switched,
-                            },
-                        );
+                        let before = (kind == FixKind::Spelling).then_some(from.as_str());
+                        if let Some(feedback) =
+                            super::Feedback::edit(start, &to, before, false, switched)
+                        {
+                            P::show_feedback(&focus, feedback);
+                        }
                     }
                 }
                 if practice {
@@ -857,15 +859,11 @@ impl<P: Platform> Engine<P> {
                 ..
             }) => {
                 if let (Some(focus), Some(start), Some(text)) = (target, start, restored) {
-                    P::show_correction(
-                        focus,
-                        start,
-                        &text,
-                        super::Feedback {
-                            undo: true,
-                            switched,
-                        },
-                    );
+                    if let Some(feedback) =
+                        super::Feedback::edit(start, &text, None, true, switched)
+                    {
+                        P::show_feedback(&focus, feedback);
+                    }
                 }
                 if !practice && mode == crate::config::AppMode::Full {
                     if let Some((from, to)) = learning_pair {

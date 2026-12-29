@@ -111,6 +111,25 @@ fn edit_text(focus: usize) -> Option<Vec<u16>> {
     Some(text)
 }
 
+/// Recheck the same native edit and caret before displaying an undo preview.
+pub(super) fn undo_matches(focus: usize, start: isize, expected: &str) -> bool {
+    let expected: Vec<_> = expected.encode_utf16().collect();
+    let Ok(start) = usize::try_from(start) else {
+        return false;
+    };
+    let Some(end) = start
+        .checked_add(expected.len())
+        .and_then(|n| u32::try_from(n).ok())
+    else {
+        return false;
+    };
+    writable(focus)
+        && selection_offsets(focus) == Some((end, end))
+        && edit_text(focus)
+            .is_some_and(|text| suffix_start(&text, end as usize, &expected) == Some(start))
+        && selection_offsets(focus) == Some((end, end))
+}
+
 // A known, single-line Unicode value needs no size probe before WM_GETTEXT.
 // Leave room for one unexpected unit plus the terminator so even a longer
 // field with an identical prefix cannot look like an exact match. Recheck

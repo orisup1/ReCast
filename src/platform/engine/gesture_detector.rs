@@ -157,6 +157,15 @@ impl<P: Platform> Engine<P> {
             st = next;
         }
         st.last_action_tap = Some(released);
+        // Preview only the existing double-tap undo. Keep immediate undo,
+        // selection rescue, conversion and passive suggestions independent.
+        if !single && !st.is_replacing && !st.cycle.as_ref().is_some_and(|c| c.preview) {
+            if let (Some(focus), Some(LastAction::Fixed(fix))) = (&st.focus, &st.last_action) {
+                if let Some(feedback) = super::Feedback::before_undo(fix) {
+                    P::show_feedback(focus, feedback);
+                }
+            }
+        }
         if single {
             // A shared key must wait long enough to distinguish undo from conversion.
             let engine = Arc::clone(self);

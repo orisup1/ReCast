@@ -117,6 +117,29 @@ impl Helper {
 }
 static HELPER: Mutex<(Option<Helper>, Option<Instant>)> = Mutex::new((None, None));
 
+/// Display-only messages must never start a helper or wait for its reply.
+/// On Linux a nonblocking pipe write up to PIPE_BUF is all-or-nothing,
+/// so dropping a busy notification cannot corrupt the next edit request.
+pub fn notify(mut request: Value) {
+    let Ok(mut state) = HELPER.try_lock() else {
+        return;
+    };
+    let Some(helper) = state.0.as_mut() else {
+        return;
+    };
+    let Ok(now) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+        return;
+    };
+    request["notify"] = json!(true);
+    request["deadline"] = json!(now.as_secs_f64() + 0.2);
+    if let Ok(mut bytes) = serde_json::to_vec(&request) {
+        bytes.push(b'\n');
+        if bytes.len() <= 4096 {
+            let _ = helper.input.write(&bytes);
+        }
+    }
+}
+
 pub fn request(request: Value) -> Option<Value> {
     if !crate::settings::flag("RECAST_DESKTOP_HELPER", true) {
         return None;
@@ -139,7 +162,7 @@ pub fn request(request: Value) -> Option<Value> {
         return None;
     }
     let timeout = match request["action"].as_str()? {
-        "focus" | "replacement_target" | "tint" => Duration::from_millis(30),
+        "focus" | "replacement_target" => Duration::from_millis(30),
         "replace" | "replace_suffix" => Duration::from_secs(1),
         _ => Duration::from_millis(250),
     };

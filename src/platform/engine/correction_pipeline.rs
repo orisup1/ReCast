@@ -1500,6 +1500,7 @@ impl<P: Platform> Engine<P> {
         // when it has just handed back the user's own text, which is nothing to
         // undo.
         let undo = (!back_to_typed).then(|| LastFix {
+            native_position: None,
             history: None,
             require_readback: false,
             expected: format!(
@@ -1583,7 +1584,7 @@ impl<P: Platform> Engine<P> {
         fix: LastFix<P>,
         retry: RetryContext<P>,
     ) {
-        if !fix.manual_conversion || !fix.trailing_spaces.is_empty() || !fix.suffix.is_empty() {
+        if !fix.converts_on_double_tap() {
             self.undo_fix(st, fix, retry);
         } else {
             self.manual_correct(
@@ -1865,6 +1866,7 @@ pub(super) fn undo_of<P: Platform>(
             .unwrap_or_default()
     };
     LastFix {
+        native_position: None,
         history: None,
         require_readback: false,
         expected: format!(

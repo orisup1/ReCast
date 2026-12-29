@@ -17,7 +17,8 @@ in the Linux window. With the default shortcuts and the English keyboard active,
 cursor in the same field throughout.
 
 1. Type `akuo` and press **Space**. ReCast writes **שלום** and switches to Hebrew.
-2. Double-tap either **Ctrl** key. ReCast restores `akuo`, the space, and the English layout.
+2. Tap **Ctrl** once to preview `akuo`. Tap again within half a second to restore
+   `akuo`, the space, and the English layout.
 3. Type `keyb` and tap **Right Shift**. On macOS, press **Space** to accept the highlighted
    `keyboard`. Windows and Linux insert it directly.
 
@@ -28,12 +29,18 @@ open **Settings > Shortcuts** and review the suggested Ctrl keys.
 
 ReCast checks words when you finish them with Space, preserving trailing punctuation.
 
-After a verified spelling or layout fix, a soft mint tint fades over the corrected
-word in 650 ms. Undo briefly highlights the restored word in amber. When a fix
-or undo switches the keyboard layout, a small **EN** or **HE** badge appears
-for about 600 ms. The badge moves above a word near the lower screen edge.
-With reduced motion enabled, supported desktops show a brief static cue.
-Both indicators let clicks pass through and leave document formatting untouched.
+Mint marks the part that changed. For example, correcting `recieve` highlights
+the **ei** in rec**ei**ve. If a letter disappears, ReCast marks a neighboring
+letter. A layout fix highlights the whole word. An **EN** or **HE** badge
+appears when the keyboard switches.
+
+With the default shortcuts, tap **Ctrl** once to see the original word in amber
+without editing anything. Tap again within 500 ms to undo. Amber briefly marks
+the restored word. The optional single-tap undo shortcut skips the preview.
+
+The tint fades within 650 ms, sooner if you keep typing. With reduced motion
+enabled, supported desktops show a brief static cue. All indicators let clicks
+pass through and leave document formatting untouched.
 This works in macOS accessibility editors, Windows Edit/RichEdit
 controls with UI Automation, and [Linux AT-SPI editors](integrations/README.md#correction-feedback).
 ReCast skips the tint for keyboard-only replay or missing word bounds.

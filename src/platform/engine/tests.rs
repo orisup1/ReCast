@@ -11,7 +11,23 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-static FEEDBACK: Mutex<Option<(isize, String, Feedback)>> = Mutex::new(None);
+static FEEDBACK: Mutex<Option<Feedback>> = Mutex::new(None);
+
+fn check_feedback(start: isize, text: &str, undo: bool, switched: Option<Language>) {
+    let feedback = FEEDBACK.lock().unwrap().take().unwrap();
+    assert!(feedback.preview.is_none());
+    assert_eq!(feedback.ranges.len(), 1);
+    let span = &feedback.ranges[0];
+    assert_eq!(
+        (
+            span.start,
+            span.text.as_str(),
+            feedback.undo,
+            feedback.switched
+        ),
+        (start, text, undo, switched)
+    );
+}
 static SELECTION: Mutex<Option<Selection>> = Mutex::new(None);
 static FOCUS: AtomicUsize = AtomicUsize::new(1);
 static SIMULATED_LAYOUT: AtomicUsize = AtomicUsize::new(0);
@@ -293,8 +309,13 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn injection_started(_: &Screen) -> bool {
         EDIT_STARTED.load(Ordering::SeqCst)
     }
-    fn show_correction(_: usize, start: isize, text: &str, feedback: Feedback) {
-        *FEEDBACK.lock().unwrap() = Some((start, text.to_owned(), feedback));
+    fn show_feedback(focus: &usize, feedback: Feedback) {
+        if *focus == FOCUS.load(Ordering::SeqCst) {
+            *FEEDBACK.lock().unwrap() = Some(feedback);
+        }
+    }
+    fn fade_feedback() {
+        FEEDBACK.lock().unwrap().take();
     }
     fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<char>> {
         INJECT_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -3106,24 +3127,11 @@ fn revised_words_do_not_establish_a_language_run() {
             "undo" => {
                 s.pending();
                 s.finish();
-                assert_eq!(
-                    FEEDBACK.lock().unwrap().take().unwrap().2.badge(),
-                    Some("HE")
-                );
+                assert_eq!(FEEDBACK.lock().unwrap().take().unwrap().badge(), Some("HE"));
                 s.undo();
                 s.pending();
                 s.finish();
-                assert_eq!(
-                    FEEDBACK.lock().unwrap().take(),
-                    Some((
-                        0,
-                        "akuo".into(),
-                        Feedback {
-                            undo: true,
-                            switched: Some(Language::English)
-                        }
-                    ))
-                );
+                check_feedback(0, "akuo", true, Some(Language::English));
                 assert_eq!(s.text(), "akuo ");
                 SIMULATED_LAYOUT.store(1, Ordering::SeqCst);
                 s.type_text("guko ");
@@ -4864,6 +4872,163 @@ fn shifted_space_skips_only_its_own_replayed_word() {
 }
 
 #[test]
+fn undo_preview_tracks_the_double_tap_without_editing() {
+    const CHILD: &str = "RECAST_UNDO_PREVIEW_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::engine::tests::undo_preview_tracks_the_double_tap_without_editing",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    // With the default bindings either Ctrl key can start or finish undo.
+    let s = Session::new();
+    ALLOW_LAYOUT_SWITCH.store(true, Ordering::SeqCst);
+    s.type_text("akuo ");
+    s.pending();
+    s.finish();
+    check_feedback(0, "שלום", false, Some(Language::Hebrew));
+    s.tap(Simulated::CTRL_LEFT);
+    let preview = FEEDBACK.lock().unwrap().take().unwrap().preview.unwrap();
+    assert_eq!(preview.original, "akuo");
+    assert_eq!(preview.expected, "שלום ");
+    assert_eq!(s.text(), "שלום ");
+    s.tap(Simulated::CTRL_RIGHT);
+    s.pending();
+    s.finish();
+    check_feedback(0, "akuo", true, Some(Language::English));
+    assert_eq!(s.text(), "akuo ");
+    ALLOW_LAYOUT_SWITCH.store(false, Ordering::SeqCst);
+
+    // Continuing to type retires even a freshly painted spelling correction.
+    let s = Session::new();
+    s.type_text("recieve ");
+    s.pending();
+    s.finish();
+    assert!(FEEDBACK.lock().unwrap().is_some());
+    s.type_text("n");
+    assert!(FEEDBACK.lock().unwrap().is_none());
+    assert_eq!(s.text(), "receive n");
+
+    // Exercise the real double-tap path separately from immediate single-key undo.
+    crate::config::Config::update_live(|cfg| {
+        cfg.action_shortcut = "left_ctrl".into();
+        cfg.undo_shortcut = "right_ctrl".into();
+    });
+    for action in [
+        "type",
+        "move",
+        "stale",
+        "manual",
+        "unverified",
+        "single",
+        "suffix",
+        "undo",
+    ] {
+        let s = Session::new();
+        s.type_text("recieve ");
+        s.pending();
+        s.finish();
+        check_feedback(3, "ei", false, None);
+        match action {
+            "stale" => {
+                FOCUS.store(2, Ordering::SeqCst);
+                s.tap(Simulated::CTRL_LEFT);
+                FOCUS.store(1, Ordering::SeqCst);
+                assert!(FEEDBACK.lock().unwrap().is_none());
+                continue;
+            }
+            "manual" | "unverified" => {
+                if let Some(LastAction::Fixed(fix)) = &mut s.engine.lock().last_action {
+                    if action == "manual" {
+                        fix.manual_conversion = true;
+                    } else {
+                        fix.native_position = None;
+                    }
+                }
+                s.tap(Simulated::CTRL_LEFT);
+                assert!(FEEDBACK.lock().unwrap().is_none());
+                continue;
+            }
+            "single" => {
+                s.tap(Simulated::CTRL_RIGHT);
+                s.pending();
+                assert!(FEEDBACK.lock().unwrap().is_none());
+                s.finish();
+                check_feedback(0, "recieve", true, None);
+                crate::complete::unlist("recieve");
+                continue;
+            }
+            "suffix" => s.type_text("next"),
+            _ => {}
+        }
+        let suffix = if action == "suffix" { "next" } else { "" };
+        s.tap(Simulated::CTRL_LEFT);
+        let feedback = FEEDBACK.lock().unwrap().take().unwrap();
+        let preview = feedback.preview.as_ref().unwrap();
+        assert_eq!(preview.original, "recieve");
+        assert_eq!(preview.expected, format!("receive {suffix}"));
+        assert_eq!(feedback.ranges[0].text, "receive");
+        assert!(feedback.undo && feedback.remaining() <= DOUBLE_TAP_WINDOW);
+        assert_eq!(s.text(), format!("receive {suffix}"));
+        *FEEDBACK.lock().unwrap() = Some(feedback);
+        match action {
+            "type" => s.type_text("x"),
+            "move" => s.engine.mouse_click(),
+            _ => {
+                s.tap(Simulated::CTRL_LEFT);
+                s.pending();
+                s.finish();
+                assert_eq!(s.text(), format!("recieve {suffix}"));
+                check_feedback(0, "recieve", true, None);
+                crate::complete::unlist("recieve");
+            }
+        }
+        assert!(FEEDBACK.lock().unwrap().is_none());
+    }
+
+    // After a verified undo, the preceding edit keeps its original position
+    // while its suffix now contains the just-restored word.
+    let s = Session::new();
+    for word in ["recieve ", "keyboad "] {
+        s.type_text(word);
+        s.pending();
+        s.finish();
+    }
+    assert_eq!(s.text(), "receive keyboard ");
+    for (start, original, expected, result) in [
+        (8, "keyboad", "keyboard ", "receive keyboad "),
+        (0, "recieve", "receive keyboad ", "recieve keyboad "),
+    ] {
+        s.tap(Simulated::CTRL_LEFT);
+        let preview = FEEDBACK.lock().unwrap().take().unwrap().preview.unwrap();
+        assert_eq!(
+            (
+                preview.start,
+                preview.original.as_str(),
+                preview.expected.as_str()
+            ),
+            (start, original, expected)
+        );
+        s.tap(Simulated::CTRL_LEFT);
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), result);
+        crate::complete::unlist(original);
+    }
+}
+
+#[test]
 fn continued_typing_during_automatic_search_keeps_the_correction() {
     const CHILD: &str = "RECAST_CONTINUED_SEARCH_TEST";
     if std::env::var_os(CHILD).is_none() {
@@ -4959,17 +5124,12 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                 s.pending();
                 s.finish();
                 assert_eq!(s.text(), format!("{corrected} {suffix}"), "{phase}");
-                assert_eq!(
-                    FEEDBACK.lock().unwrap().take(),
-                    Some((
-                        0,
-                        corrected.to_owned(),
-                        Feedback {
-                            undo: false,
-                            switched: None
-                        }
-                    ))
-                );
+                let (offset, part) = match typo {
+                    "recieve" => (3, "ei"),
+                    "couldnot" => (5, " "),
+                    _ => (2, "ד"),
+                };
+                check_feedback(offset, part, false, None);
                 assert_eq!(
                     reading::<Simulated>(
                         &s.engine.lock().keys,
@@ -4983,33 +5143,18 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                     s.pending();
                     s.finish();
                     assert_eq!(s.text(), format!("{corrected} keyboard "));
-                    assert_eq!(
-                        FEEDBACK.lock().unwrap().take(),
-                        Some((
-                            corrected.encode_utf16().count() as isize + 1,
-                            "keyboard".into(),
-                            Feedback {
-                                undo: false,
-                                switched: None
-                            }
-                        ))
+                    check_feedback(
+                        corrected.encode_utf16().count() as isize + 7,
+                        "r",
+                        false,
+                        None,
                     );
                 } else {
                     s.undo();
                     s.pending();
                     s.finish();
                     assert_eq!(s.text(), format!("{typo} {suffix}"));
-                    assert_eq!(
-                        FEEDBACK.lock().unwrap().take(),
-                        Some((
-                            0,
-                            typo.into(),
-                            Feedback {
-                                undo: true,
-                                switched: None
-                            }
-                        ))
-                    );
+                    check_feedback(0, typo, true, None);
                     crate::complete::unlist(typo);
                 }
             }

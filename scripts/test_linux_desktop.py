@@ -201,6 +201,34 @@ class SuffixTarget(Target):
 
 
 class TintTests(unittest.TestCase):
+    def test_display_messages_never_consume_or_inject_a_reply(self):
+        from linux_desktop import consume_requests, MAX_REQUEST
+        buffer = bytearray()
+        dispatch = Mock(side_effect=[None, RuntimeError(), 'field'])
+        with patch('builtins.print') as output:
+            self.assertTrue(consume_requests(buffer,
+                b'{"action":"tint","notify":true}\n{"action":"fade","notify":true}\n{"act', dispatch))
+            output.assert_not_called()
+            self.assertTrue(consume_requests(buffer, b'ion":"focus","sequence":7}\n', dispatch))
+            output.assert_called_once_with('{"sequence": 7, "answer": "field"}', flush=True)
+        self.assertEqual(dispatch.call_count, 3)
+        self.assertEqual(buffer, b'')
+        self.assertFalse(consume_requests(buffer, b'x' * (MAX_REQUEST + 1), dispatch))
+
+    def test_preview_checks_suffix_selection_focus_and_caret_without_editing(self):
+        from linux_desktop import preview_matches
+        target = SuffixTarget('🙂 תודה next')
+        self.assertTrue(preview_matches(target, 2, 'תודה next', lambda: True))
+        self.assertFalse(preview_matches(target, 2, 'תודה nest', lambda: True))
+        focus = iter([True, False])
+        self.assertFalse(preview_matches(target, 2, 'תודה next', lambda: next(focus)))
+        target.set_caret(6)
+        self.assertFalse(preview_matches(target, 2, 'תודה next', lambda: True))
+        target.select(2, 6)
+        self.assertFalse(preview_matches(target, 2, 'תודה', lambda: True))
+        self.assertEqual(target.value, '🙂 תודה next')
+        self.assertEqual(target.deleted, [])
+
     def test_tint_tracks_full_word_before_shared_prefix_and_following_typing(self):
         for old, new in [('recieve', 'receive'), ('akuo', 'שלום'), ('תודדה', 'תודה')]:
             target = SuffixTarget('🙂 ' + old + ' next')
@@ -238,6 +266,10 @@ class TintTests(unittest.TestCase):
                 repo.Gtk.Label.assert_called_once_with(label='HE')
                 badge.get_style_context().add_class.assert_called_with('badge')
                 badge.get_window().set_pass_through.assert_called_with(True)
+                preview = show(-850, 41, 90, 18, badge='תודדה', duration=.4, preview=True)
+                repo.Gtk.Label.assert_called_with(label='תודדה')
+                preview.get_style_context().add_class.assert_called_with('preview')
+                preview.get_window().set_pass_through.assert_called_with(True)
                 repo.Gtk.Settings.get_default().get_property.return_value = False
                 window.reset_mock()
                 show(-700, 20, 60, 18)

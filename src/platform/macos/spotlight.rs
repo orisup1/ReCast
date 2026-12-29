@@ -342,6 +342,44 @@ impl TextSource {
     }
 }
 
+// A first tap is read-only. Revalidate the whole tracked suffix and caret
+// before revealing the old spelling, including after a previous undo.
+pub(super) fn undo_matches(focus: &Focus, start: isize, expected: &str) -> bool {
+    if ax_attribute(focus, "AXSubrole")
+        .and_then(|value| value.downcast::<CFString>())
+        .is_some_and(|role| role == "AXSecureTextField")
+    {
+        return false;
+    }
+    let length = expected.encode_utf16().count() as isize;
+    let caret = || {
+        selected_range(focus)
+            .is_some_and(|r| r.length == 0 && start.checked_add(length) == Some(r.location))
+    };
+    if !caret() {
+        return false;
+    }
+    let range = CFRange {
+        location: start,
+        length,
+    };
+    match range_text(focus, range) {
+        Ok(text) => {
+            matches_typed(
+                &text.to_string().encode_utf16().collect::<Vec<_>>(),
+                &expected.encode_utf16().collect::<Vec<_>>(),
+            ) && caret()
+        }
+        Err(_) => document_snapshot(focus)
+            .ok()
+            .is_some_and(|(value, selection)| {
+                value
+                    .and_then(|text| suffix_range(&text, selection, expected))
+                    .is_some_and(|found| same_range(range, found))
+            }),
+    }
+}
+
 fn range_text(focus: &Focus, range: CFRange) -> Result<CFString, i32> {
     unsafe {
         let parameter = AXValueCreate(4, (&range as *const CFRange).cast());

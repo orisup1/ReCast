@@ -3,7 +3,7 @@
 The binary embeds `scripts/linux_desktop.py`; no Python source installation is
 needed. The helper runs under your desktop user over private parent-owned pipes.
 It reads focus/application metadata and verifies only the bounded suffix captured
-from typing before a native correction or undo. Selected text is read only for an
+from typing before a native correction, undo preview or undo. Selected text is read only for an
 explicit rescue gesture. It never reads the entire document or clipboard.
 It does not open a network listener or write text logs.
 
@@ -24,14 +24,18 @@ backend and whether helper support was enabled.
 
 ## Correction feedback
 
-The helper requests screen bounds for the corrected word after a verified
-AT-SPI edit. Missing bounds or overlay support leave correction and undo intact.
+The helper requests screen bounds for the changed letters or the whole word
+after a verified AT-SPI edit. Before previewing an undo, it rechecks focus,
+the caret and the tracked text. Missing bounds or overlay support leave
+correction and undo intact.
 
 - On X11, use a compositing window manager and GTK 3 introspection data
   (`gir1.2-gtk-3.0` on Debian/Ubuntu).
 - On GNOME Wayland, update the [ReCast Shell extension](#replacement-delivery)
-  to version 3 or later for amber undo and language badges. It receives only
-  geometry, undo status and the EN/HE label. Word text stays out of D-Bus messages to the extension.
+  to version 4 for separate spelling highlights, early fade and undo previews.
+  The original word travels through a one-use anonymous pipe to GNOME Shell.
+  D-Bus carries the pipe handle, geometry and timing. Word text stays out of
+  D-Bus message bodies. Version 3 still supports single highlights and EN/HE badges.
 - On other Wayland desktops, the compositor must support layer shell. Install
   GTK 3 and GtkLayerShell introspection data (`gir1.2-gtklayershell-0.1` on
   Debian/Ubuntu).

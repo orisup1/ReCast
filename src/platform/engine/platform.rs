@@ -7,21 +7,6 @@ use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::time::Duration;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Feedback {
-    pub undo: bool,
-    pub switched: Option<Language>,
-}
-
-impl Feedback {
-    pub fn badge(self) -> Option<&'static str> {
-        self.switched.map(|lang| match lang {
-            Language::English => "EN",
-            Language::Hebrew => "HE",
-        })
-    }
-}
-
 /// Keep explicit accessibility edits and their undo payload bounded.
 pub const MAX_SELECTION_BYTES: usize = 64 * 1024;
 
@@ -341,8 +326,10 @@ pub trait Platform: Sized + Send + Sync + 'static {
         generation: u64,
     ) -> Option<Injection<Self::Key>>;
 
-    /// Optional visual feedback at the verified start of the replacement.
-    fn show_correction(_focus: Self::Focus, _start: isize, _text: &str, _feedback: Feedback) {}
+    /// May be called from capture. Queue display work without blocking or
+    /// reading editor state on the calling thread.
+    fn show_feedback(_focus: &Self::Focus, _feedback: super::Feedback) {}
+    fn fade_feedback() {}
 
     /// A native reader is still dispatching a fetched batch of physical input.
     fn capture_pending(_injector: &Self::Injector) -> bool {
