@@ -448,20 +448,27 @@ impl<P: Platform> Engine<P> {
         drop(st);
         // One sleeping receiver per active listener. Only the transition from
         // idle to working sends a wakeup, so even a burst needs one slot.
-        let worker = self.word_worker.get_or_init(|| {
+        // Only the idle-to-working transition can install the sender. Keep
+        // the slot empty on failure so the next word can retry.
+        if self.word_worker.get().is_none() {
             let (wake, requests) = std::sync::mpsc::sync_channel(1);
             let listener = Arc::downgrade(self);
-            std::thread::spawn(move || {
+            if super::launch(move || {
                 while requests.recv().is_ok() {
                     let Some(engine) = listener.upgrade() else {
                         break;
                     };
                     engine.drain_word_checks();
                 }
-            });
-            wake
-        });
-        if worker.send(()).is_err() {
+            }) {
+                let _ = self.word_worker.set(wake);
+            }
+        }
+        if !self
+            .word_worker
+            .get()
+            .is_some_and(|worker| worker.try_send(()).is_ok())
+        {
             let mut st = self.lock();
             st.word_check_worker = false;
             st.invalidate_text();
@@ -977,15 +984,55 @@ impl<P: Platform> Engine<P> {
             st.invalidate_text();
             return;
         }
-        if st
-            .cycle
-            .as_ref()
-            .is_some_and(|cycle| cycle.preview && cycle.preview_ready)
-        {
-            let correction = st.cycle.as_ref().unwrap().correction;
+        if let Some(cycle) = st.cycle.as_mut().filter(|cycle| cycle.preview) {
+            let Some(index) = cycle.shown_index.take() else {
+                st.cycle = None;
+                return;
+            };
+            cycle.index = index;
+            let correction = cycle.correction;
             self.suggestion_tap(st, correction, true);
         } else {
             st.cycle = None;
+        }
+    }
+
+    // A spelling request can also be a typo in the other layout. Reuse the
+    // ordinary confidence and punctuation rules, without switching anything
+    // until the user actually chooses the offer. Never offer a partial suffix.
+    fn other_layout_repair(
+        &self,
+        keys: &[Typed<P::Key>],
+        lang: Language,
+        context: Option<&crate::complete::PhraseContext>,
+    ) -> Option<String> {
+        let outcome = crate::personal::without_personalization(|| {
+            check_and_correct_in_context(
+                keys,
+                |t| P::english_char(t.key, t.shift),
+                hebrew_char::<P>,
+                |t| t.shift,
+                crate::dictionary::Run::default(),
+                self.en_dict,
+                self.he_dict,
+                Some(lang),
+                false,
+                context,
+                |_| crate::layout::LayoutSwitch::Switched,
+            )
+        });
+        match outcome.fix? {
+            Fix::Layout {
+                start: 0,
+                text,
+                lang: target,
+            }
+            | Fix::LayoutSpelling { text, lang: target }
+                if target == lang.other() && P::retype_completion(&text, target).is_some() =>
+            {
+                Some(text)
+            }
+            _ => None,
         }
     }
 
@@ -1020,7 +1067,11 @@ impl<P: Platform> Engine<P> {
             return;
         }
         let Some(active_lang) = active_lang else {
-            // No text changed. Keep the prefix and cycle so another tap can retry.
+            // A failed acceptance has already hidden the strip. Keep the
+            // original prefix, but never accept a hidden choice on retry.
+            if accept {
+                st.cycle = None;
+            }
             return;
         };
         if st
@@ -1108,6 +1159,7 @@ impl<P: Platform> Engine<P> {
         } else {
             None
         };
+        let shown_index = st.cycle.as_ref().and_then(|cycle| cycle.shown_index);
         let current = match switched.as_ref().or(st.cycle.as_ref()) {
             Some(cycle) if !cycle.preview => cycle
                 .candidates
@@ -1225,7 +1277,16 @@ impl<P: Platform> Engine<P> {
                         crate::dictionary::completion_matches_prefix(&prefix, &word.to_lowercase())
                     });
                 let mut candidate_langs = vec![lang; candidates.len()];
-                if !correction {
+                if correction && !strong {
+                    if let Some(repair) =
+                        self.other_layout_repair(&source_keys, lang, phrase.as_ref())
+                    {
+                        // A confident whole-word repair outranks speculative
+                        // alternatives. Keep all local spellings reachable.
+                        candidates.insert(0, repair);
+                        candidate_langs.insert(0, lang.other());
+                    }
+                } else if !correction {
                     let alternate_prefix: String = framed_keys
                         .iter()
                         .copied()
@@ -1303,7 +1364,7 @@ impl<P: Platform> Engine<P> {
             let generation = st.generation;
             let mut cycle = Cycle {
                 preview: true,
-                preview_ready: false,
+                shown_index,
                 typed,
                 trailing_spaces,
                 candidates,
@@ -1329,7 +1390,7 @@ impl<P: Platform> Engine<P> {
             );
             st.cycle = Some(cycle);
             drop(st);
-            P::show_preview(Arc::clone(self), generation, choices);
+            P::show_preview(Arc::clone(self), generation, choices, shown_index.is_some());
             return;
         };
         // A finished word replayed behind an earlier correction may still
@@ -1401,7 +1462,9 @@ impl<P: Platform> Engine<P> {
                 observed_language: None,
                 kind: FixKind::Complete,
                 rule: None,
-                details: if correction {
+                details: if correction && target_lang != original_lang {
+                    "The other keyboard layout yielded a confident whole-word repair. Local spelling alternatives follow it when available.".into()
+                } else if correction {
                     format!("Requested spelling alternatives. Choices in order: {first_page}. Automatic spelling protections remain unchanged.")
                 } else {
                     format!("Requested completion. First page: {first_page}. {} choices remain reachable across pages.\nRanking balances frequency, a bounded letters-saved benefit, context, and prefix-edit penalties. Configured abbreviations take priority.", candidates.len())
@@ -1483,7 +1546,7 @@ impl<P: Platform> Engine<P> {
         retry.clear_context_on_commit |= !trailing_spaces.is_empty();
         st.cycle = Some(Cycle {
             preview: false,
-            preview_ready: false,
+            shown_index: None,
             typed,
             trailing_spaces: trailing_spaces.clone(),
             candidates,

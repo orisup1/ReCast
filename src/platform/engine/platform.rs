@@ -43,12 +43,19 @@ pub struct Preview {
 }
 
 impl Preview {
-    pub(super) fn new(
-        candidates: &[String],
-        original: String,
-        index: usize,
-        resume: usize,
-    ) -> Self {
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn matches<P: Platform>(&self, cycle: &super::Cycle<P>) -> bool {
+        let (page, offers, selected) =
+            Self::page(&cycle.candidates, cycle.index, cycle.resume_index);
+        self.page == page
+            && self.selected == selected
+            && self.words.split_last().is_some_and(|(original, words)| {
+                words == offers
+                    && *original == super::reading::<P>(&cycle.typed, cycle.original_lang)
+            })
+    }
+
+    fn page(candidates: &[String], index: usize, resume: usize) -> (usize, &[String], usize) {
         let size = crate::complete::MAX_CANDIDATES;
         // The original belongs to the page we just traversed. Only the next
         // tap should move to the next page, including at wraparound.
@@ -59,15 +66,63 @@ impl Preview {
         };
         let page = position / size;
         let start = page * size;
-        let mut words = candidates[start..(start + size).min(candidates.len())].to_vec();
-        let selected = (index - start).min(words.len());
+        let offers = &candidates[start..(start + size).min(candidates.len())];
+        (page, offers, (index - start).min(offers.len()))
+    }
+
+    pub(super) fn new(
+        candidates: &[String],
+        original: String,
+        index: usize,
+        resume: usize,
+    ) -> Self {
+        let (page, offers, selected) = Self::page(candidates, index, resume);
+        let mut words = offers.to_vec();
         words.push(original);
         Self {
             words,
             selected,
             page,
-            pages: candidates.len().div_ceil(size),
+            pages: candidates.len().div_ceil(crate::complete::MAX_CANDIDATES),
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+use evdev::KeyCode as NativeKey;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use rdev::Key as NativeKey;
+
+/// Keep the physical key in memory. Formatting a profile label belongs to
+/// the save worker, outside both the capture callback and the profile lock.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TimingKey {
+    Physical(NativeKey),
+    #[cfg(test)]
+    Simulated(char),
+}
+
+impl From<NativeKey> for TimingKey {
+    fn from(key: NativeKey) -> Self {
+        Self::Physical(key)
+    }
+}
+
+#[cfg(test)]
+impl From<char> for TimingKey {
+    fn from(key: char) -> Self {
+        Self::Simulated(key)
+    }
+}
+
+impl TimingKey {
+    pub(crate) fn label(self) -> String {
+        match self {
+            Self::Physical(key) => format!("{key:?}"),
+            #[cfg(test)]
+            Self::Simulated(key) => format!("{key:?}"),
+        }
+        .to_lowercase()
     }
 }
 
@@ -75,7 +130,7 @@ impl Preview {
 pub trait Platform: Sized + Send + Sync + 'static {
     /// The key type this platform's capture backend produces —
     /// `evdev::KeyCode` or `rdev::Key`.
-    type Key: Copy + Eq + Hash + Send + Sync + std::fmt::Debug + 'static;
+    type Key: Copy + Eq + Hash + Into<TimingKey> + Send + Sync + std::fmt::Debug + 'static;
 
     /// What goes on screen in place of what was erased.
     ///
@@ -161,7 +216,13 @@ pub trait Platform: Sized + Send + Sync + 'static {
     fn preview_alternatives() -> bool {
         Self::PREVIEW_ALTERNATIVES
     }
-    fn show_preview(_engine: Arc<Engine<Self>>, _generation: u64, _choices: Preview) {}
+    fn show_preview(
+        _engine: Arc<Engine<Self>>,
+        _generation: u64,
+        _choices: Preview,
+        _reuse_anchor: bool,
+    ) {
+    }
     fn hide_preview() {}
 
     // ── the keys the state machine names ────────────────────────────────────

@@ -21,7 +21,7 @@ const actors = [];
 Main.uiGroup = {add_child: actor => actors.push(actor)};
 context.global = {display: {focus_window: {get_frame_rect: () => ({x: 10, y: 10, width: 600, height: 400})}}};
 context.Clutter = {AnimationMode: {LINEAR: 0}};
-context.St = {Widget: class {
+context.St = {Settings: {get: () => ({enable_animations: true})}, Widget: class {
     constructor(props) { Object.assign(this, props); }
     ease(props) { this.transition = props; }
     destroy() { this.destroyed = true; }
@@ -47,6 +47,23 @@ assert.equal(actors[3].text, 'EN');
 assert.equal(actors[3].transition.delay + actors[3].transition.duration, 600);
 extension._clearTint();
 assert.equal(actors[3].destroyed, true);
+let timeout;
+context.St.Settings.get = () => ({enable_animations: false});
+context.GLib = {
+    timeout_add: (_, ms, callback) => { assert.equal(ms, 650); timeout = callback; return 7; },
+    Source: {remove: id => { assert.equal(id, 7); timeout = null; }},
+    SOURCE_REMOVE: false,
+};
+assert.equal(extension.Feedback(90, 385, 70, 20, false, 'HE'), 'true');
+assert.equal(actors[4].opacity, 61);
+assert.equal(actors[4].transition, undefined);
+assert.equal(actors[5].y, 364);
+assert.equal(timeout(), false);
+assert.equal(actors[4].destroyed, true);
+assert.equal(actors[5].destroyed, true);
+extension.Tint(90, 50, 70, 20);
+extension._clearTint();
+assert.equal(timeout, null);
 Main.sessionMode.isLocked = true;
 assert.equal(extension.Tint(20, 50, 70, 20), 'false');
 assert.equal(extension.Snapshot(), 'null');

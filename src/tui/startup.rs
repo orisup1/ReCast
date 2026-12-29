@@ -19,7 +19,7 @@ fn shade((r, g, b): (u8, u8, u8), distance: f32, depth: ColorDepth) -> Color {
 
 /// Return false once the dashboard should take over, including after a resize.
 pub(super) fn draw(frame: &mut Frame, elapsed: Duration, depth: ColorDepth) -> bool {
-    let area = frame.size();
+    let area = frame.area();
     if elapsed >= END || area.width < WIDTH || area.height < HEIGHT {
         return false;
     }
@@ -31,7 +31,7 @@ pub(super) fn draw(frame: &mut Frame, elapsed: Duration, depth: ColorDepth) -> b
         for x in 0..LOGO_W {
             let pixel =
                 |row| logo_pixel(x, row).map(|rgb| shade(rgb, (x + row) as f32 - front, depth));
-            let cell = buf.get_mut(left + x as u16, top + (y / 2) as u16);
+            let cell = &mut buf[(left + x as u16, top + (y / 2) as u16)];
             match (pixel(y), pixel(y + 1)) {
                 (Some(a), Some(b)) => cell.set_char('▀').set_fg(a).set_bg(b),
                 (Some(a), None) => cell.set_char('▀').set_fg(a),
@@ -44,9 +44,7 @@ pub(super) fn draw(frame: &mut Frame, elapsed: Duration, depth: ColorDepth) -> b
     for (i, ch) in NAME.chars().enumerate() {
         let x = offset + i as u16;
         let color = shade((145, 215, 255), (x + HEIGHT * 2) as f32 - front, depth);
-        buf.get_mut(left + x, top + HEIGHT - 1)
-            .set_char(ch)
-            .set_fg(color);
+        buf[(left + x, top + HEIGHT - 1)].set_char(ch).set_fg(color);
     }
     true
 }
@@ -71,7 +69,7 @@ mod tests {
         let (visible, lit) = render(crate::banner::SWEEP);
         assert!(visible);
         assert_ne!(start, lit);
-        assert_eq!(lit.get(10, HEIGHT - 1).fg, Color::Rgb(145, 215, 255));
+        assert_eq!(lit[(10, HEIGHT - 1)].fg, Color::Rgb(145, 215, 255));
         assert!(!render(END).0);
     }
 

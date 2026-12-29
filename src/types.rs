@@ -294,6 +294,16 @@ impl FixKind {
         }
     }
 
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Layout => "Keyboard layout",
+            Self::Spelling => "Spelling",
+            Self::Abbreviation => "Abbreviation",
+            Self::LayoutSpelling => "Layout and spelling",
+            Self::Complete => "Suggestion",
+        }
+    }
+
     fn uses_spelling(self) -> bool {
         matches!(self, Self::Spelling | Self::LayoutSpelling)
     }
@@ -305,6 +315,9 @@ pub struct Correction {
     /// What was on screen before.
     pub from: String,
     spelling_word: Option<String>,
+    // Captured when the undo lands. Re-parsing displayed text would lose
+    // the layout and punctuation rules used for the actual exception.
+    session_word: Option<String>,
     /// What replaced it.
     pub to: String,
     pub kind: FixKind,
@@ -313,12 +326,31 @@ pub struct Correction {
     /// Wall-clock time, for the log line. Read by the TUI, which macOS does
     /// not build (the event tap owns the main run loop there).
     #[cfg_attr(target_os = "macos", allow(dead_code))]
-    pub at: chrono::DateTime<chrono::Local>,
+    pub at: jiff::ZonedDateTime,
     /// Set when the undo gesture took this one back.
     pub undone: bool,
 }
 
 impl Correction {
+    pub fn paused_word(&self) -> Option<&str> {
+        self.session_word
+            .as_deref()
+            .filter(|word| crate::complete::suppressed(word))
+    }
+
+    pub fn resume_word(&self) -> String {
+        let Some(word) = self.paused_word() else {
+            return "This word is already active for this session.".into();
+        };
+        crate::complete::resume_word(word);
+        let note = if crate::complete::ignored(word) || crate::complete::learned(word) {
+            "A saved exception still applies. Review Word rules in Settings."
+        } else {
+            "Normal rules will apply next time you type it."
+        };
+        format!("Removed the session exception for \u{2068}{word}\u{2069}. {note}")
+    }
+
     /// Existing rules may use the displayed token, including its punctuation.
     pub fn ignore_status(&self) -> Option<(&str, bool)> {
         if crate::complete::ignored(&self.from) {
@@ -330,9 +362,12 @@ impl Correction {
 
     pub fn inspection(&self) -> String {
         format!(
-            "Original: \u{2068}{:?}\u{2069}\nReplacement: \u{2068}{:?}\u{2069}\nOperation: {}\nStatus: {}\n\n{}\n\nEvidence was captured when this replacement was applied. It stays in memory with Recent corrections.",
-            self.from, self.to, self.kind.tag(),
-            if self.undone { "Undone" } else { "Applied" }, self.details
+            "Changed \u{2068}{:?}\u{2069} to \u{2068}{:?}\u{2069}  ·  {}  ·  {}\n\n{}",
+            self.from,
+            self.to,
+            self.kind.label(),
+            if self.undone { "Undone" } else { "Applied" },
+            self.details
         )
     }
 }
@@ -393,7 +428,7 @@ impl LiveLog {
         }
         lines.push_back(format!(
             "[{}] {message}",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+            jiff::ZonedDateTime::now().strftime("%Y-%m-%d %H:%M:%S")
         ));
     }
 
@@ -624,7 +659,7 @@ impl AppControl {
         !excluded.is_empty()
             || !layout.is_empty()
             || !lock_forgiving(&self.manual_only_apps).is_empty()
-            || self.paused_app().is_some()
+            || lock_forgiving(&self.paused_app).is_some()
     }
 
     pub fn paused_app(&self) -> Option<String> {
@@ -672,12 +707,17 @@ impl AppControl {
         let Some(app) = app.filter(|s| !s.is_empty()) else {
             return (!self.has_app_rules()).then_some(AppMode::Full);
         };
-        let app = app.to_lowercase();
         let excluded = lock_forgiving(&self.excluded_apps);
+        if !crate::config::app_allowed(&excluded, Some(app)) {
+            return Some(AppMode::Off);
+        }
         let layout = lock_forgiving(&self.layout_only_apps);
-        Some(if !crate::config::app_allowed(&excluded, Some(&app)) {
-            AppMode::Off
-        } else if lock_forgiving(&self.manual_only_apps).contains(&app) {
+        let manual = lock_forgiving(&self.manual_only_apps);
+        if layout.is_empty() && manual.is_empty() {
+            return Some(AppMode::Full);
+        }
+        let app = app.to_lowercase();
+        Some(if manual.contains(&app) {
             AppMode::ManualOnly
         } else if layout.contains(&app) {
             AppMode::LayoutOnly
@@ -774,10 +814,11 @@ impl AppControl {
             log.push_front(Correction {
                 from: from.to_string(),
                 spelling_word: spelling_word.map(str::to_owned),
+                session_word: None,
                 to: to.to_string(),
                 kind,
                 details,
-                at: chrono::Local::now(),
+                at: jiff::ZonedDateTime::now(),
                 undone: false,
             });
         }
@@ -815,7 +856,7 @@ impl AppControl {
     /// changed this and I put it back" is exactly what the user is looking for
     /// when they go looking. Saturates at zero rather than wrapping: the
     /// counter is a tally the user reads, not an audit trail.
-    pub fn record_undo(&self) {
+    pub fn record_undo(&self, session_word: Option<String>) {
         let mut count = self.fixed_count.load(Ordering::Relaxed);
         while count != 0 {
             match self.fixed_count.compare_exchange_weak(
@@ -832,6 +873,7 @@ impl AppControl {
         if let Ok(mut log) = self.history.lock() {
             if let Some(last) = log.iter_mut().find(|c| !c.undone) {
                 last.undone = true;
+                last.session_word = session_word;
                 if last.kind.uses_spelling() {
                     self.spelling_undo_count.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1057,10 +1099,28 @@ mod tests {
         let control = control();
         control.live_log.start();
         control.record_fix("recieve", "receive", FixKind::Spelling);
-        control.record_undo();
+        control.record_undo(None);
         let lines = control.live_log.text();
         assert!(lines.contains("spell: \"recieve\" -> \"receive\""));
         assert!(lines.contains("undo: \"receive\" -> \"recieve\""));
+    }
+
+    #[test]
+    fn resuming_an_undo_uses_its_exact_key_and_preserves_other_words() {
+        let control = control();
+        let name = "MixedCaseResumeExample";
+        crate::complete::suppress(name);
+        crate::complete::suppress("OtherResumeExample");
+        control.record_fix("(MixedCaseResumeExample!)", "example", FixKind::Spelling);
+        control.record_undo(Some(name.into()));
+        let item = &control.history()[0];
+        assert_eq!(item.paused_word(), Some(name));
+        item.resume_word();
+        assert_eq!(item.paused_word(), None);
+        assert!(crate::complete::suppressed("otherresumeexample"));
+        assert!(control.history()[0].undone);
+        assert_eq!((control.fixed_count(), control.undo_count()), (0, 1));
+        crate::complete::resume_word("OtherResumeExample");
     }
 
     #[test]
@@ -1068,12 +1128,12 @@ mod tests {
         let c = control();
         c.record_fix("a", "one", FixKind::Layout);
         c.record_fix("b", "two", FixKind::Layout);
-        c.record_undo();
+        c.record_undo(None);
         assert!(c.history()[0].undone, "the newest one is the one on screen");
         assert!(!c.history()[1].undone);
         // A second undo can only be about the one before it — the newest is
         // already back to what the user typed.
-        c.record_undo();
+        c.record_undo(None);
         assert!(c.history()[1].undone);
         assert_eq!(c.fixed_count(), 0);
         assert_eq!(c.undo_count(), 2);
@@ -1084,7 +1144,7 @@ mod tests {
         let c = control();
         // A completion cycled back to the user's own text records an undo
         // without a fix ever having been counted.
-        c.record_undo();
+        c.record_undo(None);
         assert_eq!(c.fixed_count(), 0);
         assert_eq!(c.undo_count(), 1);
     }
@@ -1106,7 +1166,7 @@ mod tests {
         for kind in [FixKind::Layout, FixKind::Complete, FixKind::Abbreviation] {
             for _ in 0..5 {
                 c.record_fix("x", "y", kind);
-                c.record_undo();
+                c.record_undo(None);
             }
         }
         assert!(c.tighten_hint().is_none());
@@ -1116,7 +1176,7 @@ mod tests {
         }
         for _ in 0..4 {
             c.record_fix("x", "y", FixKind::Spelling);
-            c.record_undo();
+            c.record_undo(None);
         }
         assert!(
             c.tighten_hint().is_none(),
@@ -1124,7 +1184,7 @@ mod tests {
         );
 
         c.record_fix("x", "y", FixKind::LayoutSpelling);
-        c.record_undo();
+        c.record_undo(None);
         assert!(c.tighten_hint().is_some(), "five undos, none kept");
 
         for _ in 0..10 {

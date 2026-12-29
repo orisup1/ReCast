@@ -47,7 +47,7 @@ impl PrefixIndex {
         let column = chars.next().and_then(letter_index).map_or(0, |i| i + 1);
         let pairs = self.letters * (self.letters + 1);
         let mut slot = row * (self.letters + 1) + column;
-        if column != 0 && self.ranges.len() > pairs * 8 {
+        if column != 0 {
             if let Some(third) = chars.next().and_then(letter_index) {
                 slot = pairs + (row * self.letters + column - 1) * self.letters + third;
             }
@@ -111,7 +111,7 @@ impl Freq {
         u32::from_le_bytes(self.records[i][4..].try_into().unwrap())
     }
 
-    // One- and two-letter runs already start on the first matching word.
+    // Indexed runs through three letters start at the first matching word.
     // Longer prefixes and unindexed input still need a binary search.
     fn prefix_run(self, prefix: &str) -> std::ops::Range<usize> {
         let mut run = self.index.range(prefix, self.records.len());
@@ -487,8 +487,13 @@ mod tests {
                 assert_eq!(collect(freq, &prefix), collect(plain, &prefix), "{prefix}");
                 for second in start..start + freq.index.letters as u32 {
                     let second = char::from_u32(second).unwrap();
-                    let prefix = format!("{first}{second}");
+                    let mut prefix = format!("{first}{second}");
                     assert_eq!(collect(freq, &prefix), collect(plain, &prefix), "{prefix}");
+                    for third in start..start + freq.index.letters as u32 {
+                        prefix.push(char::from_u32(third).unwrap());
+                        assert_eq!(collect(freq, &prefix), collect(plain, &prefix), "{prefix}");
+                        prefix.pop();
+                    }
                 }
             }
         }

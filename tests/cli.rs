@@ -982,14 +982,14 @@ fn status_reports_numeric_fallbacks_and_application_exclusions() {
         (
             "ctrl",
             "left_ctrl",
-            "double-tap Either Ctrl",
+            "double-tap either Ctrl key",
             "completion shortcut disabled",
             "conflicts",
         ),
         (
             "invalid",
             "tab",
-            "double-tap Either Ctrl",
+            "double-tap either Ctrl key",
             "tap Right Shift",
             "is invalid",
         ),
@@ -1099,12 +1099,7 @@ fn omega_holdout_v2() {
     check_omega_previews(
         "v2",
         include_str!("data/omega-holdout-v2.tsv"),
-        &[
-            ("הספררים", "הספררים"),
-            ("מחשבב", "מחשבב"),
-            ("התכניית", "התכניית"),
-            ("הספריימ", "הספריימ"),
-        ],
+        &[("הספררים", "הספררים"), ("התכניית", "התכניית")],
     );
 }
 
@@ -1113,12 +1108,7 @@ fn omega_holdout_v3() {
     check_omega_previews(
         "v3",
         include_str!("data/omega-holdout-v3.tsv"),
-        &[
-            ("משיממה", "משיממה"),
-            ("בקקשה", "בקקשה"),
-            ("מקששים", "מקששים"),
-            ("סיכומ", "סיכומ"),
-        ],
+        &[("משיממה", "משיממה"), ("מקששים", "מקששים")],
     );
 }
 

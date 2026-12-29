@@ -1,6 +1,6 @@
 [package]
 name = "recast"
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 authors = ["Ori Supino <ori@supino.org>"]
 description = "Automatic English/Hebrew keyboard-layout correction that lives in your tray/menubar and retypes words you typed in the wrong layout."
@@ -52,35 +52,37 @@ winresource = { version = "0.1", default-features = false }
 smallvec = "1.15" # inline short key snapshots during capture
 getrandom = "0.3" # already in the graph; authenticate local status queries
 dirs = "4.0"
-chrono = "0.4"
+jiff = "1.1"
+tempfile = "3.27" # Private staging directory for all-or-nothing personal exports
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-crossterm = "0.28"
-ratatui = { version = "0.26", features = ["crossterm"] }
+crossterm = "0.29"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm_0_29", "layout-cache"] }
 
 [target.'cfg(unix)'.dependencies]
 # `inotify` powers the list watcher on Linux (complete::watch_forever) and
 # `signal` lets --stop send SIGTERM directly instead of forking /bin/kill.
-nix = { version = "0.27", features = ["process", "fs", "inotify", "signal", "poll"] }
+nix = { version = "0.27", features = ["process", "fs", "inotify", "signal", "poll", "event"] }
+rustix = { version = "1.1", features = ["fs"] } # Exclusive directory rename on Linux and macOS
 signal-hook = "0.3" # Notify the shutdown worker without doing file I/O in a signal handler.
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # The banner only queries terminal size. The interactive dashboard runs elsewhere.
-crossterm = { version = "0.28", default-features = false }
+crossterm = { version = "0.29", default-features = false }
 dispatch = "0.2" # already in the dependency graph; Carbon input sources require the main queue
 rdev = "0.5.3"
 core-foundation = "0.9"
 core-foundation-sys = "0.8"
 tray-icon = "0.24"
-tao = "0.35"
+tao = "0.37.2"
 cocoa = "0.24"
 objc = "0.2"  # needed for raw msg_send! to NSAlert (cocoa 0.24 does not expose NSAlert); see src/platform/tray.rs
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.61.3", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_UI_Accessibility"] }
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_UI_Accessibility"] }
 rdev = "0.5.3"
 tray-icon = "0.24"
-tao = "0.35"
+tao = "0.37.2"
 winapi = { version = "0.3", features = [
     "winuser", "windef", "wingdi",
     # Reattaching the parent console at startup so the banner can print even
@@ -99,6 +101,7 @@ winapi = { version = "0.3", features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.27", features = ["socket"] } # nonblocking compositor connects
 evdev = "0.13.2"
 wayland-client = "0.31.14"
 wayland-protocols-misc = { version = "0.3.12", features = ["client"] }

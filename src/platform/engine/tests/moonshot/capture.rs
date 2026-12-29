@@ -97,3 +97,54 @@ fn snapshots_spill_without_losing_the_word_or_its_separator() {
         assert_eq!(s.engine.lock().keys.len(), length);
     }
 }
+
+#[test]
+#[ignore = "compare allocation counts and offer order on a warm completion request"]
+fn benchmark_completion_allocations() {
+    use crate::dictionary::{en_dict, en_freq, he_dict, he_freq};
+    for &prefix in crate::benchmarks::COMPLETION_PREFIXES {
+        let (dict, freq) = if prefix.is_ascii() {
+            (en_dict(), en_freq())
+        } else {
+            (he_dict(), he_freq())
+        };
+        let offers = || {
+            crate::complete::completions_with(
+                prefix,
+                dict,
+                freq,
+                crate::config::DEFAULT_COMPLETE_MIN_LEN,
+                crate::config::DEFAULT_COMPLETE_MAX_RANK,
+            )
+        };
+        let expected = offers();
+        COUNT.set(Some(0));
+        let actual = offers();
+        let allocations = COUNT.replace(None).unwrap();
+        assert_eq!(expected, actual);
+        eprintln!("prefix={prefix} allocations={allocations} offers={actual:?}");
+    }
+}
+
+#[test]
+#[ignore = "run alone to measure the opt-in timing path with synthetic keys"]
+fn benchmark_timing_allocations() {
+    let pair = |index: u64| {
+        let key = ['a', 'b'][(index % 2) as usize];
+        let time = SystemTime::UNIX_EPOCH + Duration::from_millis(index * 70);
+        crate::personal::record_key_press(key.into(), time);
+        crate::personal::record_key_release(key.into(), time + Duration::from_millis(40));
+    };
+    for i in 0..300 {
+        pair(i);
+    }
+    COUNT.set(Some(0));
+    let start = Instant::now();
+    for i in 300..20_300 {
+        pair(i);
+    }
+    let elapsed = start.elapsed();
+    let allocations = COUNT.replace(None).unwrap();
+    assert_eq!(allocations, 0);
+    eprintln!("timing n=20000 allocations={allocations} elapsed={elapsed:?}");
+}

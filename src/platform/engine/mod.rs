@@ -28,8 +28,23 @@ mod word_buffer;
 
 pub use gesture_detector::{DOUBLE_TAP_WINDOW, TAP_MAX};
 pub use injection::{Injection, Plan};
-pub use platform::{Feedback, Platform, Preview, Selection, MAX_SELECTION_BYTES};
+pub use platform::{Feedback, Platform, Preview, Selection, TimingKey, MAX_SELECTION_BYTES};
 pub use word_buffer::{reading, AppState, Cycle, LastAction, LastFix, LastSkip, Typed};
+
+// Resource exhaustion must never unwind through a native input callback.
+// Tests fail one launch on the calling thread without exhausting OS resources.
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_LAUNCH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn launch(task: impl FnOnce() + Send + 'static) -> bool {
+    #[cfg(test)]
+    if FAIL_NEXT_LAUNCH.replace(false) {
+        return false;
+    }
+    std::thread::Builder::new().spawn(task).is_ok()
+}
 
 /// Everything a listener needs, in one handle: the state, the dictionaries, the
 /// on/off switch and whatever injection holds.
@@ -85,13 +100,18 @@ impl<P: Platform> Engine<P> {
     }
 
     #[cfg(any(target_os = "macos", test))]
-    pub fn preview_ready(&self, generation: u64) -> bool {
+    pub fn preview_ready(&self, generation: u64, choices: &Preview) -> bool {
         let mut st = self.lock();
         if st.generation != generation {
             return false;
         }
         if let Some(cycle) = st.cycle.as_mut().filter(|cycle| cycle.preview) {
-            cycle.preview_ready = true;
+            // More taps can land between dispatching and displaying a page.
+            // An old callback must never acknowledge a still-invisible choice.
+            if !choices.matches(cycle) {
+                return false;
+            }
+            cycle.shown_index = Some(cycle.index);
             return true;
         }
         false
@@ -144,7 +164,7 @@ impl<P: Platform> Engine<P> {
         self.lock()
             .cycle
             .as_ref()
-            .is_some_and(|cycle| cycle.preview && cycle.preview_ready)
+            .is_some_and(|cycle| cycle.preview && cycle.shown_index.is_some())
     }
 
     /// Defer the physical acceptance key only when a visible choice starts an edit.
@@ -154,7 +174,7 @@ impl<P: Platform> Engine<P> {
         if !st
             .cycle
             .as_ref()
-            .is_some_and(|cycle| cycle.preview && cycle.preview_ready)
+            .is_some_and(|cycle| cycle.preview && cycle.shown_index.is_some())
         {
             return None;
         }

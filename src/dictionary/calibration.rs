@@ -427,7 +427,18 @@ fn continuation_report() {
         ("שלחתי לך", "מכתב שאלה סרטון תשובה"),
         ("קבענו", "מקום מועד תאריך"),
     ];
+    let agreement = [
+        ("שלחתי לכם", "הודעות קבצים תמונות"),
+        ("שולח לך את", "ההודעות ההודעה הקובץ התמונות"),
+        ("book both", "tables rooms flights"),
+        ("made those", "payments changes decisions"),
+        ("check these", "calendars inboxes emails"),
+        ("send me an", "address email"),
+        ("send me a", "link file message photo"),
+        ("send me an updated", "link file message photo"),
+    ];
     for (name, group) in [
+        ("agreement", agreement.as_slice()),
         ("expected", phrases.as_slice()),
         ("other", alternatives.as_slice()),
     ] {

@@ -6,7 +6,72 @@ use crate::types::Language;
 
 const MAX_CONTEXT_WORDS: usize = 16;
 
-pub const EXAMPLES: &[&str] = &["recieve", "xocmputer", "akuo", "תודדה"];
+pub const EXAMPLES: &[&str] = &["recieve", "xocmputer", "akuo", "thbyrbhy", "תודדה"];
+
+pub fn example_is_hebrew(index: usize) -> bool {
+    EXAMPLES
+        .get(index)
+        .is_some_and(|word| word.chars().any(|c| ('א'..='ת').contains(&c)))
+}
+
+/// Keep the dictionary off the UI thread. A newer selection replaces the
+/// receiver, so a late worker can never overwrite the newly selected example.
+#[derive(Default)]
+pub struct LivePreview {
+    pub text: String,
+    request: Option<(usize, bool, std::sync::Arc<crate::config::Config>)>,
+    pending: Option<std::sync::mpsc::Receiver<String>>,
+}
+
+impl LivePreview {
+    pub fn update(
+        &mut self,
+        index: usize,
+        hebrew: bool,
+        config: &std::sync::Arc<crate::config::Config>,
+        wake: impl FnOnce() + Send + 'static,
+    ) {
+        use std::sync::{mpsc, Arc};
+        if !self
+            .request
+            .as_ref()
+            .is_some_and(|(i, h, old)| (*i, *h) == (index, hebrew) && Arc::ptr_eq(old, config))
+        {
+            self.request = Some((index, hebrew, Arc::clone(config)));
+            let word = EXAMPLES.get(index).copied().unwrap_or(EXAMPLES[0]);
+            let layout = if hebrew {
+                Language::Hebrew
+            } else {
+                Language::English
+            };
+            let (send, receive) = mpsc::channel();
+            self.pending = Some(receive);
+            self.text = "Checking example…".into();
+            let _ = std::thread::Builder::new().spawn(move || {
+                let result = match preview(word, layout, None) {
+                    Ok((after, reason, _)) if after == word => {
+                        format!("Unchanged · \u{2068}{word}\u{2069}\n{reason}")
+                    }
+                    Ok((after, reason, _)) => {
+                        format!("\u{2068}{word}\u{2069} becomes \u{2068}{after}\u{2069}\n{reason}")
+                    }
+                    Err(error) => error,
+                };
+                if send.send(result).is_ok() {
+                    wake();
+                }
+            });
+        }
+        if let Some(receive) = &self.pending {
+            match receive.try_recv() {
+                Ok(result) => self.text = result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => self.text = "Preview unavailable.".into(),
+            }
+            self.pending = None;
+        }
+    }
+}
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut word = None;
@@ -197,6 +262,28 @@ fn readings(c: char) -> Option<(char, char, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_preview_discards_an_old_request_and_keeps_the_current_result() {
+        use std::sync::{mpsc, Arc};
+        let config = Arc::new(crate::config::Config::default());
+        let mut live = LivePreview::default();
+        let (old_tx, old_rx) = mpsc::channel();
+        live.request = Some((0, false, Arc::clone(&config)));
+        live.pending = Some(old_rx);
+        let (wake, ready) = mpsc::channel();
+        let next = EXAMPLES.iter().position(|&word| word == "akuo").unwrap();
+        live.update(next, false, &config, move || {
+            let _ = wake.send(());
+        });
+        assert!(old_tx.send("old preview".into()).is_err());
+        ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        live.update(next, false, &config, || panic!("unexpected refresh"));
+        assert!(live.pending.is_none());
+        assert!(live.text.contains("akuo"), "{}", live.text);
+    }
 
     #[test]
     fn declaration_and_prose_distinguish_the_same_physical_input() {

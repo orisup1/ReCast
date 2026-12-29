@@ -197,6 +197,12 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda start: Non
                                       prefix=expected[:offset], allow_typing=allow_typing)
 
     begin(start)
+    # The last caret/selection query can dispatch an IME commit without
+    # changing the character count. Bind the first write to the full suffix
+    # and the original field once more after those calls.
+    if (not valid() or target.caret() != caret or target.has_selection()
+            or not range_matches(target, start, expected, valid)):
+        return False
     if inserted:
         if not target.insert(position, added):
             return False
@@ -207,6 +213,10 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda start: Non
                 or not valid() or target.character_count() != count + inserted or not valid()):
             if insertion_matches(allow_typing=True):
                 target.delete(position, position + inserted)
+            return False
+        # A same-size change during the caret query can leave stale
+        # deletion offsets. Never remove text from an unverified range.
+        if not insertion_matches():
             return False
         # The intermediate text is already the verified final result.
         if remove_start == remove_end and after_insert == caret + inserted:
@@ -323,7 +333,11 @@ def gtk_tint(gi, wayland):
             widget.set_opacity(alpha)
             return elapsed < .650
 
-        window.add_tick_callback(tick)
+        if Gtk.Settings.get_default().get_property('gtk-enable-animations'):
+            window.add_tick_callback(tick)
+        else:
+            # The edit's existing expiry timer also dismisses static feedback.
+            window.set_opacity(.89 if badge else .24)
         window.show()
         return window
     return show
@@ -494,6 +508,8 @@ def main():
                             x, y, width, height = rect
                             left = x if badge == 'HE' else x + width - 30
                             label = renderer(left, y + height + 3, 30, 18, badge=badge)
+                            if label is None:
+                                label = renderer(left, y - 21, 30, 18, badge=badge)
                             if label is not None:
                                 overlays.append(label)
         except Exception:

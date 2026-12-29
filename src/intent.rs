@@ -53,7 +53,16 @@ impl Model {
         Some((fields.next()?.parse().ok()?, fields.next()?.parse().ok()?))
     }
 
-    fn successors(self, context: &str) -> impl Iterator<Item = (&'static str, u32, u32)> {
+    fn retained(self, word: &str) -> Option<(u64, usize)> {
+        if word.contains(' ') {
+            return None;
+        }
+        let mut fields = self.0[self.lower_bound(word)..].lines().next()?.split('\t');
+        (fields.next()? == word).then_some(())?;
+        Some((fields.nth(2)?.parse().ok()?, fields.next()?.parse().ok()?))
+    }
+
+    fn successors(self, context: &str) -> impl Iterator<Item = (&'static str, u32, u32, u32)> {
         let prefix = format!("{context} ");
         self.0[self.lower_bound(&prefix)..]
             .lines()
@@ -72,7 +81,14 @@ impl Model {
                     || self.row(word).map_or(1, |(count, _)| count),
                     |value| value.parse().expect("prepared unigram count"),
                 );
-                Some((word, count, unigram))
+                Some((
+                    word,
+                    count,
+                    unigram,
+                    fields
+                        .next()
+                        .map_or(0, |v| v.parse().expect("prepared bigram count")),
+                ))
             })
     }
 }
@@ -185,6 +201,8 @@ enum Determiner {
     #[default]
     Any,
     Singular,
+    ArticleVowel,
+    ArticleConsonant,
     Plural,
     Definite,
 }
@@ -197,26 +215,28 @@ struct Continuations {
 
 impl Continuations {
     fn supports(self, word: &str) -> bool {
-        if self.targets.is_empty() {
+        let Some(first) = self.targets.first() else {
+            return false;
+        };
+        if first.is_ascii() != word.is_ascii() {
             return false;
         }
-        // Score only forms already admitted by the spelling search. Do not
-        // generate or change the number of a candidate.
-        if matches!(self.determiner, Determiner::Any) && self.targets.contains(&word) {
+        // Try the whole noun first. The first ה of הודעות belongs to the
+        // noun itself, while ההודעות also has a definite article.
+        if !matches!(self.determiner, Determiner::Definite) && self.supports_noun(word) {
             return true;
         }
-        let word = if matches!(self.determiner, Determiner::Definite) {
-            let Some(noun) = word.strip_prefix('ה') else {
-                return false;
-            };
-            noun
-        } else if matches!(self.determiner, Determiner::Any) {
-            word.strip_prefix('ה').unwrap_or(word)
-        } else {
-            word
-        };
+        matches!(self.determiner, Determiner::Any | Determiner::Definite)
+            && word
+                .strip_prefix('ה')
+                .is_some_and(|noun| self.supports_noun(noun))
+    }
+
+    fn supports_noun(self, word: &str) -> bool {
+        // Only score forms already admitted by the spelling search.
         let singular = match word {
             "addresses" => "address",
+            "inboxes" => "inbox",
             "קישורים" => "קישור",
             "הודעות" => "הודעה",
             "תמונות" => "תמונה",
@@ -228,12 +248,22 @@ impl Continuations {
             "תורים" => "תור",
             "links" | "files" | "emails" | "messages" | "photos" | "documents" | "windows"
             | "tabs" | "tickets" | "meetings" | "calls" | "fields" | "forms" | "books"
-            | "games" | "cards" | "rooms" | "flights" => &word[..word.len() - 1],
+            | "games" | "cards" | "rooms" | "flights" | "tables" | "payments" | "changes"
+            | "decisions" | "minutes" | "chances" | "calendars" | "breaks" => {
+                &word[..word.len() - 1]
+            }
             _ => word,
         };
         let plural = singular != word || word == "details";
         match self.determiner {
-            Determiner::Singular if plural => false,
+            Determiner::Singular | Determiner::ArticleVowel | Determiner::ArticleConsonant
+                if plural =>
+            {
+                false
+            }
+            // These closed noun lists contain no silent-h or initial /juː/ exceptions.
+            Determiner::ArticleVowel if !word.starts_with(['a', 'e', 'i', 'o', 'u']) => false,
+            Determiner::ArticleConsonant if word.starts_with(['a', 'e', 'i', 'o', 'u']) => false,
             Determiner::Plural if !plural => false,
             _ => self.targets.contains(&singular),
         }
@@ -392,6 +422,8 @@ fn conversational_targets(words: &VecDeque<String>) -> Continuations {
     Continuations {
         targets,
         determiner: match determiner {
+            Some("a") if modifier.is_none() => Determiner::ArticleConsonant,
+            Some("an") if modifier.is_none() => Determiner::ArticleVowel,
             Some("a" | "an" | "this" | "that") => Determiner::Singular,
             Some("both" | "those" | "these") => Determiner::Plural,
             Some("את") => Determiner::Definite,
@@ -582,7 +614,24 @@ impl Context {
             return;
         }
         let mut baseline_backoff = 1.0;
+        let mut sparse = None;
+        let mut vocabulary = 0;
         for (index, (context, total)) in self.suffixes.iter().enumerate() {
+            let denominator = f64::from(*total) + SMOOTHING;
+            // Bundled unigrams carry the exact mass surviving pruning. A
+            // custom model without this column follows the dense path below.
+            if index == 0 {
+                if let Some((mass, size)) = self.model.retained(context) {
+                    if size > MAX_SUCCESSORS {
+                        return;
+                    }
+                    sparse = Some(denominator);
+                    vocabulary = size;
+                    baseline_backoff = 1.0 - mass as f64 / denominator;
+                    self.backoff = baseline_backoff;
+                    continue;
+                }
+            }
             let successors: Vec<_> = self
                 .model
                 .successors(context)
@@ -595,9 +644,8 @@ impl Context {
             }
             let retained: u64 = successors
                 .iter()
-                .map(|(_, count, _)| u64::from(*count))
+                .map(|(_, count, _, _)| u64::from(*count))
                 .sum();
-            let denominator = f64::from(*total) + SMOOTHING;
             // Counts omitted by pruning (and sentence-final contexts) carry
             // no evidence about the next word. Return their probability mass
             // to the shorter context instead of treating it as negative evidence.
@@ -606,15 +654,26 @@ impl Context {
             for likelihood in self.likelihoods.values_mut() {
                 likelihood.conditional *= discount;
             }
-            for (word, count, unigram) in successors {
-                let likelihood = self.likelihoods.entry(word).or_default();
-                likelihood.unigram = unigram;
+            for (word, count, unigram, bigram) in successors {
+                let likelihood = self.likelihoods.entry(word).or_insert_with(|| {
+                    if sparse.is_none() || bigram == 0 {
+                        vocabulary += 1;
+                    }
+                    // A newly encountered word has so far received only
+                    // discounted baseline evidence, including shorter orders.
+                    let baseline = sparse.map_or(0.0, |d| f64::from(bigram) / d);
+                    Likelihood {
+                        baseline,
+                        conditional: baseline * (self.backoff / baseline_backoff),
+                        unigram,
+                    }
+                });
                 likelihood.conditional += f64::from(count) / denominator;
-                if self.likelihoods.len() > MAX_SUCCESSORS {
+                if vocabulary > MAX_SUCCESSORS {
                     break;
                 }
             }
-            if self.likelihoods.len() > MAX_SUCCESSORS {
+            if vocabulary > MAX_SUCCESSORS {
                 // Fall back uniformly instead of biasing a truncated vocabulary.
                 self.likelihoods.clear();
                 self.backoff = 1.0;
@@ -754,6 +813,18 @@ mod tests {
         assert!(supports("שלחו לי את", "ההודעה"));
         assert!(!supports("שלחו לי את", "הודעה"));
         assert!(supports("שלחו לי", "הודעה"));
+        assert!(supports("שולחת לכם", "הודעות"));
+        assert!(supports("שולחת לכם את", "ההודעות"));
+        assert!(!supports("שולחת לכם את", "הודעות"));
+        assert!(supports("book both", "tables"));
+        assert!(supports("check those", "inboxes"));
+        assert!(!supports("made this", "decisions"));
+        assert!(supports("send me an", "address"));
+        assert!(!supports("send me a", "email"));
+        assert!(!supports("send me an", "link"));
+        assert!(supports("send me an updated", "link"));
+        assert!(!supports("send me the", "הfile"));
+        assert!(!supports("send לי", "files"));
         assert!(!supports("sent me the wrong", "link"));
         assert!(!supports("sent me the", "line"));
     }
@@ -1009,6 +1080,42 @@ mod tests {
     }
 
     #[test]
+    fn sparse_predictions_match_dense_interpolation_in_both_languages() {
+        let mut raw = include_str!("intent_counts.tsv");
+        while raw.starts_with('#') {
+            raw = raw.split_once('\n').unwrap().1;
+        }
+        let mut checked = 0;
+        for key in Model::bundled()
+            .0
+            .lines()
+            .filter_map(|row| row.split_once('\t')?.0.rsplit_once(' ').map(|p| p.0))
+            .filter(|prefix| prefix.contains(' '))
+            .step_by(97)
+        {
+            let mut sparse = Context::default();
+            let mut dense = Context::with_model(raw);
+            for word in key.split(' ') {
+                sparse.observe(word.into());
+                dense.observe(word.into());
+            }
+            for word in dense
+                .likelihoods
+                .keys()
+                .copied()
+                .chain(["unknown", "אלמוני"])
+            {
+                assert!(
+                    (sparse.factor(word) - dense.factor(word)).abs() < 1e-10,
+                    "{key} {word}"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 1000);
+    }
+
+    #[test]
     fn bundled_model_is_sorted_searchable_and_keeps_true_denominators() {
         let model = Model::bundled();
         let mut source = include_str!("intent_counts.tsv")
@@ -1029,13 +1136,26 @@ mod tests {
             orders[order - 1] += 1;
             assert_eq!(model.row(key), Some((count, total)));
             let original = source.next().unwrap();
+            assert_eq!(original, format!("{key}\t{count}\t{total}"));
             if let Some((prefix, word)) = key.rsplit_once(' ') {
                 assert_eq!(model.row(prefix).unwrap().0, total);
-                let (raw, unigram) = row.rsplit_once('\t').unwrap();
-                assert_eq!(raw, original);
-                assert_eq!(unigram.parse::<u32>().unwrap(), model.row(word).unwrap().0);
-            } else {
-                assert_eq!(row, original);
+                assert_eq!(
+                    fields.next().unwrap().parse::<u32>().unwrap(),
+                    model.row(word).unwrap().0
+                );
+                if let Some((_, last)) = prefix.rsplit_once(' ') {
+                    let bigram = format!("{last} {word}");
+                    assert_eq!(
+                        fields.next().unwrap().parse::<u32>().unwrap(),
+                        model.row(&bigram).map_or(0, |r| r.0)
+                    );
+                }
+            } else if let Some((mass, size)) = model.retained(key) {
+                let counts: Vec<_> = model
+                    .successors(key)
+                    .map(|entry| u64::from(entry.1))
+                    .collect();
+                assert_eq!((mass, size), (counts.iter().sum(), counts.len()));
             }
         }
         assert_eq!(source.next(), None);

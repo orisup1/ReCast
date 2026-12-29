@@ -73,7 +73,11 @@ fn usable(rect: NSRect, units: isize) -> bool {
     // Reject caret-sized answers and editors returning the whole field.
     let width = rect.size.width;
     let height = rect.size.height;
-    width >= 2. && width <= (units as f64 * height * 1.5).min(1200.) && height <= 100.
+    rect.origin.x.is_finite()
+        && rect.origin.y.is_finite()
+        && (2.0..=100.0).contains(&height)
+        && width >= 2.
+        && width <= (units as f64 * height * 1.5).min(1200.)
 }
 
 // Called from the main run loop on navigation, clicks and shutdown.
@@ -109,24 +113,51 @@ unsafe fn present(rect: NSRect, spotlight: bool, feedback: Feedback) {
     );
     let tint = panel_for(frame, spotlight, feedback.undo, None);
     let badge = feedback.badge().map_or(nil, |label| {
-        let x = if label == "HE" {
-            frame.origin.x
-        } else {
-            frame.origin.x + frame.size.width - 28.
-        };
-        let y = if frame.origin.y >= 24. {
-            frame.origin.y - 21.
-        } else {
-            frame.origin.y + frame.size.height + 3.
-        };
-        panel_for(
-            NSRect::new(NSPoint::new(x, y), NSSize::new(28., 18.)),
-            spotlight,
-            false,
-            Some(label),
-        )
+        let count: usize = msg_send![screens, count];
+        for index in 0..count {
+            let screen: id = msg_send![screens, objectAtIndex: index];
+            let visible: NSRect = msg_send![screen, visibleFrame];
+            if let Some(rect) = badge_frame(frame, visible, label) {
+                return panel_for(rect, spotlight, false, Some(label));
+            }
+        }
+        nil
     });
     PANELS.with(|slot| slot.set([tint, badge]));
+}
+
+// AppKit displays can have negative origins. Stay on the edited word's
+// display, clear of the Dock, menu bar, and the word itself.
+fn badge_frame(frame: NSRect, screen: NSRect, label: &str) -> Option<NSRect> {
+    let left = screen.origin.x;
+    let bottom = screen.origin.y;
+    let right = left + screen.size.width;
+    let top = bottom + screen.size.height;
+    let center_x = frame.origin.x + frame.size.width / 2.;
+    let center_y = frame.origin.y + frame.size.height / 2.;
+    if !(left..right).contains(&center_x)
+        || !(bottom..top).contains(&center_y)
+        || screen.size.width < 28.
+    {
+        return None;
+    }
+    let x = if label == "HE" {
+        frame.origin.x
+    } else {
+        frame.origin.x + frame.size.width - 28.
+    };
+    let below = frame.origin.y - 21.;
+    let y = if below >= bottom {
+        below
+    } else {
+        frame.origin.y + frame.size.height + 3.
+    };
+    (y + 18. <= top).then(|| {
+        NSRect::new(
+            NSPoint::new(x.clamp(left, right - 28.), y),
+            NSSize::new(28., 18.),
+        )
+    })
 }
 
 unsafe fn panel_for(frame: NSRect, spotlight: bool, undo: bool, badge: Option<&str>) -> id {
@@ -163,7 +194,7 @@ unsafe fn panel_for(frame: NSRect, spotlight: bool, undo: bool, badge: Option<&s
         let white: id = msg_send![class!(NSColor), whiteColor];
         let _: () = msg_send![field, setFont: font];
         let _: () = msg_send![field, setTextColor: white];
-        let _: () = msg_send![field, setAlignment: 1i64];
+        let _: () = msg_send![field, setAlignment: super::TEXT_CENTER];
         let _: () =
             msg_send![field, setFrame: NSRect::new(NSPoint::new(0.,1.), NSSize::new(28.,16.))];
         let _: () = msg_send![view, addSubview: field];
@@ -176,6 +207,25 @@ unsafe fn panel_for(frame: NSRect, spotlight: bool, undo: bool, badge: Option<&s
     let background: id = msg_send![color, CGColor];
     let _: () = msg_send![layer, setBackgroundColor: background];
     let _: () = msg_send![layer, setCornerRadius: 4.0f64];
+    let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+    let reduce_motion: bool = msg_send![workspace, accessibilityDisplayShouldReduceMotion];
+    let differentiate: bool = msg_send![
+        workspace,
+        accessibilityDisplayShouldDifferentiateWithoutColor
+    ];
+    if badge.is_none() && differentiate {
+        // Use a square outline on restoration and rounded corners on a fix.
+        let outline: id = msg_send![class!(NSColor), labelColor];
+        let border: id = msg_send![outline, CGColor];
+        let _: () = msg_send![layer, setBorderColor: border];
+        let _: () = msg_send![layer, setBorderWidth: 1.0f64];
+        let radius = if undo { 0.0f64 } else { 6.0f64 };
+        let _: () = msg_send![layer, setCornerRadius: radius];
+    }
+    if reduce_motion {
+        let _: () = msg_send![panel, orderFrontRegardless];
+        return panel;
+    }
     let _: () = msg_send![layer, setOpacity: 0.0f32];
     let opacity = NSString::alloc(nil).init_str("opacity").autorelease();
     let fade: id = msg_send![class!(CAKeyframeAnimation), animationWithKeyPath: opacity];
@@ -201,6 +251,17 @@ unsafe fn panel_for(frame: NSRect, spotlight: bool, undo: bool, badge: Option<&s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn badge_stays_on_its_own_display_and_above_a_low_word() {
+        let screen = NSRect::new(NSPoint::new(-900., -800.), NSSize::new(900., 760.));
+        let word = |x, y| NSRect::new(NSPoint::new(x, y), NSSize::new(18., 20.));
+        let left = badge_frame(word(-902., -798.), screen, "EN").unwrap();
+        assert_eq!((left.origin.x, left.origin.y), (-900., -775.));
+        let right = badge_frame(word(-17., -100.), screen, "HE").unwrap();
+        assert_eq!((right.origin.x, right.origin.y), (-28., -121.));
+        assert!(badge_frame(word(50., 100.), screen, "HE").is_none());
+    }
 
     #[test]
     fn tint_uses_utf16_and_preserves_internal_separators() {

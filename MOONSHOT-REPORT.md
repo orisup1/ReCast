@@ -279,6 +279,10 @@ the shared 500 ms wait from immediate single-tap undo with separate bindings.
 
 ## Wider dictionary replay
 
+**0.11.0 follow-up.** The [candidate replay](DISTRIBUTION.md#0110-candidate-verification)
+passed the larger shard after corrections to short-word and layout decisions.
+The comparison below records the earlier revisions.
+
 **One exploratory test still fails on both revisions.** Shard `0/64` of the
 [typing audit](src/platform/engine/tests/dictionary_typing.rs) drew 14,126
 entries, of which ten could not round-trip through the simulated keys. Across
@@ -560,8 +564,10 @@ python3 scripts/check_linux_replay.py --binary target/release/recast --output /t
 python3 scripts/check_linux_replay.py --binary target/release/recast --output /tmp/recast-uinput.json --rounds 8 --helper 0 --wayland 0 --spaces 1 --space-hold-ms 125
 ```
 
-Those commands exercise one field. The adversarial two-field test still needs
-a native fixture. Confirm delivery routes and repeat on X11, Sway, GNOME and
+Those commands exercise one field. For 0.11.0, use the new
+[two-field fixture](tests/native-ui.md#two-field-focus-changes-on-hyprland)
+to check same-window focus changes. Confirm delivery routes and repeat
+the manual checks on X11, Sway, GNOME and
 KDE. On macOS and Windows run the native debug and release CI commands above
 and the [UI checklist](tests/native-ui.md). Check macOS Accessibility, Input
 Monitoring, Secure Input and AX selection. On Windows additionally run

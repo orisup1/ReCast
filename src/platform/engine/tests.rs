@@ -82,11 +82,11 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     fn preview_alternatives() -> bool {
         std::env::var_os("RECAST_PREVIEW_TEST").is_some()
     }
-    fn show_preview(engine: Arc<Engine<Self>>, generation: u64, _: Preview) {
+    fn show_preview(engine: Arc<Engine<Self>>, generation: u64, choices: Preview, _: bool) {
         if std::env::var_os("RECAST_PREVIEW_FAILURE_TEST").is_some() {
             engine.cancel_preview(generation);
         } else {
-            engine.preview_ready(generation);
+            engine.preview_ready(generation, &choices);
         }
     }
     type Key = char;
@@ -883,17 +883,17 @@ fn replay_snapshot_rejects_held_suffixes_modifiers_and_cancelled_work() {
         "x"
     );
     engine.lock().focus = Some(1);
-    assert!(engine.replay_valid(&replay, generation, buffered.len()));
+    assert!(engine.replay_valid(&replay, generation, &buffered));
     engine.lock().held_keys.insert(Simulated::CTRL_LEFT);
-    assert!(!engine.replay_valid(&replay, generation, buffered.len()));
+    assert!(!engine.replay_valid(&replay, generation, &buffered));
     engine.lock().held_keys.clear();
     engine.lock().buffered_keys.push(Typed {
         key: 'y',
         shift: false,
     });
-    assert!(!engine.replay_valid(&replay, generation, buffered.len()));
+    assert!(!engine.replay_valid(&replay, generation, &buffered));
     engine.forget_everything();
-    assert!(!engine.replay_valid(&replay, generation, buffered.len()));
+    assert!(!engine.replay_valid(&replay, generation, &buffered));
     assert!(engine
         .replay_snapshot(&replay, generation, Duration::ZERO)
         .is_none());
@@ -1159,6 +1159,69 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> SessionWithPolicy<QUEUE_UNDO, V
 }
 
 #[test]
+fn replay_requires_exact_keys_case_and_live_reservation() {
+    let session = Session::new();
+    let engine = &session.engine;
+    let generation = engine.lock().generation;
+    let suffix = [Typed {
+        key: 'x',
+        shift: false,
+    }];
+    {
+        let mut st = engine.lock();
+        st.is_replacing = true;
+        st.replacement_generation = generation;
+        st.buffered_keys.push(suffix[0]);
+    }
+    assert!(engine.buffer_matches(generation, &suffix));
+    assert!(!engine.buffer_matches(
+        generation,
+        &[Typed {
+            key: 'y',
+            shift: false
+        }]
+    ));
+    assert!(!engine.buffer_matches(
+        generation,
+        &[Typed {
+            key: 'x',
+            shift: true
+        }]
+    ));
+    engine.forget_everything();
+    assert!(!engine.buffer_matches(generation, &[]));
+    let next = engine.lock().generation;
+    assert!(!engine.buffer_matches(next, &[]));
+}
+
+#[test]
+fn worker_launch_failure_reopens_capture_and_allows_retry() {
+    let session = Session::new();
+    let engine = &session.engine;
+    FAIL_NEXT_LAUNCH.set(true);
+    engine.rescue_selection(engine.lock(), 1);
+    assert!(!engine.lock().is_replacing);
+    assert!(!engine.lock().selection_replacing);
+    assert!(!engine.injector.injecting.load(Ordering::Relaxed));
+    assert!(session.ready.try_recv().is_err());
+
+    FAIL_NEXT_LAUNCH.set(true);
+    engine.queue_suggestion(engine.lock(), true);
+    assert!(!engine.lock().suggestion_worker);
+    assert!(engine.lock().suggestion_requests.is_empty());
+
+    FAIL_NEXT_LAUNCH.set(true);
+    engine.lock().speculate = true;
+    engine.ensure_word_check_worker();
+    assert!(!engine.lock().word_check_worker);
+    assert!(engine.word_worker.get().is_none());
+    engine.lock().speculate = true;
+    engine.ensure_word_check_worker();
+    session.checks_ready();
+    assert!(engine.word_worker.get().is_some());
+}
+
+#[test]
 fn command_modifiers_cancel_pending_keycode_replacement() {
     const CHILD: &str = "RECAST_COMMAND_MODIFIER_TEST";
     if std::env::var_os(CHILD).is_none() {
@@ -1239,13 +1302,13 @@ fn command_modifiers_cancel_pending_keycode_replacement() {
         s.pending();
         let generation = s.engine.lock().generation;
         let replay = ['r', ' '];
-        assert!(s.engine.replay_valid(&replay, generation, 0));
+        assert!(s.engine.replay_valid(&replay, generation, &[]));
         FOCUS.store(2, Ordering::SeqCst);
-        assert!(!s.engine.replay_valid(&replay, generation, 0));
+        assert!(!s.engine.replay_valid(&replay, generation, &[]));
         FOCUS.store(1, Ordering::SeqCst);
-        assert!(s.engine.replay_valid(&replay, generation, 0));
+        assert!(s.engine.replay_valid(&replay, generation, &[]));
         s.type_text("x");
-        assert!(!s.engine.replay_valid(&replay, generation, 0));
+        assert!(!s.engine.replay_valid(&replay, generation, &[]));
         s.finish();
         assert_eq!(s.text(), "receive x");
     }
@@ -1910,7 +1973,7 @@ fn explicit_requests_and_continued_typing_work_across_native_boundaries() {
         let mut st = s.engine.lock();
         st.cycle = Some(Cycle {
             preview: false,
-            preview_ready: false,
+            shown_index: None,
             typed: st.keys.to_vec(),
             trailing_spaces: Vec::new(),
             candidates: candidates.clone(),
@@ -3634,6 +3697,68 @@ fn retained_bilingual_repairs_keep_their_layout_and_undo() {
             assert_eq!(s.text(), "thbyrbhy ");
             assert_eq!(Simulated::current_layout(), Some(Language::English));
             assert_eq!(crate::personal::personal_correction("thbyrbhy"), None);
+        }
+    }
+}
+
+#[test]
+fn spelling_tap_rescues_a_wrong_layout_typo_before_speculative_local_alternatives() {
+    const CHILD: &str = "RECAST_MANUAL_REPAIR_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        for preview in [false, true] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", "platform::engine::tests::spelling_tap_rescues_a_wrong_layout_typo_before_speculative_local_alternatives", "--nocapture"]).env(CHILD, "1");
+            if preview {
+                command.env("RECAST_PREVIEW_TEST", "1");
+            }
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    }
+    ALLOW_LAYOUT_SWITCH.store(true, Ordering::SeqCst);
+    let preview = Simulated::preview_alternatives();
+    for (source, physical, target) in [
+        (Language::English, "thbyrbhy", "אינטרנט"),
+        (Language::Hebrew, "recieve", "receive"),
+    ] {
+        for spaces in ["", "  "] {
+            SIMULATED_LAYOUT.store(usize::from(source == Language::Hebrew), Ordering::SeqCst);
+            let s = Session::new();
+            *lock_forgiving(&s.engine.control.manual_only_apps) = vec!["editor".into()];
+            s.type_text(&format!("{physical}{spaces}"));
+            let original = s.text();
+            assert_eq!(s.engine.control.fixed_count(), 0);
+            s.tap(Simulated::SHIFT_LEFT);
+            if preview {
+                assert_eq!(s.text(), original);
+                assert_eq!(Simulated::current_layout(), Some(source));
+                assert!(
+                    s.engine.commit_preview().is_some(),
+                    "no preview for {original}"
+                );
+            }
+            assert!(s.engine.lock().is_replacing, "no repair for {original}");
+            s.pending();
+            s.finish();
+            assert_eq!(s.text(), format!("{target}{spaces}"));
+            assert_eq!(Simulated::current_layout(), Some(source.other()));
+            assert!(s.engine.control.history()[0]
+                .details
+                .contains("other keyboard layout"));
+            s.undo();
+            s.pending();
+            s.finish();
+            assert_eq!(s.text(), original);
+            assert_eq!(Simulated::current_layout(), Some(source));
+            let entry = s.engine.control.history().remove(0);
+            assert!(entry.paused_word().is_some());
+            entry.resume_word();
+            assert!(entry.paused_word().is_none());
         }
     }
 }
@@ -7113,7 +7238,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
                 let mut st = cycle_session.engine.lock();
                 st.cycle = Some(Cycle {
                     preview: false,
-                    preview_ready: false,
+                    shown_index: None,
                     typed: st.keys.to_vec(),
                     trailing_spaces: Vec::new(),
                     candidates: offers.iter().map(|text| (*text).into()).collect(),
@@ -7169,7 +7294,7 @@ fn typing_correction_undo_and_interrupted_replacements() {
         let mut st = s.engine.lock();
         st.cycle = Some(Cycle {
             preview: false,
-            preview_ready: false,
+            shown_index: None,
             typed: st.keys.to_vec(),
             trailing_spaces: Vec::new(),
             candidates: vec!["by the way".into(), "between".into()],
@@ -7483,13 +7608,12 @@ fn typing_correction_undo_and_interrupted_replacements() {
     assert_eq!(s.engine.control.practice_stage.load(Ordering::Relaxed), 2);
     assert!(!crate::complete::suppressed("akuo"));
     assert!(!crate::complete::learned("akuo"));
-    s.engine.mouse_click();
-    s.engine.injector.text.lock().unwrap().clear();
-    s.type_text(" keyb");
+    // The undo restores its separator. Keep typing without moving focus.
+    s.type_text("keyb");
     s.tap(Simulated::SHIFT_RIGHT);
     s.pending();
     s.finish();
-    assert_eq!(s.text(), " keyboard");
+    assert_eq!(s.text(), "akuo keyboard");
     assert_eq!(s.engine.control.practice_stage.load(Ordering::Relaxed), 3);
     assert_eq!(s.engine.control.fixed_count(), 0);
     assert_eq!(s.engine.control.undo_count(), 0);
@@ -8363,7 +8487,7 @@ fn explicit_correction_is_separate_and_restores_original_text() {
         let mut state = session.engine.lock();
         state.cycle = Some(Cycle {
             preview: false,
-            preview_ready: false,
+            shown_index: None,
             typed: state.keys.to_vec(),
             trailing_spaces: Vec::new(),
             candidates: vec!["by the waay".into()],
@@ -8669,8 +8793,51 @@ fn spelling_preview_is_passive_and_commits_only_on_trusted_typing() {
             assert!(Instant::now() < deadline);
             thread::yield_now();
         }
-        assert!(s.engine.lock().cycle.as_ref().unwrap().preview_ready);
+        assert!(s
+            .engine
+            .lock()
+            .cycle
+            .as_ref()
+            .unwrap()
+            .shown_index
+            .is_some());
     };
+    // The worker has advanced, but the new native highlight has not
+    // arrived. A late callback must not acknowledge the invisible offer.
+    let delayed = Session::new();
+    delayed.type_text("helo");
+    preview(&delayed);
+    let (generation, stale, visible) = {
+        let mut st = delayed.engine.lock();
+        let generation = st.generation;
+        let cycle = st.cycle.as_mut().unwrap();
+        let stale = Preview::new(
+            &cycle.candidates,
+            "helo".into(),
+            cycle.index,
+            cycle.resume_index,
+        );
+        let visible = cycle.candidates[cycle.index].clone();
+        cycle.index += 1;
+        (generation, stale, visible)
+    };
+    assert!(!delayed.engine.preview_ready(generation, &stale));
+    delayed.type_text(" ");
+    delayed.pending();
+    delayed.finish();
+    assert_eq!(delayed.text(), format!("{visible} "));
+    // The panel hides on acceptance, even if the OS can no longer tell
+    // us which layout is active. A following key must not commit it.
+    let lost_layout = Session::new();
+    lost_layout.type_text("hte");
+    preview(&lost_layout);
+    SIMULATED_LAYOUT.store(2, Ordering::SeqCst);
+    assert!(lost_layout.engine.commit_preview().is_none());
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    assert!(lost_layout.engine.commit_preview().is_none());
+    assert!(lost_layout.engine.lock().cycle.is_none());
+    assert_eq!(lost_layout.text(), "hte");
+
     // Accepting a preview with Space ends that cycle. A new request targets
     // the accepted word and must preserve the separator under the caret.
     let accepted = Session::new();
@@ -8723,7 +8890,7 @@ fn spelling_preview_is_passive_and_commits_only_on_trusted_typing() {
         let cycle = st.cycle.as_ref().unwrap();
         let reference = separate.engine.lock();
         let expected = reference.cycle.as_ref().unwrap();
-        assert!(cycle.preview_ready);
+        assert!(cycle.shown_index.is_some());
         assert_eq!(
             (cycle.index, cycle.resume_index),
             (expected.index, expected.resume_index)
@@ -8864,7 +9031,10 @@ fn spelling_preview_is_passive_and_commits_only_on_trusted_typing() {
     preview(&s);
     let generation = s.engine.lock().generation;
     s.engine.mouse_click();
-    assert!(!s.engine.preview_ready(generation));
+    assert!(!s.engine.preview_ready(
+        generation,
+        &Preview::new(&["hello".into()], "helo".into(), 0, 0)
+    ));
     assert_eq!(s.text(), "helo");
     let spaced = Session::new();
     spaced.type_text("hello  ");
@@ -9222,14 +9392,14 @@ fn fetched_input_batches_must_finish_before_replay_is_frozen() {
     let s = Session::new();
     s.engine.lock().focus = Some(1);
     let generation = s.engine.lock().generation;
-    assert!(s.engine.replay_valid(&[], generation, 0));
+    assert!(s.engine.replay_valid(&[], generation, &[]));
     CAPTURE_PENDING.store(true, Ordering::SeqCst);
     assert!(!s.engine.wait_for_capture(generation, Duration::ZERO));
     assert!(s
         .engine
         .replay_snapshot(&[], generation, Duration::ZERO)
         .is_none());
-    assert!(!s.engine.replay_valid(&[], generation, 0));
+    assert!(!s.engine.replay_valid(&[], generation, &[]));
     // Finish dispatching keys that the app already received before the reader woke.
     s.engine.lock().buffered_keys.push(Typed {
         key: ' ',
@@ -9243,7 +9413,7 @@ fn fetched_input_batches_must_finish_before_replay_is_frozen() {
         .unwrap();
     assert_eq!(snapshot.len(), 1);
     assert_eq!(snapshot[0].key, ' ');
-    assert!(s.engine.replay_valid(&[], generation, 1));
+    assert!(s.engine.replay_valid(&[], generation, &snapshot));
     s.engine.forget_everything();
     assert!(!s.engine.wait_for_capture(generation, Duration::ZERO));
 }
@@ -9572,7 +9742,7 @@ fn first_suggestion_tap_survives_an_automatic_replacement() {
                             .lock()
                             .cycle
                             .as_ref()
-                            .is_some_and(|cycle| cycle.preview_ready)
+                            .is_some_and(|cycle| cycle.shown_index.is_some())
                         {
                             assert!(Instant::now() < deadline, "queued preview did not appear");
                             thread::sleep(Duration::from_millis(1));
@@ -9620,7 +9790,7 @@ fn first_suggestion_tap_survives_an_automatic_replacement() {
         .lock()
         .cycle
         .as_ref()
-        .is_some_and(|cycle| cycle.preview_ready)
+        .is_some_and(|cycle| cycle.shown_index.is_some())
     {
         assert!(
             Instant::now() < deadline,
@@ -9700,7 +9870,7 @@ fn unavailable_preview_preserves_typing_and_automatic_correction() {
         .lock()
         .cycle
         .as_ref()
-        .is_some_and(|cycle| cycle.preview_ready));
+        .is_some_and(|cycle| cycle.shown_index.is_some()));
     let generation = s.engine.lock().generation;
     s.engine.cancel_preview(generation);
     assert!(s.engine.lock().cycle.is_none());

@@ -156,20 +156,22 @@ fn benchmark_spelling_correction() {
     report("spelling correction", iterations, started);
 }
 
+pub(crate) const COMPLETION_PREFIXES: &[&str] = &[
+    "he",
+    "hel",
+    "keyb",
+    "keybaot",
+    "commnuic",
+    "אוניבסוט",
+    "corr",
+    "comp",
+    "zzz",
+];
+
 #[test]
 #[ignore = "microbenchmark; run with `make bench`"]
 fn benchmark_completion_candidates() {
-    let prefixes = [
-        "he",
-        "hel",
-        "keyb",
-        "keybaot",
-        "commnuic",
-        "אוניבסוט",
-        "corr",
-        "comp",
-        "zzz",
-    ];
+    let prefixes = COMPLETION_PREFIXES;
     let iterations = 20_000;
     let started = Instant::now();
     for i in 0..iterations {

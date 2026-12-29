@@ -139,6 +139,7 @@ impl Native {
             } else {
                 height
             };
+            let mut restore_focus = None;
             if self.controls.len() != elements.len()
                 || self
                     .controls
@@ -146,6 +147,12 @@ impl Native {
                     .zip(elements)
                     .any(|(a, b)| a.element.id != b.id || !a.element.kind.same_control(&b.kind))
             {
+                let current: id = msg_send![self.window, firstResponder];
+                restore_focus = self
+                    .controls
+                    .iter()
+                    .find(|control| control.value == current)
+                    .and_then(|control| control.element.focus_after_rebuild(elements));
                 self.clear();
                 for element in elements {
                     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
@@ -174,7 +181,7 @@ impl Native {
                             }
                             (menu, menu)
                         }
-                        Kind::Text => {
+                        Kind::Text(_) => {
                             let scroll: id = msg_send![class!(NSScrollView), alloc];
                             let scroll: id = msg_send![scroll, initWithFrame: frame];
                             let _: () = msg_send![scroll, setHasVerticalScroller: YES];
@@ -210,12 +217,21 @@ impl Native {
                     };
                     let font: id = if matches!(element.kind, Kind::Heading) {
                         msg_send![class!(NSFont), boldSystemFontOfSize: 18.0f64]
+                    } else if matches!(element.kind, Kind::Input) {
+                        msg_send![class!(NSFont), systemFontOfSize: 16.0f64]
                     } else {
                         msg_send![class!(NSFont), systemFontOfSize: 13.0f64]
                     };
                     let _: () = msg_send![value, setFont: font];
-                    if matches!(element.kind, Kind::Input | Kind::Choice(..) | Kind::Text) {
-                        let label = string(&element.text);
+                    // A result or log is the accessible value. Its name
+                    // stays stable as the displayed text changes.
+                    let name = match element.kind {
+                        Kind::Text(name) => Some(name),
+                        Kind::Input | Kind::Choice(..) => Some(element.text.as_str()),
+                        _ => None,
+                    };
+                    if let Some(name) = name {
+                        let label = string(name);
                         let _: () = msg_send![value, setAccessibilityLabel: label];
                         let _: () = msg_send![label, release];
                     }
@@ -250,7 +266,7 @@ impl Native {
                                 | Kind::Check(_)
                                 | Kind::Choice(..)
                                 | Kind::Input
-                                | Kind::Text
+                                | Kind::Text(_)
                         )
                     })
                     .map(|c| c.value)
@@ -269,7 +285,7 @@ impl Native {
                 if moved {
                     let _: () = msg_send![control.view, setFrame: frame];
                 }
-                if moved && matches!(element.kind, Kind::Text) {
+                if moved && matches!(element.kind, Kind::Text(_)) {
                     let content: NSSize = msg_send![control.view, contentSize];
                     let previous: NSRect = msg_send![control.value, frame];
                     let _: () = msg_send![control.value, setFrameSize: NSSize::new(content.width, previous.size.height.max(content.height))];
@@ -281,7 +297,7 @@ impl Native {
                             let _: () = msg_send![control.value, setTitle: text];
                         }
                         Kind::Choice(..) => (),
-                        Kind::Text => {
+                        Kind::Text(_) => {
                             let _: () = msg_send![control.value, setString: text];
                         }
                         _ => {
@@ -291,7 +307,9 @@ impl Native {
                     let _: () = msg_send![text, release];
                 }
                 if matches!(element.kind, Kind::Label | Kind::Heading) {
-                    let _: () = msg_send![control.value, setAlignment: if element.rtl { 1isize } else { 0isize }];
+                    // NSTextAlignmentNatural follows the base direction on both
+                    // Intel and Apple Silicon, whose right-alignment values differ.
+                    let _: () = msg_send![control.value, setAlignment: 4isize];
                     let _: () = msg_send![control.value, setBaseWritingDirection: if element.rtl { 1isize } else { 0isize }];
                 }
                 match &element.kind {
@@ -321,6 +339,9 @@ impl Native {
                     }
                 }
                 control.element = element.clone();
+            }
+            if let Some(id) = restore_focus {
+                self.focus(id);
             }
             self.height = height;
         }

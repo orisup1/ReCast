@@ -100,7 +100,12 @@ fn preview_anchor<T>(
     })
 }
 
-pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: engine::Preview) {
+pub(super) fn show(
+    engine: Arc<Engine<Mac>>,
+    generation: u64,
+    choices: engine::Preview,
+    reuse_anchor: bool,
+) {
     if STOPPED.load(Ordering::Acquire) {
         return;
     }
@@ -108,23 +113,27 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: engine::P
     // Already on the suggestion worker. Keep lookups serialized so rapid
     // taps can coalesce instead of racing one accessibility thread per tap.
     {
-        let Some((focus, anchor)) = engine
-            .replacement_focus(generation)
-            .flatten()
-            .and_then(|focus| caret(&focus).map(|anchor| (focus, anchor)))
-        else {
+        let Some(focus) = engine.replacement_focus(generation).flatten() else {
             if EPOCH.load(Ordering::SeqCst) == ticket {
                 engine.cancel_preview(generation);
             }
             return;
         };
+        // No text or caret movement occurs while browsing. The first page
+        // measures the anchor, subsequent taps reuse it until dismissal.
+        let measured = if reuse_anchor { None } else { caret(&focus) };
         let spotlight = Mac::app_id(&focus).as_deref() == Some("com.apple.Spotlight");
         dispatch::Queue::main().exec_async(move || unsafe {
             if STOPPED.load(Ordering::Acquire) || EPOCH.load(Ordering::SeqCst) != ticket { return; }
             let valid = engine.replacement_valid_for(generation, &focus);
             if EPOCH.load(Ordering::SeqCst) != ticket { return; }
             if !valid { engine.cancel_preview(generation); return; }
-            if choices.selected >= choices.words.len() { engine.cancel_preview(generation); return; }
+            let anchor = if reuse_anchor {
+                WATCH.with(|slot| slot.borrow().as_ref()
+                    .filter(|watch| watch.generation == generation)
+                    .map(|watch| watch.anchor))
+            } else { measured };
+            let Some(anchor) = anchor else { engine.cancel_preview(generation); return; };
             let screens: id = msg_send![class!(NSScreen), screens];
             let count: usize = msg_send![screens, count];
             if count == 0 { engine.cancel_preview(generation); return; }
@@ -143,13 +152,13 @@ pub(super) fn show(engine: Arc<Engine<Mac>>, generation: u64, choices: engine::P
             // Cycling keeps the same focus context; reuse its native observers.
             let watching = WATCH.with(|slot| {
                 let mut slot = slot.borrow_mut();
-                if slot.as_ref().is_none_or(|watch| watch.generation != generation) {
-                    *slot = watch(Arc::clone(&engine), generation, &focus);
+                if !reuse_anchor {
+                    *slot = watch(Arc::clone(&engine), generation, &focus, anchor);
                 }
                 slot.is_some()
             });
             if !watching { engine.cancel_preview(generation); return; }
-            if !engine.preview_ready(generation) { return; }
+            if !engine.preview_ready(generation, &choices) { return; }
             PANEL.with(|slot| {
                 let mut panel = slot.get();
                 if panel == nil {
@@ -220,10 +229,25 @@ unsafe fn present_page(
         let tint: id = msg_send![accent, colorWithAlphaComponent: 0.20f64];
         let background: *const c_void = msg_send![tint, CGColor];
         let _: () = msg_send![layer, setBackgroundColor: background];
+        let workspace: id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let high_contrast: bool = msg_send![workspace, accessibilityDisplayShouldIncreaseContrast];
+        let shapes: bool = msg_send![
+            workspace,
+            accessibilityDisplayShouldDifferentiateWithoutColor
+        ];
+        if high_contrast || shapes {
+            let label: id = msg_send![class!(NSColor), labelColor];
+            let border: *const c_void = msg_send![label, CGColor];
+            let _: () = msg_send![layer, setBorderColor: border];
+            let _: () = msg_send![layer, setBorderWidth: 1.5f64];
+        } else {
+            let _: () = msg_send![layer, setBorderWidth: 0.0f64];
+        }
         let width = page.width;
-        let x = point
-            .x
-            .clamp(bounds.origin.x, bounds.origin.x + bounds.size.width - width);
+        let x = point.x.clamp(
+            bounds.origin.x,
+            bounds.origin.x + (bounds.size.width - width).max(0.),
+        );
         let y = strip_y(
             point.y,
             caret_height,
@@ -243,24 +267,63 @@ unsafe fn present_page(
     });
 }
 
+// Give short words their natural width. Divide only the space left over
+// between longer labels so a short alternative never becomes just "…".
+fn fit_widths(widths: &mut [f64], mut available: f64) {
+    if widths.iter().sum::<f64>() <= available {
+        return;
+    }
+    let mut sorted = widths.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    for (i, width) in sorted.into_iter().enumerate() {
+        let share = available / (widths.len() - i) as f64;
+        if width > share {
+            for w in widths {
+                *w = w.min(share);
+            }
+            break;
+        }
+        available -= width;
+    }
+}
+
 unsafe fn build_page(panel: id, choices: engine::Preview, available: f64) -> Page {
     let font: id = msg_send![class!(NSFont), systemFontOfSize: 13.0f64];
     let mut labels = Vec::with_capacity(choices.words.len());
     let mut widths = Vec::with_capacity(choices.words.len());
+    let budget = (available - 6.).max(0.);
     for (index, choice) in choices.words.iter().enumerate() {
         let original = index + 1 == choices.words.len();
         let suffix = if original { "  (original)" } else { "" };
         let string = NSString::alloc(nil).init_str(&format!("\u{2068}{}\u{2069}{suffix}", choice));
         let label: id = msg_send![class!(NSTextField), labelWithString: string];
-        let _: () = msg_send![string, release];
         let _: () = msg_send![label, setFont: font];
-        let _: () = msg_send![label, setAlignment: 1i64];
+        let _: () = msg_send![label, setAlignment: super::TEXT_CENTER];
         let cell: id = msg_send![label, cell];
-        let _: () = msg_send![cell, setLineBreakMode: 4u64];
-        let size: NSSize = msg_send![label, fittingSize];
+        // Middle truncation preserves the endings of words with shared prefixes.
+        let _: () = msg_send![cell, setLineBreakMode: 5i64];
+        let mut size: NSSize = msg_send![label, fittingSize];
+        if original
+            && (size.width + 16. > 200. || widths.iter().sum::<f64>() + size.width + 16. > budget)
+        {
+            // The unedited text is still visible at the caret. Keep the
+            // original action recognizable even if its suffix would be cut.
+            let title = if budget < 70. * choices.words.len() as f64 {
+                "Keep"
+            } else {
+                "Original"
+            };
+            let short = NSString::alloc(nil).init_str(title);
+            let _: () = msg_send![label, setStringValue: short];
+            let _: () = msg_send![label, setAccessibilityLabel: string];
+            let _: () = msg_send![short, release];
+            size = msg_send![label, fittingSize];
+        }
+        let _: () = msg_send![string, release];
         widths.push((size.width + 16.).clamp(36., 200.));
         labels.push(label);
     }
+    fit_widths(&mut widths, budget);
     let total: f64 = widths.iter().sum();
     let width = (total + 6.).ceil().min(available);
     let height = STRIP_HEIGHT;
@@ -274,8 +337,7 @@ unsafe fn build_page(panel: id, choices: engine::Preview, available: f64) -> Pag
     let layer: id = msg_send![view, layer];
     let _: () = msg_send![layer, setCornerRadius: 8.0f64];
     let _: () = msg_send![layer, setMasksToBounds: true];
-    let scale = ((width - 6.) / total).clamp(0., 1.);
-    let mut left = (width - total * scale) / 2.;
+    let mut left = (width - total) / 2.;
     let highlight: id = msg_send![class!(NSView), new];
     let _: () = msg_send![highlight, setWantsLayer: true];
     let layer: id = msg_send![highlight, layer];
@@ -284,7 +346,6 @@ unsafe fn build_page(panel: id, choices: engine::Preview, available: f64) -> Pag
     let _: () = msg_send![highlight, release];
     let mut cells = Vec::with_capacity(labels.len());
     for (label, cell_width) in labels.into_iter().zip(widths) {
-        let cell_width = cell_width * scale;
         let frame = NSRect::new(
             NSPoint::new(left, 3.),
             NSSize::new((cell_width - 2.).max(0.), STRIP_HEIGHT - 6.),
@@ -324,6 +385,18 @@ fn strip_y(
 #[cfg(test)]
 mod tests {
     use super::{engine::Preview, preview_anchor, same_page, strip_y, STRIP_HEIGHT};
+
+    #[test]
+    fn compact_pages_shorten_long_labels_before_short_words() {
+        let mut widths = [130., 200., 160., 42., 66.];
+        super::fit_widths(&mut widths, 354.);
+        assert_eq!(widths, [82., 82., 82., 42., 66.]);
+        let before = widths;
+        super::fit_widths(&mut widths, 900.);
+        assert_eq!(widths, before);
+        super::fit_widths(&mut widths, 0.);
+        assert_eq!(widths, [0.; 5]);
+    }
 
     #[test]
     fn cycling_only_moves_the_highlight_within_the_same_page() {
@@ -377,6 +450,7 @@ mod tests {
 
 // Native focus notifications cancel without a timer or document polling.
 struct Watch {
+    anchor: NSRect,
     generation: u64,
     observer: *const c_void,
     context: *mut Arc<Engine<Mac>>,
@@ -452,7 +526,12 @@ fn workspace_observer_class() -> &'static objc::runtime::Class {
         class.register()
     })
 }
-fn watch(engine: Arc<Engine<Mac>>, generation: u64, focus: &Focus) -> Option<Watch> {
+fn watch(
+    engine: Arc<Engine<Mac>>,
+    generation: u64,
+    focus: &Focus,
+    anchor: NSRect,
+) -> Option<Watch> {
     use core_foundation::{base::TCFType, string::CFString};
     use core_foundation_sys::runloop::*;
     unsafe {
@@ -473,6 +552,7 @@ fn watch(engine: Arc<Engine<Mac>>, generation: u64, focus: &Focus) -> Option<Wat
         let _: () = msg_send![center, addObserver: target selector: sel!(applicationChanged:) name: name object: nil];
         let _: () = msg_send![name, release];
         let watch = Watch {
+            anchor,
             generation,
             observer,
             context,

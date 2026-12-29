@@ -1,5 +1,8 @@
 # Correction performance
 
+The [backend audit](BACKEND-AUDIT.md) covers the latest paired benchmarks,
+language checks, failure tests and platform coverage.
+
 ## Correction latency on Apple Silicon
 
 For newer paired measurements, including speculative preparation and

@@ -16,14 +16,33 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 pub fn shortcuts() -> String {
     let config = crate::config::Config::global();
+    let actions = typing_actions(&config).join("\n");
+    let browse = if cfg!(target_os = "macos") {
+        "Tap again to browse. Type or press Space to accept. Escape or Enter dismisses the preview."
+    } else {
+        "Tap again to cycle through replacements, including the original word."
+    };
     format!(
-        "Keep typing normally. Space checks the word. Shift+Space keeps it as typed just this once. Mint marks a correction, amber marks undo, and EN or HE shows the new keyboard layout. Enter is never replayed.\n\nUndo a correction: {}. Extra spaces preserve undo. On supported macOS, Windows, and Linux AT-SPI fields, up to 32 following characters also survive undo. Enter, cursor movement, or changing fields ends it. Undo leaves the word alone for this session. Use Ignore word to save an exception.\n\nFix an unchanged word or selected text: {}. Converts the keyboard layout, including unknown words. Repeat to restore it. Selection rescue requires a supported editable field; Linux needs the automatically detected accessibility helper.\n\nSpelling alternatives: {} before or after Space.\nComplete a word: {} before or after Space.\nOn macOS, repeat to browse the caret strip; type or press Space to accept. Escape or Enter cancels. Windows/Linux replace directly as you cycle. Your original text is included; keep tapping for more choices.\n\nOptional undo-only key: {}. Configure in Settings > Shortcuts. A separate key acts immediately; sharing the double-tap key waits half a second.\n\nUse quick modifier taps. Holding a modifier or using a keyboard shortcut does not request correction. ReCast processes typing locally. Recent corrections stay in memory; word exceptions are saved locally.",
-        config.undo_gesture(),
-        config.action_gesture(),
-        config.correction_gesture(),
-        config.completion_gesture(),
-        crate::practice::shortcut_label(&config.undo_shortcut),
+        "{actions}\n\nRequest suggestions before or after Space. {browse}\n\n\
+         Mint marks a correction. Amber marks undo. EN and HE show a layout change.\n\n\
+         Undo keeps the original for this session. Choose Resume word in Recent corrections to check it again. Moving the cursor, changing fields or pressing Enter ends undo.\n\n\
+         Change keys in Settings > Shortcuts. Hold modifiers for normal shortcuts."
     )
+}
+
+pub fn typing_actions(config: &crate::config::Config) -> [String; 5] {
+    let completion = if config.complete_enabled {
+        config.completion_gesture()
+    } else {
+        "enable completion in General".into()
+    };
+    [
+        format!("Undo a change    {}", config.undo_gesture()),
+        "Keep this word once    Shift + Space".into(),
+        format!("Convert word or selection    {}", config.action_gesture()),
+        format!("Complete a word    {completion}"),
+        format!("Try another spelling    {}", config.correction_gesture()),
+    ]
 }
 
 /// Explicitly requested help may use a dialog; typing notifications must not.
@@ -155,8 +174,8 @@ pub fn first_correction_hint() {
         submit_notice(
             "ReCast just corrected a word",
             &format!(
-                "Keep typing normally. To undo, {}. More options in Help > Typing shortcuts.",
-                crate::practice::restore_instruction(&crate::config::Config::global())
+                "To undo, {}. To keep a word once, press Shift + Space.",
+                crate::config::Config::global().undo_gesture()
             ),
             true,
         );

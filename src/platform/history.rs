@@ -33,29 +33,44 @@ impl Window {
             corrections: control.history(),
             page: 0,
             page_size: PAGE_SIZE,
-            details: "Choose Details to inspect why a correction happened.".into(),
+            details: String::new(),
         };
+        window.select_first();
         window.render()?;
         window.form.show();
         Ok(window)
     }
 
+    fn select_first(&mut self) {
+        self.details = self
+            .corrections
+            .get(self.page * self.page_size)
+            .map_or_else(
+                || "Changes appear here as you type. History stays in memory.".into(),
+                Correction::inspection,
+            );
+    }
+
+    pub fn refresh(&mut self, control: &AppControl) -> Result<(), String> {
+        self.corrections = control.history();
+        self.page = 0;
+        self.select_first();
+        self.render()
+    }
+
     pub fn update(&mut self, control: &AppControl) -> Result<(), String> {
         for action in self.form.actions() {
             match action {
-                10 => {
-                    self.corrections = control.history();
-                    self.page = 0;
-                    self.details = "Choose Details to inspect why a correction happened.".into();
-                    break;
-                }
+                10 => return self.refresh(control),
                 11 => {
                     self.page = self.page.saturating_sub(1);
+                    self.select_first();
                     break;
                 }
                 12 => {
                     if (self.page + 1) * self.page_size < self.corrections.len() {
                         self.page += 1;
+                        self.select_first();
                     }
                     break;
                 }
@@ -66,6 +81,7 @@ impl Window {
                     {
                         match action % 10 {
                             3 => self.details = correction.inspection(),
+                            5 => self.details = correction.resume_word(),
                             4 => {
                                 let Some((word, ignored)) = correction.ignore_status() else {
                                     continue;
@@ -85,13 +101,12 @@ impl Window {
                                         if ignored {
                                             "Spelling fixes will skip this word. Keyboard layout corrections can still apply."
                                         } else {
-                                            "Normal correction rules apply again."
+                                            "The saved ignore rule has been removed."
                                         },
-                                        if !ignored
-                                            && (crate::complete::learned(word)
-                                                || crate::complete::suppressed(word))
-                                        {
-                                            " A separate undo exception still protects this word; review Settings > Word rules > Learned exceptions."
+                                        if !ignored && crate::complete::suppressed(word) {
+                                            " Undo still protects this word for the session. Choose Resume word on the undone correction."
+                                        } else if !ignored && crate::complete::learned(word) {
+                                            " A learned exception still applies. Review Settings > Word rules."
                                         } else {
                                             ""
                                         }
@@ -115,7 +130,7 @@ impl Window {
         let first = self.page * self.page_size;
         self.page_size = page_size;
         self.page = (first / page_size).min(self.corrections.len().saturating_sub(1) / page_size);
-        let column = (width - 260.0) / 2.0;
+        let column = (width - 310.0) / 2.0;
         let mut scene = vec![
             E::new(
                 1,
@@ -126,7 +141,7 @@ impl Window {
             E::new(
                 2,
                 K::Label,
-                format!("Undo while typing: {}. Ignore word skips future spelling fixes. Refresh for newer corrections.", crate::config::Config::global().undo_gesture()),
+                format!("To undo, {}. Resume word ends a session pause. Ignore word saves a spelling exception.", crate::config::Config::global().undo_gesture()),
                 [24.0, 58.0, width - 48.0, 44.0],
             ),
             E::new(10, K::Button, "Refresh", [width - 132.0, 20.0, 108.0, 32.0]),
@@ -142,7 +157,7 @@ impl Window {
             scene.push(E::new(
                 5,
                 K::Label,
-                "No corrections yet. Keep typing; your recent changes will appear here.",
+                "No corrections yet. Try typing akuo followed by Space on your English keyboard, then choose Refresh.",
                 [24.0, 152.0, width - 48.0, 64.0],
             ));
         }
@@ -169,18 +184,28 @@ impl Window {
                     K::Label,
                     format!(
                         "{}  ·  {}  ·  {}",
-                        correction.at.format("%H:%M:%S"),
-                        correction.kind.tag(),
-                        if correction.undone {
+                        correction.at.strftime("%H:%M:%S"),
+                        correction.kind.label(),
+                        if correction.paused_word().is_some() {
+                            "Undone · paused this session"
+                        } else if correction.undone {
                             "Undone"
                         } else {
                             "Applied"
                         }
                     ),
-                    [24.0, y + 28.0, width - 248.0, 24.0],
+                    [24.0, y + 28.0, width - 310.0, 24.0],
                 ),
-                E::new(id + 3, K::Button, "Details", [width - 208.0, y, 80.0, 32.0]),
+                E::new(id + 3, K::Button, "Details", [width - 256.0, y, 88.0, 30.0]),
             ]);
+            if correction.paused_word().is_some() {
+                scene.push(E::new(
+                    id + 5,
+                    K::Button,
+                    "Resume word",
+                    [width - 158., y + 30., 134., 29.],
+                ));
+            }
             if let Some((_, ignored)) = correction.ignore_status() {
                 scene.push(E::new(
                     id + 4,
@@ -190,22 +215,33 @@ impl Window {
                     } else {
                         "Ignore word"
                     },
-                    [width - 116.0, y, 92.0, 32.0],
+                    [width - 158.0, y, 134.0, 30.0],
                 ));
             }
         }
+        let rows = self
+            .corrections
+            .len()
+            .saturating_sub(self.page * page_size)
+            .min(page_size);
+        let details_top = (146.0 + 60.0 * rows.max(2) as f64).min(height - 210.0);
         scene.extend([
             E::new(
                 6,
-                K::Label,
+                K::Heading,
                 "Correction details",
-                [24.0, height - 210.0, width - 48.0, 24.0],
+                [24.0, details_top, width - 48.0, 26.0],
             ),
             E::new(
                 7,
-                K::Text,
+                K::Text("Correction details"),
                 &self.details,
-                [24.0, height - 182.0, width - 48.0, 120.0],
+                [
+                    24.0,
+                    details_top + 30.0,
+                    width - 48.0,
+                    height - details_top - 92.0,
+                ],
             ),
             E::new(
                 11,

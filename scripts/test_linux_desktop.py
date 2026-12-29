@@ -238,6 +238,11 @@ class TintTests(unittest.TestCase):
                 repo.Gtk.Label.assert_called_once_with(label='HE')
                 badge.get_style_context().add_class.assert_called_with('badge')
                 badge.get_window().set_pass_through.assert_called_with(True)
+                repo.Gtk.Settings.get_default().get_property.return_value = False
+                window.reset_mock()
+                show(-700, 20, 60, 18)
+                window.set_opacity.assert_called_with(.24)
+                window.add_tick_callback.assert_not_called()
 
     def test_tint_rejects_missing_or_field_sized_bounds(self):
         from linux_desktop import tint_rect, tint_opacity
@@ -252,6 +257,44 @@ class TintTests(unittest.TestCase):
 
 
 class InterruptedEditTests(unittest.TestCase):
+    def test_final_source_check_precedes_insertion_and_pure_deletion(self):
+        for replacement in ['receive ', 'reciev ']:
+            for event in ['move-focus', 'commit', 'select']:
+                with self.subTest(replacement=replacement, event=event):
+                    source = SuffixTarget('recieve ')
+                    other = SuffixTarget(source.value)
+                    focused = source
+
+                    def interrupt(_):
+                        nonlocal focused
+                        if event == 'move-focus':
+                            focused = other
+                        elif event == 'commit':
+                            source.value = 'changed '
+                        else:
+                            source.select(0, 1)
+
+                    self.assertFalse(replace_suffix(source, 'recieve ', replacement,
+                                                    lambda: focused is source, interrupt))
+                    self.assertEqual(source.deleted, [])
+                    self.assertEqual(source.value, 'changed ' if event == 'commit' else 'recieve ')
+                    self.assertEqual(other.value, 'recieve ')
+
+    def test_same_length_composition_during_caret_read_blocks_second_write(self):
+        target = SuffixTarget('recieve ')
+        original = target.caret
+
+        def commit():
+            position = original()
+            if target.value == 'receieve ':
+                target.value = 'composed '
+            return position
+
+        target.caret = commit
+        self.assertFalse(replace_suffix(target, 'recieve ', 'receive ', lambda: True))
+        self.assertEqual(target.deleted, [])
+        self.assertEqual(target.value, 'composed ')
+
     def test_same_size_host_edit_during_read_never_duplicates_text(self):
         for replacement in ['receive Next', 'שָׁלוֹם! 🙂']:
             target = SuffixTarget()

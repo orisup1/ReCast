@@ -8,6 +8,9 @@ use crate::types::AppControl;
 
 pub struct Window {
     pub form: Form,
+    recovery: Option<super::Recovery>,
+    setup: Option<crate::config::UndoSetup>,
+    error: String,
 }
 
 impl Window {
@@ -20,10 +23,15 @@ impl Window {
             target,
             proxy,
             "Practice ReCast",
-            [720.0, 570.0],
+            [700.0, 520.0],
             [660.0, 460.0],
         )?;
-        let mut practice = Self { form };
+        let mut practice = Self {
+            form,
+            recovery: None,
+            setup: None,
+            error: String::new(),
+        };
         super::opened(control);
         if let Err(error) = practice.update(control, &crate::platform::status(control)) {
             control.practice_open.store(false, Ordering::Relaxed);
@@ -42,6 +50,7 @@ impl Window {
     pub fn update(&mut self, control: &AppControl, health: &str) -> Result<bool, String> {
         let mut refocus = false;
         for action in self.form.actions() {
+            self.error.clear();
             match action {
                 10 => {
                     control.practice_stage.store(0, Ordering::Relaxed);
@@ -50,15 +59,37 @@ impl Window {
                 }
                 11 => return Ok(true),
                 26 => {
-                    if let Some(key) = crate::config::Config::global().recommended_undo() {
-                        crate::settings::set_live(control, "undo_shortcut", key)?;
+                    if let Some(setup) = self.setup {
+                        self.error = crate::settings::enable_instant_undo(control, setup)
+                            .err()
+                            .unwrap_or_default();
+                        refocus = self.error.is_empty();
                     }
                 }
                 23 => {
                     let values = ["none", "left_ctrl", "right_ctrl"];
                     if let Some(value) = values.get(self.form.selection(23)) {
-                        crate::settings::set_live(control, "undo_shortcut", value)?;
+                        self.error = crate::settings::set_live(control, "undo_shortcut", value)
+                            .err()
+                            .unwrap_or_default();
+                        refocus = self.error.is_empty();
                     }
+                }
+                22 if self.recovery.is_some() => {
+                    self.error = self
+                        .recovery
+                        .take()
+                        .unwrap()
+                        .apply(control)
+                        .err()
+                        .unwrap_or_default();
+                    refocus = self.error.is_empty();
+                }
+                #[cfg(target_os = "macos")]
+                22 => {
+                    self.error = crate::platform::macos::open_setup_settings()
+                        .err()
+                        .unwrap_or_default()
                 }
                 #[cfg(target_os = "windows")]
                 22 => unsafe {
@@ -82,111 +113,63 @@ impl Window {
                 _ => (),
             }
         }
-        let [width, _] = self.form.size();
-        let height = 730.0;
-        let stage = control.practice_stage.load(Ordering::Relaxed);
+        let [width, height] = self.form.size();
+        let footer = (height - 56.).clamp(404., 442.);
+        let content = width - 48.;
+        let config = crate::config::Config::global();
+        let lesson = super::step(control, &config);
+        let done = control.practice_stage.load(Ordering::Relaxed) >= 3;
         let (english, hebrew) = crate::layout::enabled_languages();
         let ready = english && hebrew;
-        let state = |ready| if ready { "Ready" } else { "Needs setup" };
-        let progress = if stage >= 3 {
-            "Practice complete".into()
-        } else {
-            format!(
-                "Step {} of 3 — {}",
-                stage + 1,
-                ["Correction", "Undo", "Completion"][stage as usize]
-            )
+        self.recovery = ready.then_some(lesson.recovery).flatten();
+        self.setup = config.instant_undo();
+        let instruction = match (english, hebrew) {
+            (true, true) => lesson.instruction.as_str(),
+            (true, false) => "Add a Hebrew keyboard, then return here. English is ready.",
+            (false, true) => "Add an English keyboard, then return here. Hebrew is ready.",
+            _ => "Add English and Hebrew keyboards, then return here.",
         };
-        #[allow(unused_mut)]
-        let mut scene = vec![
+        let message = if !self.error.is_empty() {
+            self.error.as_str()
+        } else if !ready {
+            "ReCast checks for both keyboards automatically."
+        } else if !health.starts_with("Active") && !done {
+            health
+        } else {
+            "Practice stays on this device. It doesn't train ReCast or count toward your corrections."
+        };
+        // Keep the same control IDs and kinds across steps, even when the
+        // shortcut changes. Rebuilding the form would lose the text and caret.
+        let scene = vec![
             E::new(
                 1,
                 K::Heading,
-                "Practice ReCast",
-                [24.0, 20.0, width - 48.0, 30.0],
-            ),
-            E::new(
-                2,
-                K::Label,
-                format!(
-                    "English keyboard: {}   ·   Hebrew keyboard: {}",
-                    state(english),
-                    state(hebrew)
-                ),
-                [24.0, 62.0, width - 48.0, 36.0],
-            ),
-            E::new(3, K::Heading, progress, [24.0, 112.0, width - 48.0, 30.0]),
-            E::new(
-                4,
-                K::Label,
                 if ready {
-                    super::step_instruction(stage)
+                    lesson.title
                 } else {
-                    "Add the missing keyboards in your system's keyboard settings. Return here to continue; this checklist updates automatically.".into()
+                    "Set up your keyboards"
                 },
-                [24.0, 156.0, width - 48.0, 64.0],
+                [24., 20., content, 30.],
             ),
-            E::new(
-                5,
-                K::Label,
-                "Practice typing field",
-                [24.0, 226.0, width - 48.0, 24.0],
-            ),
+            E::new(4, K::Label, instruction, [24., 62., content, 44.]),
             E::new(
                 20,
                 K::Input,
                 "Practice typing field",
-                [24.0, 254.0, width - 48.0, 34.0],
+                [24., 112., content, 34.],
             )
-            .enabled(ready && stage < 3),
+            .enabled(ready && lesson.accepts_input),
             E::new(
                 6,
                 K::Label,
-                super::feedback(control).lines().next().unwrap_or_default(),
-                [24.0, 306.0, width - 48.0, 100.0],
+                if ready {
+                    lesson.tip
+                } else {
+                    "Return here after adding both input languages."
+                },
+                [24., 158., content, 42.],
             ),
-            E::new(
-                7,
-                K::Label,
-                health,
-                [24.0, height - 112.0, width - 48.0, 54.0],
-            ),
-            E::new(
-                10,
-                K::Button,
-                "Start over",
-                [24.0, height - 46.0, 116.0, 32.0],
-            ),
-            E::new(
-                11,
-                K::Button,
-                if stage >= 3 { "Done" } else { "Skip practice" },
-                [width - 154.0, height - 46.0, 130.0, 32.0],
-            ),
-        ];
-        #[cfg(target_os = "windows")]
-        scene.push(
-            E::new(
-                22,
-                K::Button,
-                "Keyboard settings…",
-                [156.0, height - 46.0, 190.0, 32.0],
-            )
-            .enabled(!ready),
-        );
-        for element in &mut scene {
-            if matches!(element.id, 3 | 4 | 5 | 20 | 6) {
-                element.frame[1] += 100.0;
-            }
-        }
-        let config = crate::config::Config::global();
-        scene.extend([
-            E::new(
-                24,
-                K::Label,
-                "Undo only: one tap, one clear action",
-                [24.0, 104.0, width - 48.0, 24.0],
-            ),
+            E::new(24, K::Heading, "One-tap undo", [24., 218., content, 30.]),
             E::new(
                 23,
                 K::Choice(
@@ -201,25 +184,37 @@ impl Window {
                         .unwrap_or(0),
                 ),
                 "Undo-only shortcut",
-                [24.0, 132.0, 220.0, 34.0],
+                [24., 258., 214., 34.],
             ),
             E::new(
                 25,
                 K::Label,
                 config.undo_setup_hint(),
-                [260.0, 128.0, width - 284.0, 68.0],
+                [258., 258., width - 282., 84.],
             ),
-        ]);
-        if config.undo_shortcut == "none" {
-            if let Some(key) = config.recommended_undo() {
-                scene.push(E::new(
-                    26,
-                    K::Button,
-                    format!("Enable {} undo", crate::config::modifier_label(key)),
-                    [24.0, 174.0, 220.0, 30.0],
-                ));
-            }
-        }
+            E::new(
+                26,
+                K::Button,
+                config.instant_undo_label(),
+                [24., 302., 214., 32.],
+            )
+            .enabled(self.setup.is_some()),
+            E::new(7, K::Label, message, [24., 346., content, footer - 352.]),
+            E::new(10, K::Button, "Start over", [24., footer, 116., 32.]),
+            E::new(
+                22,
+                K::Button,
+                self.recovery
+                    .map_or("Keyboard settings…", super::Recovery::label),
+                [152., footer, 190., 32.],
+            ),
+            E::new(
+                11,
+                K::Button,
+                if done { "Done" } else { "Skip practice" },
+                [width - 154., footer, 130., 32.],
+            ),
+        ];
         self.form.render_scrolling(scene)?;
         if refocus {
             self.focus();

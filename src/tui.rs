@@ -23,7 +23,7 @@ use ratatui::{
     layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, List, ListItem, Paragraph, Tabs, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Tabs, Wrap},
     Frame, Terminal,
 };
 
@@ -52,11 +52,17 @@ fn uptime_human(secs: u64) -> String {
 fn correction_line(c: &Correction) -> String {
     format!(
         "[{}] {} → {} ({}){}",
-        c.at.format("%H:%M:%S"),
+        c.at.strftime("%H:%M:%S"),
         c.from,
         c.to,
         c.kind.tag(),
-        if c.undone { "  ↩ undone" } else { "" }
+        if c.paused_word().is_some() {
+            "  ↩ undone · paused"
+        } else if c.undone {
+            "  ↩ undone"
+        } else {
+            ""
+        }
     )
 }
 
@@ -84,6 +90,9 @@ pub fn run_tui(control: Arc<AppControl>) -> std::io::Result<()> {
             control,
             start: Instant::now(),
             tab: 0,
+            row: 0,
+            help_line: 0,
+            selected: None,
             settings_error: None,
         };
         run_app(&mut terminal, app)
@@ -95,7 +104,10 @@ pub fn run_tui(control: Arc<AppControl>) -> std::io::Result<()> {
     res.and(raw).and(screen)
 }
 
-fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Result<()> {
+fn run_app<B: Backend<Error = io::Error>>(
+    terminal: &mut Terminal<B>,
+    mut app: App,
+) -> std::io::Result<()> {
     let depth = crate::banner::color_depth();
     let mut intro = std::env::var_os("NO_COLOR").is_none();
     loop {
@@ -107,7 +119,7 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
         terminal.draw(|f| {
             intro = intro && startup::draw(f, app.start.elapsed(), depth);
             if !intro {
-                ui(f, &app);
+                ui(f, &mut app);
             }
         })?;
         let delay = if intro { 25 } else { 100 };
@@ -126,6 +138,24 @@ fn run_app<B: Backend>(terminal: &mut Terminal<B>, mut app: App) -> std::io::Res
                         if app.tab < 2 {
                             app.tab += 1;
                         }
+                    }
+                    KeyCode::Char(number @ '1'..='3') => app.tab = number as usize - '1' as usize,
+                    KeyCode::Up if app.tab == 1 => app.row = app.row.saturating_sub(1),
+                    KeyCode::Down if app.tab == 1 => app.row = app.row.saturating_add(1),
+                    KeyCode::Char('u') if app.tab == 1 => {
+                        if let Some(correction) = &app.selected {
+                            if correction.paused_word().is_some() {
+                                correction.resume_word();
+                            }
+                        }
+                    }
+                    KeyCode::Up if app.tab == 2 => app.help_line = app.help_line.saturating_sub(1),
+                    KeyCode::Down if app.tab == 2 => {
+                        app.help_line = app.help_line.saturating_add(1)
+                    }
+                    KeyCode::Home => {
+                        app.row = 0;
+                        app.help_line = 0;
                     }
                     // The one switch: layout, spelling and completion together.
                     KeyCode::Char('e') | KeyCode::Char(' ') => {
@@ -172,8 +202,7 @@ fn command_key(event: Event) -> Option<KeyCode> {
     }
 }
 
-fn ui(f: &mut Frame, app: &App) {
-    let enabled = app.control.is_switched_on() && !app.pause.resumes();
+fn ui(f: &mut Frame, app: &mut App) {
     let uptime = app.start.elapsed().as_secs();
     let history = app.control.history();
 
@@ -182,23 +211,25 @@ fn ui(f: &mut Frame, app: &App) {
         .fg(Color::Yellow)
         .add_modifier(Modifier::BOLD);
     let border_style = Style::default().fg(Color::Gray);
-    let normal = Style::default().fg(Color::White);
+    let normal = Style::default();
     let enabled_col = Style::default().fg(Color::Green);
     let disabled_col = Style::default().fg(Color::Red);
     let highlight = Style::default().bg(Color::DarkGray).fg(Color::Yellow);
 
-    // Layout
+    // Give the text all available rows on small terminals. Even at 40×12
+    // people can read their status, reach every tab and find the quit key.
+    let compact = f.area().height < 19 || f.area().width < 74;
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints(
             [
-                Constraint::Length(3), // header
-                Constraint::Min(0),    // body
-                Constraint::Length(3), // footer
+                Constraint::Length(if compact { 0 } else { 3 }), // header
+                Constraint::Min(0),                              // body
+                Constraint::Length(if compact { 1 } else { 3 }), // footer
             ]
             .as_ref(),
         )
-        .split(f.size());
+        .split(f.area());
 
     // Header
     let header = Paragraph::new(Span::styled(
@@ -221,13 +252,17 @@ fn ui(f: &mut Frame, app: &App) {
     f.render_widget(header, chunks[0]);
 
     // Body: horizontal split
+    let split = app.tab == 0 && chunks[1].width >= 78 && chunks[1].height >= 18;
     let body_chunks = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(60), Constraint::Percentage(40)].as_ref())
+        .constraints([
+            Constraint::Percentage(if split { 50 } else { 100 }),
+            Constraint::Min(0),
+        ])
         .split(chunks[1]);
 
     // Left: tabs
-    let titles = ["Info", "Log", "Help"];
+    let titles = ["1 Info", "2 History", "3 Help"];
     let tabs = Tabs::new(titles.iter().map(|t| Line::from(*t)))
         .select(app.tab)
         .block(
@@ -251,6 +286,9 @@ fn ui(f: &mut Frame, app: &App) {
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(0)].as_ref())
         .split(body_chunks[0]);
+    if app.tab != 1 {
+        app.selected = None;
+    }
     match app.tab {
         0 => render_info(
             f,
@@ -261,49 +299,69 @@ fn ui(f: &mut Frame, app: &App) {
             &enabled_col,
             &disabled_col,
         ),
-        1 => render_log(f, tab_area[1], &history, &normal),
-        2 => render_help(f, tab_area[1], &normal),
+        1 => {
+            app.row = app.row.min(history.len().saturating_sub(1));
+            // Actions target the entry the terminal actually drew.
+            app.selected = history.get(app.row).cloned();
+            render_log(f, tab_area[1], &history, app.row, &normal);
+        }
+        2 => render_help(f, tab_area[1], &normal, &mut app.help_line),
         _ => {}
     }
 
-    // Right: gauge + recent log
-    let right_chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(5), Constraint::Min(0)].as_ref())
-        .split(body_chunks[1]);
-    let gauge = Gauge::default()
-        .gauge_style(Style::default().fg(Color::Yellow).bg(Color::DarkGray))
-        .label(format!("{}%", if enabled { 100 } else { 0 }))
-        .ratio(if enabled { 1.0 } else { 0.0 })
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .style(border_style)
-                .title(Span::styled("Activity", title_style))
-                .title_alignment(Alignment::Center),
+    if split {
+        let right = Layout::default()
+            .constraints([Constraint::Min(6), Constraint::Length(6)])
+            .split(body_chunks[1]);
+        let shortcuts = crate::notify::typing_actions(&crate::config::Config::global());
+        f.render_widget(
+            Paragraph::new(shortcuts.join("\n"))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title("Typing shortcuts"),
+                )
+                .wrap(Wrap { trim: true }),
+            right[0],
         );
-    f.render_widget(gauge, right_chunks[0]);
-    let recent = Paragraph::new(
-        history
-            .iter()
-            .take(3)
-            .map(correction_line)
-            .collect::<Vec<String>>()
-            .join("\n"),
-    )
-    .block(
-        Block::default()
-            .borders(Borders::ALL)
-            .style(border_style)
-            .title(Span::styled("Recent", title_style))
-            .title_alignment(Alignment::Center),
-    )
-    .style(normal);
-    f.render_widget(recent, right_chunks[1]);
+        let recent = if history.is_empty() {
+            "Your next correction will appear here.".to_owned()
+        } else {
+            history
+                .iter()
+                .take(3)
+                .map(correction_line)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        f.render_widget(
+            Paragraph::new(recent).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title("Recent corrections"),
+            ),
+            right[1],
+        );
+    }
 
-    // Footer
+    if compact {
+        let controls = match app.tab {
+            1 => "q quit   ↑↓ select   u resume",
+            2 => "q quit   ↑↓ scroll   Home top",
+            _ => "q quit   e toggle   p pause   3 help",
+        };
+        f.render_widget(
+            Paragraph::new(controls).alignment(Alignment::Center),
+            chunks[2],
+        );
+        return;
+    }
     let footer = Paragraph::new(Span::styled(
-        " ← → : tab   e/Space : toggle   p : pause   b : language   r : reload   q : quit   F1 : help ",
+        match app.tab {
+            1 => "↑ ↓ choose   u resume paused word   Home latest   1–3 tabs   q quit",
+            2 => "↑ ↓ scroll   Home top   1–3 tabs   q quit",
+            _ => "1–3 tabs   e toggle   p pause/resume   b language   r reload   q quit",
+        },
         Style::default().fg(Color::Gray),
     ))
     .block(
@@ -382,8 +440,7 @@ fn render_info(
     }
     text.push(Line::from(""));
     text.push(Line::from(
-        "ReCast retypes words you typed in the wrong keyboard layout, fixes English \
-         typos in place, and offers word completion.",
+        "Space checks a word. Shift + Space keeps it once. Press 3 for your shortcuts.",
     ));
     let paragraph = Paragraph::new(text).block(block).wrap(Wrap { trim: true });
     f.render_widget(paragraph, area);
@@ -393,7 +450,13 @@ fn render_info(
 /// "enabled=ON, fixed=3" lines, which said that something had happened without
 /// ever saying what — the one question a log of silent text replacement exists
 /// to answer.
-fn render_log(f: &mut Frame, area: ratatui::layout::Rect, history: &[Correction], normal: &Style) {
+fn render_log(
+    f: &mut Frame,
+    area: ratatui::layout::Rect,
+    history: &[Correction],
+    row: usize,
+    normal: &Style,
+) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(
@@ -416,10 +479,12 @@ fn render_log(f: &mut Frame, area: ratatui::layout::Rect, history: &[Correction]
         .style(*normal)
         .highlight_style(Style::default().bg(Color::DarkGray).fg(Color::Yellow))
         .highlight_symbol(">> ");
-    f.render_widget(list, area);
+    let mut state = ListState::default();
+    state.select((!history.is_empty()).then_some(row));
+    f.render_stateful_widget(list, area, &mut state);
 }
 
-fn render_help(f: &mut Frame, area: ratatui::layout::Rect, normal: &Style) {
+fn render_help(f: &mut Frame, area: ratatui::layout::Rect, normal: &Style, skip: &mut usize) {
     let block = Block::default()
         .borders(Borders::ALL)
         .title(Span::styled(
@@ -429,11 +494,19 @@ fn render_help(f: &mut Frame, area: ratatui::layout::Rect, normal: &Style) {
                 .add_modifier(Modifier::BOLD),
         ))
         .title_alignment(Alignment::Center);
-    // What the user needs from a help tab is the two gestures and where their
-    // files live — none of which is visible anywhere else, since ReCast has no
-    // window of its own and does its work inside other applications.
-    let text = vec![
-        Line::from("This dashboard:"),
+    let mut text = vec![Line::from("While typing")];
+    text.extend(crate::notify::typing_actions(&crate::config::Config::global()).map(Line::from));
+    text.extend([
+        Line::from("Tap again to cycle choices. Enter or cursor movement ends undo."),
+        Line::from("Verified fields preserve up to 32 following characters on undo."),
+        Line::from(
+            "Undo pauses a word for this session. Press 2, select it and press u to resume.",
+        ),
+        Line::from(""),
+        Line::from("Dashboard controls"),
+        Line::from("  1 / 2 / 3   overview, corrections, help"),
+        Line::from("  ↑ / ↓       select a correction or scroll help"),
+        Line::from("  Home        latest correction or top of help"),
         Line::from("  ← / h     : previous tab"),
         Line::from("  → / l     : next tab"),
         Line::from("  e / Space : turn correction on/off (remembered across restarts)"),
@@ -443,30 +516,12 @@ fn render_help(f: &mut Frame, area: ratatui::layout::Rect, normal: &Style) {
         Line::from("  q / Esc   : quit"),
         Line::from("  F1 / ?    : show this help"),
         Line::from(""),
-        Line::from("While typing anywhere:"),
-        Line::from(format!(
-            "  {}: finish the word; repeat to cycle guesses",
-            crate::config::Config::global().completion_gesture()
-        )),
-        Line::from(format!(
-            "  {}: undo correction/completion; otherwise convert layout",
-            crate::config::Config::global().action_gesture()
-        )),
-        Line::from(format!(
-            "  {}: request spelling alternatives; repeat to cycle",
-            crate::config::Config::global().correction_gesture()
-        )),
-        Line::from(
-            "                       conversion includes unknown words; repeat to convert back.",
-        ),
-        Line::from("  Enable Undo only in Settings > Shortcuts. Edit exceptions in Word rules."),
-        Line::from("  Extra spaces preserve undo; other typing or cursor movement ends it."),
-        Line::from("  Undo skips a word this session; ignore it to save an exception."),
-        Line::from(""),
         Line::from("Your files (edits are picked up within ~2s, no restart):"),
         Line::from("  abbrev.txt : `btw = by the way`, one per line"),
         Line::from("  ignore.txt : skip spelling fixes for these words, one per line"),
-    ];
+    ]);
+    *skip = (*skip).min(text.len().saturating_sub(1));
+    text.drain(..*skip);
     let paragraph = Paragraph::new(text)
         .block(block)
         .wrap(Wrap { trim: true })
@@ -479,12 +534,51 @@ struct App {
     pause: PauseAction,
     start: Instant,
     tab: usize,
+    row: usize,
+    help_line: usize,
+    selected: Option<Correction>,
     settings_error: Option<String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_terminals_keep_tabs_status_and_exit_visible() {
+        let control = Arc::new(AppControl::new_for_test());
+        let mut app = App {
+            pause: control.pause_action(),
+            control,
+            start: Instant::now(),
+            tab: 0,
+            row: 0,
+            help_line: 0,
+            selected: None,
+            settings_error: None,
+        };
+        for (width, height) in [(40, 12), (80, 24), (120, 32)] {
+            let mut terminal =
+                Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            for (tab, expected) in ["Uptime", "Corrections", "Undo a change"]
+                .iter()
+                .enumerate()
+            {
+                app.tab = tab;
+                terminal.draw(|frame| ui(frame, &mut app)).unwrap();
+                let screen = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect::<String>();
+                for text in ["3 Help", "q quit", expected] {
+                    assert!(screen.contains(text), "{width}×{height} missing {text}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn key_release_does_not_dispatch_another_command_and_repeat_is_preserved() {

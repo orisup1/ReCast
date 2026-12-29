@@ -311,8 +311,17 @@ pub fn run(control: Arc<AppControl>) {
             }
         }
         if let Some(log) = &mut log_window {
+            let was_active = control.live_log.active();
             if let Err(error) = log.update(&control.live_log) {
                 report_ui_error(&mut last_ui_error, error);
+            }
+            if control.live_log.active() != was_active {
+                if was_active {
+                    start_log_item.set_text("Start live log…");
+                } else {
+                    start_log_item.set_text("Show live log…");
+                    observe_log_health(&control, &health);
+                }
             }
         }
         stop_log_item.set_enabled(control.live_log.active());
@@ -429,7 +438,10 @@ pub fn run(control: Arc<AppControl>) {
                     }
                 }
             } else if event.id == *recent_item.id() {
-                if let Some(window) = &history_window {
+                if let Some(window) = &mut history_window {
+                    if let Err(error) = window.refresh(&control) {
+                        report_ui_error(&mut last_ui_error, error);
+                    }
                     window.form.show();
                 } else {
                     match super::history::Window::new(target, proxy.clone(), &control) {

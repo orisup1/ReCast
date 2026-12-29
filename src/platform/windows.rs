@@ -155,18 +155,22 @@ impl Platform for Windows {
             if process.is_null() {
                 return None;
             }
-            let mut path = vec![0u16; 32768];
-            let mut len = path.len() as u32;
-            let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+            let query = |path: &mut [u16]| {
+                let mut len = path.len() as u32;
+                (QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) != 0)
+                    .then_some(len as usize)
+            };
+            let mut short = [0u16; 512];
+            let mut long;
+            let path = if let Some(len) = query(&mut short) {
+                Some(&short[..len])
+            } else {
+                long = vec![0u16; 32768];
+                query(&mut long).map(|len| &long[..len])
+            };
             CloseHandle(process);
-            if ok == 0 {
-                return None;
-            }
-            let path = String::from_utf16(&path[..len as usize]).ok()?;
-            path.rsplit('\\')
-                .next()
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
+            let name = path?.rsplit(|&unit| unit == u16::from(b'\\')).next()?;
+            String::from_utf16(name).ok().filter(|s| !s.is_empty())
         }
     }
     fn inject(engine: &Engine<Self>, plan: Plan<Self>, generation: u64) -> Option<Injection<Key>> {
@@ -652,7 +656,7 @@ fn inject(
                 &replacement,
                 || {
                     engine.replacement_valid_for(generation, &focus)
-                        && engine.buffered().len() == buffered.len()
+                        && engine.buffer_matches(generation, &buffered)
                 },
                 || engine.injector.injecting.store(true, Ordering::Relaxed),
             ) {
@@ -683,7 +687,11 @@ fn inject(
     let (erase, text) = super::replay_tail(&plan.expected, plan.erase, &plan.retype)?;
     let mut inputs = replacement_inputs(erase, text, plan.terminator, &suffix);
     if !engine.replacement_valid_for(generation, &focus)
-        || engine.buffered().len() != buffered.len()
+        // The OS may have a modifier down before capture has observed it.
+        // Never send Backspace as part of another application's shortcut.
+        || modifier_snapshot(|key| unsafe { GetAsyncKeyState(key) }).iter().any(|(_, held)| *held)
+        || Windows::focus() != Some(focus)
+        || !engine.buffer_matches(generation, &buffered)
     {
         return None;
     }

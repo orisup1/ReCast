@@ -237,6 +237,9 @@ pub(crate) fn typo_class(typed: &str, corrected: &str) -> Option<usize> {
 const MAX_TYPO_DISCOUNT: f32 = 15.0;
 
 fn typo_discount(typed: &str, corrected: &str, counts: [u64; 3]) -> f32 {
+    if counts == [0; 3] {
+        return 0.0;
+    }
     class_discount(typo_class(typed, corrected), counts)
 }
 
@@ -469,16 +472,33 @@ impl Candidate {
             return word.len() != self.text.len() + 1
                 || word.as_bytes()[shared + 1..] != self.text.as_bytes()[shared..];
         }
-        uncommon
-            && self.cost >= COST_VOWEL
-            && self.text.len() == word.len()
-            && word
-                .bytes()
-                .zip(self.text.bytes())
-                .any(|(a, b)| a != b && is_vowel(a))
+        // Changing a vowel can turn a name into an unrelated noun.
+        // Also protect uncommon targets requiring a distant key even
+        // when only the last consonant differs.
+        if self.cost < COST_VOWEL || self.text.len() != word.len() {
+            return false;
+        }
+        let differences = word.bytes().zip(self.text.bytes()).filter(|(a, b)| a != b);
+        (uncommon
+            && ((word.len() <= 6 && self.cost == COST_EDIT)
+                || differences.clone().any(|(a, _)| is_vowel(a))))
+            || (self.rank > UNATTESTED_MAX_RANK
+                && differences.clone().all(|(a, b)| is_vowel(a) && is_vowel(b)))
     }
 
     pub(crate) fn weak_name_evidence(&self, word: &str) -> bool {
+        // Even an inexpensive change of a single vowel can substitute
+        // one name for another. The caller also requires a Hebrew match.
+        if word.len() == self.text.len() {
+            let mut edits = word.bytes().zip(self.text.bytes()).filter(|(a, b)| a != b);
+            if edits
+                .next()
+                .is_some_and(|(a, b)| is_vowel(a) && is_vowel(b))
+                && edits.next().is_none()
+            {
+                return true;
+            }
+        }
         self.cost >= COST_VOWEL
             && (self.text.len() >= word.len()
                 || word
@@ -752,7 +772,8 @@ fn assess_with_visible_context(
     let mut max_rank = max_rank;
     // Layout dictionaries are intentionally permissive. Reviewed nonwords do
     // not become trusted spellings merely because an imported list contains them.
-    match lexicon::trust(word, en_dict, en_freq) {
+    let trust = lexicon::trust(word, en_dict, en_freq);
+    match trust {
         lexicon::Trust::Technical | lexicon::Trust::Attested => {
             return Assessment::unchanged(
                 "Protected dictionary word: attested frequency or curated technical term.",
@@ -866,8 +887,27 @@ fn assess_with_visible_context(
     let phrase_evidence = search
         .context
         .is_some_and(|context| context.boost(&fixed) >= 2.0);
-    let (keep_score, keep_reason) =
-        keep_original(word, en_dict, en_freq, budget, max_rank, phrase_evidence);
+    // For a short listed word, changing the consonants or their order
+    // can turn an inflection into an unrelated word (juts / just). Keep
+    // adjacent vowel slips and missing doubles eligible. A matching phrase
+    // can provide the extra evidence that frequency alone cannot.
+    let protect_short = trust == lexicon::Trust::Unattested
+        && word.len() <= 4
+        && word.len() == fixed.len()
+        && !phrase_evidence
+        && !(typo_class(word, &fixed) == Some(1)
+            && word
+                .bytes()
+                .zip(fixed.bytes())
+                .all(|(a, b)| a == b || (is_vowel(a) && is_vowel(b))));
+    let (keep_score, keep_reason) = if protect_short {
+        (
+            score(0, UNATTESTED_MAX_RANK, word),
+            "the original is a short unranked dictionary word",
+        )
+    } else {
+        keep_original(word, en_dict, en_freq, budget, max_rank, phrase_evidence)
+    };
     let keep_score =
         keep_score - context.map_or(0.0, |context| context.automatic_discount(visible));
     let mut scores = vec![keep_score, best_score];
@@ -1731,7 +1771,7 @@ impl Subsequence {
         let base = removed.saturating_sub(self.removal_discount);
         let insertion = added.saturating_sub(self.insertion_discount);
         let lower = base.max(insertion);
-        if lower > budget || self.len < DIST3_MIN_LEN as u32 {
+        if lower > budget {
             return lower;
         }
         // A letter missing everywhere cannot participate in a swap or
@@ -3551,7 +3591,7 @@ mod tests {
 
     /// Compare the pruning bound to a full-budget alignment after up to
     /// three mutations. Include block confusions and punctuation in targets.
-    fn compare_bounds(samples: usize) {
+    fn compare_bounds(samples: usize, lengths: std::ops::Range<usize>) {
         let mut state = 12345u64;
         let mut pick = |limit: usize| {
             state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
@@ -3559,7 +3599,7 @@ mod tests {
         };
         let mut dp = Dp::default();
         for seed in 0..samples {
-            let len = 8 + pick(9);
+            let len = lengths.start + pick(lengths.len());
             let mut word: String = (0..len)
                 .map(|_| char::from(b'a' + pick(26) as u8))
                 .collect();
@@ -3603,13 +3643,15 @@ mod tests {
 
     #[test]
     fn generated_bound_smoke() {
-        compare_bounds(2048);
+        compare_bounds(2048, 8..17);
+        compare_bounds(2048, 1..8);
     }
 
     #[test]
-    #[ignore = "two million full-budget spelling comparisons"]
+    #[ignore = "three million full-budget spelling comparisons"]
     fn omega_alignment_stress() {
-        compare_bounds(2_000_000);
+        compare_bounds(2_000_000, 8..17);
+        compare_bounds(1_000_000, 1..8);
     }
 
     #[test]

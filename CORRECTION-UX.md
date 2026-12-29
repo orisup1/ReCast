@@ -6,6 +6,58 @@ and feedback. It evaluates code paths and simulated interactions, not a live
 usability study. The intended experience is to keep writing in an ordinary app
 without preparing an example or waiting for correction.
 
+## Design decisions for everyday typing
+
+The test for each change is whether a writer can keep their place in a sentence.
+These examples influenced the design. The tradeoffs below are specific to ReCast.
+
+- **Teach one action at a time.** [Apple’s onboarding guidance](https://developer.apple.com/design/human-interface-guidelines/onboarding)
+  recommends optional, interactive learning. Practice uses a single real field.
+  Correcting `akuo`, undoing it and completing `keyb` use the same caret. Each
+  instruction changes only after the engine confirms the operation. A restart
+  is always available. A paused listener or missing keyboard gets a recovery
+  action in the same window.
+- **Accept what the writer can see.** [Mac typing suggestions](https://support.apple.com/guide/mac-help/mchlp2299/mac)
+  use Space for acceptance. [Microsoft SwiftKey](https://support.microsoft.com/en-us/swiftkey-keyboard/how-does-the-spacebar-work-with-autocorrect-in-microsoft-swiftkey-keyboard)
+  illustrates how much the meaning of Space depends on a keyboard’s settings.
+  In ReCast, Space normally finishes a word. On macOS, the writer explicitly
+  requests a preview first. A subsequent key accepts the last visible choice,
+  even if another tap is still processing. Enter still belongs to the host app.
+  Windows and Linux show a choice by replacing the word directly.
+- **Make a mistake cheap to reverse.** [Google’s Gboard help](https://support.google.com/gboard/answer/7068415?hl=en)
+  puts undo within one keypress. [Nielsen Norman Group’s usability heuristics](https://www.nngroup.com/articles/ten-usability-heuristics/)
+  emphasize user control and recovery. ReCast keeps Backspace available for
+  ordinary edits and offers a dedicated Ctrl. Undo can also pause that word.
+  A separate Resume word action ends just that pause, leaving saved rules alone.
+- **Keep shortcuts discoverable.** [Raycast’s Action Panel](https://manual.raycast.com/action-panel)
+  and [Microsoft’s shortcut guidance](https://learn.microsoft.com/en-us/windows/apps/develop/input/keyboard-accelerators)
+  show gestures alongside their actions. Practice, help and the dashboard use
+  the actual bindings. Settings shows both sides of a proposed Ctrl split.
+  Swapping suggestion keys saves both together. The compact caret strip stays
+  focused on the choices.
+- **Explain a block where it happens.** [IBM Carbon](https://carbondesignsystem.com/patterns/notification-pattern/)
+  recommends timely, relevant feedback. [GOV.UK’s error guidance](https://design-system.service.gov.uk/components/error-message/)
+  pairs the problem with a way to fix it. The first correction hint contains
+  only gestures. Settings explains conflicts and keeps the last working keys.
+  History shows the captured reason and the effect of an exception in place.
+- **Keep the active control visible.** [W3C’s focus guidance](https://www.w3.org/WAI/WCAG22/Understanding/focus-visible.html)
+  informed the keyboard checks. Native forms preserve the focused control
+  across a rebuild when it remains available. A suggestion highlight is a
+  separate visual cue and never takes focus from the host field. The macOS
+  outline and static feedback options respect system display preferences.
+
+### A bilingual case that changed the ranking
+
+For `thbyrbhy` on the English keyboard, a spelling request offered “thorny”
+while a word boundary recovered **אינטרנט**. The spelling gesture now asks the
+same layout checker for a whole-word repair when the visible reading is weak.
+A confident repair comes first. Local alternatives remain available, and a
+strong visible reading keeps priority. The lookup cannot change the layout.
+Only committing the choice can do that. This leaves automatic thresholds intact.
+
+[The keyboard review checklist](tests/native-ui.md#keyboard-review-matrix)
+covers configuration, platform differences and live checks.
+
 ## What should move during a correction
 
 A correction should leave you ready to type the next letter. The editor can

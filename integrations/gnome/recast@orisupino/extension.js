@@ -1,6 +1,7 @@
 import Clutter from 'gi://Clutter';
 import St from 'gi://St';
 import Gio from 'gi://Gio';
+import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Keyboard from 'resource:///org/gnome/shell/ui/status/keyboard.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
@@ -36,6 +37,10 @@ export default class ReCast extends Extension {
         this._object = null;
     }
     _clearTint() {
+        if (this._timeout) {
+            GLib.Source.remove(this._timeout);
+            this._timeout = null;
+        }
         this._badge?.destroy();
         this._badge = null;
         this._tint?.destroy();
@@ -57,14 +62,26 @@ export default class ReCast extends Extension {
             style: `background-color: ${undo ? '#ffad26' : '#45c6a4'}; border-radius: 4px;`});
         this._tint = tint;
         Main.uiGroup.add_child(tint);
-        if (badge && frame.width >= 30 && y + height + 21 <= frame.y + frame.height) {
+        const animate = St.Settings.get().enable_animations;
+        const badgeY = y + height + 21 <= frame.y + frame.height ? y + height + 3 : y - 21;
+        if (badge && frame.width >= 30 && badgeY >= frame.y) {
             const left = badge === 'HE' ? x : x + width - 30;
             const label = new St.Label({text: badge, reactive: false, opacity: 225,
-                x: Math.max(frame.x, Math.min(left, frame.x + frame.width - 30)), y: y + height + 3,
+                x: Math.max(frame.x, Math.min(left, frame.x + frame.width - 30)), y: badgeY,
                 style: 'background-color: #303238; color: white; font-size: 11px; font-weight: bold; padding: 2px 6px; border-radius: 4px;'});
             this._badge = label;
             Main.uiGroup.add_child(label);
-            label.ease({opacity: 0, delay: 240, duration: 360, mode: Clutter.AnimationMode.LINEAR});
+            if (animate)
+                label.ease({opacity: 0, delay: 240, duration: 360, mode: Clutter.AnimationMode.LINEAR});
+        }
+        if (!animate) {
+            tint.opacity = 61;
+            this._timeout = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 650, () => {
+                this._timeout = null;
+                this._clearTint();
+                return GLib.SOURCE_REMOVE;
+            });
+            return 'true';
         }
         tint.ease({opacity: 61, duration: 78, mode: Clutter.AnimationMode.LINEAR,
             onComplete: () => {

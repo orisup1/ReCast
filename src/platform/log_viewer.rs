@@ -26,7 +26,7 @@ impl Window {
             form,
             last_text: String::new(),
         };
-        window.render("")?;
+        window.render("", false)?;
         window.form.show();
         Ok(window)
     }
@@ -36,13 +36,23 @@ impl Window {
     }
 
     pub fn update(&mut self, log: &LiveLog) -> Result<(), String> {
-        self.form.window.set_title(if log.active() {
+        // Collapse duplicate clicks. Never turn a double-click on Stop into
+        // a new session that would erase the entries being inspected.
+        if self.form.actions().contains(&3) {
+            if log.active() {
+                log.stop();
+            } else {
+                log.start();
+            }
+        }
+        let active = log.active();
+        self.form.window.set_title(if active {
             "ReCast live log — recording"
         } else {
             "ReCast live log — stopped"
         });
         let text = log.text();
-        self.render(&text)?;
+        self.render(&text, active)?;
         if text != self.last_text {
             self.form.scroll_to_end(2, text.encode_utf16().count());
             self.last_text = text;
@@ -50,18 +60,28 @@ impl Window {
         Ok(())
     }
 
-    fn render(&mut self, text: &str) -> Result<(), String> {
+    fn render(&mut self, text: &str, active: bool) -> Result<(), String> {
         let [width, height] = self.form.size();
         self.form.render(vec![
             Element::new(
                 1,
                 Kind::Label,
-                "Start/stop from Help in the ReCast menu. Closing stops logging. Memory only.",
-                [16.0, 12.0, width - 32.0, 40.0],
+                if active {
+                    "Recording corrections and undo text in memory. Closing stops and clears the log."
+                } else {
+                    "Stopped. Closing this window or starting a new log clears these entries."
+                },
+                [16.0, 12.0, width - 188.0, 44.0],
+            ),
+            Element::new(
+                3,
+                Kind::Button,
+                if active { "Stop logging" } else { "Start new log" },
+                [width - 158.0, 14.0, 142.0, 32.0],
             ),
             Element::new(
                 2,
-                Kind::Text,
+                Kind::Text("Live log entries"),
                 text,
                 [16.0, 60.0, width - 32.0, height - 76.0],
             ),

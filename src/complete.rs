@@ -28,6 +28,7 @@
 //! It also owns the session [`suppress`] list: the words an undo
 //! has taken back, which nothing may correct again until restart.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -56,7 +57,7 @@ const RARE_SUFFIX_MAX: usize = 8;
 /// Two observations are required before a learned pair influences ranking.
 #[derive(Clone, Default)]
 pub(crate) struct PhraseContext {
-    history: crate::intent::Context,
+    history: Arc<crate::intent::Context>,
     /// Only set on the worker's private snapshot for a single finished word.
     pub(crate) prepared: Option<Arc<crate::spell::Prepared>>,
     // Search workers share a snapshot. Index each word separately so a
@@ -69,7 +70,7 @@ impl PhraseContext {
     #[cfg(test)]
     pub(crate) fn with_model(data: &'static str) -> Self {
         Self {
-            history: crate::intent::Context::with_model(data),
+            history: Arc::new(crate::intent::Context::with_model(data)),
             ..Self::default()
         }
     }
@@ -79,7 +80,7 @@ impl PhraseContext {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.history.clear();
+        Arc::make_mut(&mut self.history).clear();
         self.forget_learning();
     }
 
@@ -105,7 +106,7 @@ impl PhraseContext {
             || !(word.chars().all(|c| c.is_ascii_lowercase())
                 || word.chars().all(|c| ('א'..='ת').contains(&c)))
         {
-            self.history.clear();
+            Arc::make_mut(&mut self.history).clear();
             return;
         }
         if let Some(previous) = self.history.previous_word().filter(|_| learn) {
@@ -120,7 +121,7 @@ impl PhraseContext {
                 self.pair_count += 1;
             }
         }
-        self.history.observe(word);
+        Arc::make_mut(&mut self.history).observe(word);
     }
 
     fn previous_word_boost(&self, word: &str) -> f64 {
@@ -200,10 +201,12 @@ fn phrase_boost(previous: &str, word: &str) -> f64 {
             .chain(include_str!("phrase_counts.tsv").lines())
             .filter(|line| !line.starts_with('#'))
         {
-            let fields: Vec<_> = line.split('\t').collect();
-            if let [previous, next, weight, ..] = fields.as_slice() {
+            let mut fields = line.split('\t');
+            if let (Some(previous), Some(next), Some(weight)) =
+                (fields.next(), fields.next(), fields.next())
+            {
                 if let Ok(weight) = weight.parse::<f64>() {
-                    map.entry(*previous).or_default().push((*next, weight));
+                    map.entry(previous).or_default().push((next, weight));
                 }
             }
         }
@@ -226,19 +229,22 @@ pub(crate) struct Ranking<'a> {
     pub all: bool,
 }
 
+// Dictionary and saved words live through ranking. Only synthesized forms
+// need storage before the user-visible choices are known.
+type Candidate<'a> = (Cow<'a, str>, Score);
+
 /// Frequency and retained personal evidence estimate likelihood. Edited prefixes
 /// limit the influence of very common words. Letters saved give a bounded benefit after
 /// accounting for cycle taps. Even one-letter completions retain their frequency
 /// weight, so long suffixes cannot overwhelm common short words.
-struct Candidate {
-    word: String,
+struct Score {
     saved: usize,
     weight: f64,
     rank: u32,
     fallback: bool,
 }
 
-impl Candidate {
+impl Score {
     fn value(&self, taps: usize) -> f64 {
         let benefit = self.saved.saturating_sub(taps).min(4) as f64;
         (1.0 + 0.15 * benefit) * self.weight
@@ -365,13 +371,13 @@ fn saved_words() -> Vec<String> {
     words
 }
 
-fn completions_from(
+fn completions_from<'a>(
     prefix: &str,
     dict: Dict,
     freq: Freq,
     min_len: usize,
     max_rank: u32,
-    saved: &[String],
+    saved: &'a [String],
     ranking: Ranking<'_>,
 ) -> Vec<String> {
     let len = prefix.chars().count();
@@ -406,22 +412,24 @@ fn completions_from(
             })
             .map(|word| {
                 let rank = freq.rank(word).unwrap_or(1_000);
-                Candidate {
-                    word: word.clone(),
-                    saved: word.len() - len,
-                    rank,
-                    fallback: false,
-                    weight: f64::from(crate::personal::personal_boost(word))
-                        * ranking
-                            .context
-                            .map_or(1.0, |context| context.offer_boost(word))
-                        / (f64::from(rank) + 1.0),
-                }
+                (
+                    Cow::Borrowed(word.as_str()),
+                    Score {
+                        saved: word.len() - len,
+                        rank,
+                        fallback: false,
+                        weight: f64::from(crate::personal::personal_boost(word))
+                            * ranking
+                                .context
+                                .map_or(1.0, |context| context.offer_boost(word))
+                            / (f64::from(rank) + 1.0),
+                    },
+                )
             })
             .collect();
         return ranked_completions(candidates, ranking.offset, ranking.all);
     }
-    let mut candidates: HashMap<String, Candidate> = HashMap::new();
+    let mut candidates = HashMap::new();
     let candidate_len = |word: &str| {
         let word_len = word.chars().count();
         (word_len > len && word_len <= crate::types::MAX_WORD_KEYS && ranking.exclude != Some(word))
@@ -436,45 +444,44 @@ fn completions_from(
             }
         })
     };
-    let mut consider = |word: &str, rank: u32, explicit: bool, fallback: bool, penalty: f64| {
-        let Some(word_len) = candidate_len(word) else {
-            return;
-        };
-        if candidates.contains_key(word)
-            || (!explicit && !fallback && (rank > max_rank || !dict.contains(word)))
-        {
-            return;
-        }
-        let personal = f64::from(crate::personal::personal_boost(word));
-        let context = ranking.context.map_or(1.0, |ctx| ctx.offer_boost(word));
-        let weight = if word.starts_with(prefix) {
-            // Give repeated local use and strong phrase evidence a vote even
-            // when the corpus rarely sees the word. Keep weak cues proportional.
-            let local = (personal - 1.0).max(0.0) / 250.0;
-            let phrase = (context - 1.0).clamp(0.0, 3.0) / 600.0;
-            personal * context / (f64::from(rank) + 1.0) + local + phrase
-        } else {
-            // A single changed letter can open a whole unrelated prefix run.
-            // Smooth the head of the frequency distribution for edits only.
-            // A rank-100 typo can still beat a rank-10,000 exact match.
-            let opening = if word.chars().next() == prefix.chars().next() {
-                1.0
-            } else {
-                0.25
+    let mut consider =
+        |word: Cow<'a, str>, rank: u32, explicit: bool, fallback: bool, penalty: f64| {
+            let Some(word_len) = candidate_len(&word) else {
+                return;
             };
-            opening * penalty * personal * context / (f64::from(rank) + 650.0)
-        };
-        candidates.insert(
-            word.to_owned(),
-            Candidate {
-                word: word.to_owned(),
+            let std::collections::hash_map::Entry::Vacant(slot) = candidates.entry(word) else {
+                return;
+            };
+            let word: &str = slot.key();
+            if !explicit && !fallback && (rank > max_rank || !dict.contains(word)) {
+                return;
+            }
+            let personal = f64::from(crate::personal::personal_boost(word));
+            let context = ranking.context.map_or(1.0, |ctx| ctx.offer_boost(word));
+            let weight = if word.starts_with(prefix) {
+                // Give repeated local use and strong phrase evidence a vote even
+                // when the corpus rarely sees the word. Keep weak cues proportional.
+                let local = (personal - 1.0).max(0.0) / 250.0;
+                let phrase = (context - 1.0).clamp(0.0, 3.0) / 600.0;
+                personal * context / (f64::from(rank) + 1.0) + local + phrase
+            } else {
+                // A single changed letter can open a whole unrelated prefix run.
+                // Smooth the head of the frequency distribution for edits only.
+                // A rank-100 typo can still beat a rank-10,000 exact match.
+                let opening = if word.chars().next() == prefix.chars().next() {
+                    1.0
+                } else {
+                    0.25
+                };
+                opening * penalty * personal * context / (f64::from(rank) + 650.0)
+            };
+            slot.insert(Score {
                 saved: word_len - len,
                 weight,
                 rank,
                 fallback,
-            },
-        );
-    };
+            });
+        };
     let mut exact = false;
     // Register exact personal and curated matches before the corpus walk
     // deduplicates them. A rare corpus entry should never demote a saved word.
@@ -482,7 +489,7 @@ fn completions_from(
         if word.starts_with(prefix) && valid_saved(word) {
             exact |= len == 3 && candidate_len(word).is_some();
             consider(
-                word,
+                Cow::Borrowed(word),
                 freq.rank(word).unwrap_or(1_000).min(1_000),
                 true,
                 false,
@@ -498,7 +505,13 @@ fn completions_from(
             let rank = freq.rank(word);
             if rank.is_none_or(|rank| rank <= max_rank) {
                 exact |= len == 3 && candidate_len(word).is_some();
-                consider(word, rank.unwrap_or(8_000).min(8_000), true, false, 1.0);
+                consider(
+                    Cow::Borrowed(word),
+                    rank.unwrap_or(8_000).min(8_000),
+                    true,
+                    false,
+                    1.0,
+                );
             }
         });
     }
@@ -507,60 +520,55 @@ fn completions_from(
     // Editing a three-letter prefix is too ambiguous to compete with an exact
     // offer. Keep short-prefix recovery only when there is no exact candidate.
     if len == 3 && !exact {
-        freq.for_each_with_prefix(prefix, |word, rank| {
-            exact |= rank <= max_rank && candidate_len(word).is_some() && dict.contains(word);
+        freq.visit_prefix(prefix, |word, rank| {
+            exact = rank <= max_rank && candidate_len(word).is_some() && dict.contains(word);
+            !exact
         });
-        if english {
+        if english && !exact {
             technical_words().for_each_with_prefix(prefix, |word| {
                 exact |= candidate_len(word).is_some() && dict.contains(word);
             });
         }
     }
-    let prefixes = if len < 3 || exact || len > MAX_EDITED_PREFIX_LEN {
-        HashSet::from([prefix.to_owned()])
-    } else {
-        edited_prefixes(prefix, english)
-    };
-    for matching in &prefixes {
+    let edited = !exact && (3..=MAX_EDITED_PREFIX_LEN).contains(&len);
+    let mut visit = |matching: &str| {
         freq.for_each_with_prefix(matching, |word, rank| {
-            consider(word, rank, false, false, 0.1);
+            consider(Cow::Borrowed(word), rank, false, false, 0.1);
         });
-    }
-    // Single-edit runs have only three possible lengths. Look them up
-    // directly instead of scanning every variant for every personal word.
-    if prefixes.len() > 1 {
+    };
+    if edited {
+        visit_edited_prefixes(prefix, english, visit);
         for word in saved {
-            if word.starts_with(prefix) || !valid_saved(word) {
-                continue;
-            }
-            if word
-                .char_indices()
-                .map(|(i, _)| i)
-                .chain(std::iter::once(word.len()))
-                .skip(len - 1)
-                .take(3)
-                .any(|end| prefixes.contains(&word[..end]))
+            if !word.starts_with(prefix)
+                && matches_edited_prefix(prefix, word, english)
+                && valid_saved(word)
             {
-                consider(word, freq.rank(word).unwrap_or(1_000), true, false, 0.1);
+                consider(
+                    Cow::Borrowed(word),
+                    freq.rank(word).unwrap_or(1_000),
+                    true,
+                    false,
+                    0.1,
+                );
             }
         }
+    } else {
+        visit(prefix);
     }
     if english {
-        // This reviewed list is already merged into the dictionary at build time.
-        // Its terms need not appear in a general-language frequency corpus.
-        for matching in &prefixes {
-            technical_words().for_each_with_prefix(matching, |word| {
-                if dict.contains(word) {
-                    consider(
-                        word,
-                        freq.rank(word).unwrap_or(20_000),
-                        false,
-                        !word.starts_with(prefix) || len < 4,
-                        0.1,
-                    );
-                }
-            });
-        }
+        // One pass over the small reviewed list avoids a binary search for
+        // each possible edit. Exact requests still use a single sorted run.
+        technical_words().for_each_with_prefix(if edited { "" } else { prefix }, |word| {
+            if (!edited || matches_edited_prefix(prefix, word, true)) && dict.contains(word) {
+                consider(
+                    Cow::Borrowed(word),
+                    freq.rank(word).unwrap_or(20_000),
+                    false,
+                    !word.starts_with(prefix) || len < 4,
+                    0.1,
+                );
+            }
+        });
     }
     if (TWO_EDIT_PREFIX_MIN..=MAX_EDITED_PREFIX_LEN).contains(&len) {
         // Search one narrow run rather than generating every pair of edits.
@@ -569,7 +577,7 @@ fn completions_from(
         let anchor: String = typed.iter().take(2).collect();
         freq.for_each_with_prefix(&anchor, |word, rank| {
             if rank <= max_rank && within_two_prefix_edits(&typed, word) {
-                consider(word, rank, false, false, 0.01);
+                consider(Cow::Borrowed(word), rank, false, false, 0.01);
             }
         });
         for word in saved {
@@ -583,13 +591,25 @@ fn completions_from(
                 })
                 && within_two_prefix_edits(&typed, word)
             {
-                consider(word, freq.rank(word).unwrap_or(1_000), true, false, 0.01);
+                consider(
+                    Cow::Borrowed(word),
+                    freq.rank(word).unwrap_or(1_000),
+                    true,
+                    false,
+                    0.01,
+                );
             }
         }
         if english {
             technical_words().for_each_with_prefix(&anchor, |word| {
                 if dict.contains(word) && within_two_prefix_edits(&typed, word) {
-                    consider(word, freq.rank(word).unwrap_or(20_000), false, true, 0.01);
+                    consider(
+                        Cow::Borrowed(word),
+                        freq.rank(word).unwrap_or(20_000),
+                        false,
+                        true,
+                        0.01,
+                    );
                 }
             });
         }
@@ -610,7 +630,13 @@ fn completions_from(
                     }
                 })
             {
-                consider(word, freq.rank(word).unwrap_or(50_000), false, true, 1.0);
+                consider(
+                    Cow::Borrowed(word),
+                    freq.rank(word).unwrap_or(50_000),
+                    false,
+                    true,
+                    1.0,
+                );
             }
         });
     }
@@ -625,7 +651,13 @@ fn completions_from(
             }
             let mut inferred = |stem: &str, rank: u32| {
                 if stem.chars().count() >= 3 && stem.chars().all(|c| ('א'..='ת').contains(&c)) {
-                    consider(&format!("{attached}{stem}"), rank, false, true, 1.0);
+                    consider(
+                        Cow::Owned(format!("{attached}{stem}")),
+                        rank,
+                        false,
+                        true,
+                        1.0,
+                    );
                 }
             };
             freq.for_each_with_prefix(stem_prefix, |stem, rank| {
@@ -651,7 +683,7 @@ fn completions_from(
         }
     }
     let mut out = ranked_completions(
-        candidates.into_values().collect(),
+        candidates.into_iter().collect(),
         ranking.offset,
         ranking.all,
     );
@@ -791,11 +823,11 @@ fn hebrew_quote_completions(
                 .context
                 .map_or(1.0, |context| context.offer_boost(&word))
             / (f64::from(rank) + 1.0);
+        let saved = word.chars().count() - len;
         candidates.insert(
-            word.clone(),
-            Candidate {
-                saved: word.chars().count() - len,
-                word,
+            Cow::Owned(word),
+            Score {
+                saved,
                 weight,
                 rank,
                 fallback,
@@ -807,7 +839,7 @@ fn hebrew_quote_completions(
         consider(word, true);
     }
     ranked_completions(
-        candidates.into_values().collect(),
+        candidates.into_iter().collect(),
         ranking.offset,
         ranking.all,
     )
@@ -861,13 +893,16 @@ fn apostrophe_completions(
                 .context
                 .map_or(1.0, |context| context.offer_boost(&word))
             / (f64::from(rank) + 1.0);
-        candidates.push(Candidate {
-            saved: word.len() - prefix.len(),
-            word,
-            weight,
-            rank,
-            fallback: direct_rank.is_none_or(|rank| rank > max_rank),
-        });
+        let saved = word.len() - prefix.len();
+        candidates.push((
+            Cow::Owned(word),
+            Score {
+                saved,
+                weight,
+                rank,
+                fallback: direct_rank.is_none_or(|rank| rank > max_rank),
+            },
+        ));
     }
     for word in saved {
         if word.len() <= prefix.len()
@@ -875,39 +910,45 @@ fn apostrophe_completions(
             || !word.starts_with(prefix)
             || !valid_parts(word)
             || ranking.exclude == Some(word.as_str())
-            || candidates.iter().any(|candidate| candidate.word == *word)
+            || candidates.iter().any(|(candidate, _)| candidate == word)
         {
             continue;
         }
         let rank = crate::spell::apostrophe_form_rank(word, dict, freq)
             .or_else(|| freq.rank(word))
             .unwrap_or(1_000);
-        candidates.push(Candidate {
-            saved: word.len() - prefix.len(),
-            word: word.clone(),
-            weight: f64::from(crate::personal::personal_boost(word))
-                * ranking
-                    .context
-                    .map_or(1.0, |context| context.offer_boost(word))
-                / (f64::from(rank) + 1.0),
-            rank,
-            fallback: false,
-        });
+        candidates.push((
+            Cow::Borrowed(word.as_str()),
+            Score {
+                saved: word.len() - prefix.len(),
+                weight: f64::from(crate::personal::personal_boost(word))
+                    * ranking
+                        .context
+                        .map_or(1.0, |context| context.offer_boost(word))
+                    / (f64::from(rank) + 1.0),
+                rank,
+                fallback: false,
+            },
+        ));
     }
     ranked_completions(candidates, ranking.offset, ranking.all)
 }
 
-fn candidate_order(a: &Candidate, b: &Candidate, taps: usize) -> std::cmp::Ordering {
+fn candidate_order(
+    (a_word, a): &Candidate<'_>,
+    (b_word, b): &Candidate<'_>,
+    taps: usize,
+) -> std::cmp::Ordering {
     b.fallback
         .cmp(&a.fallback)
         .then_with(|| a.value(taps).total_cmp(&b.value(taps)))
         .then_with(|| a.weight.total_cmp(&b.weight))
         .then_with(|| b.rank.cmp(&a.rank))
         .then_with(|| b.saved.cmp(&a.saved))
-        .then_with(|| b.word.cmp(&a.word))
+        .then_with(|| b_word.cmp(a_word))
 }
 
-fn ranked_completions(mut candidates: Vec<Candidate>, offset: usize, all: bool) -> Vec<String> {
+fn ranked_completions(mut candidates: Vec<Candidate<'_>>, offset: usize, all: bool) -> Vec<String> {
     let limit = if all {
         candidates.len()
     } else {
@@ -918,7 +959,7 @@ fn ranked_completions(mut candidates: Vec<Candidate>, offset: usize, all: bool) 
     // MAX_WORD_KEYS linear selections are needed; the remainder sorts once.
     let changing_slots = candidates
         .iter()
-        .map(|candidate| candidate.saved)
+        .map(|(_, score)| score.saved)
         .max()
         .unwrap_or(0)
         .saturating_sub(offset)
@@ -933,16 +974,87 @@ fn ranked_completions(mut candidates: Vec<Candidate>, offset: usize, all: bool) 
         else {
             break;
         };
-        out.push(candidates.swap_remove(index).word);
+        let (word, _) = candidates.swap_remove(index);
+        out.push(word.into_owned());
     }
     if all {
         candidates.sort_unstable_by(|a, b| candidate_order(b, a, usize::MAX));
-        out.extend(candidates.into_iter().map(|candidate| candidate.word));
+        out.extend(candidates.into_iter().map(|(word, _)| word.into_owned()));
     }
     out
 }
 
-/// Prefix runs covering exact matches and every single edit.
+/// Stream sorted runs from one reusable buffer. Repeated letters may visit
+/// a run twice, but the candidate map already deduplicates overlapping runs.
+fn visit_edited_prefixes(prefix: &str, english: bool, mut visit: impl FnMut(&str)) {
+    let alphabet = if english { 'a'..='z' } else { 'א'..='ת' };
+    let mut run = String::with_capacity(prefix.len() + 2);
+    for (index, current) in prefix.char_indices() {
+        let tail = &prefix[index..];
+        let after = &tail[current.len_utf8()..];
+        run.clear();
+        run.push_str(&prefix[..index]);
+        run.push_str(after);
+        visit(&run);
+        // The last deletion covers all changes to the unfinished ending.
+        let Some(next) = after.chars().next() else {
+            break;
+        };
+        if current != next {
+            run.truncate(index);
+            run.push(next);
+            run.push(current);
+            run.push_str(&after[next.len_utf8()..]);
+            visit(&run);
+        }
+        for letter in alphabet.clone() {
+            run.truncate(index);
+            run.push(letter);
+            run.push_str(tail);
+            visit(&run);
+            if letter != current {
+                run.truncate(index + letter.len_utf8());
+                run.push_str(after);
+                visit(&run);
+            }
+        }
+    }
+}
+
+/// Match a saved or technical word directly at its first mismatch. Only an
+/// alphabet letter can be inserted or substituted in a generated run.
+fn matches_edited_prefix(prefix: &str, word: &str, english: bool) -> bool {
+    let mut rest = word;
+    for (i, typed) in prefix.char_indices() {
+        let after = &prefix[i + typed.len_utf8()..];
+        if after.is_empty() {
+            return true;
+        }
+        let Some(actual) = rest.chars().next() else {
+            return false;
+        };
+        let remaining = &rest[actual.len_utf8()..];
+        if actual != typed {
+            let letter = if english {
+                actual.is_ascii_lowercase()
+            } else {
+                ('א'..='ת').contains(&actual)
+            };
+            return rest.starts_with(after)
+                || (letter
+                    && (remaining.starts_with(after) || remaining.starts_with(&prefix[i..])))
+                || after
+                    .strip_prefix(actual)
+                    .zip(remaining.strip_prefix(typed))
+                    .is_some_and(|(suffix, candidate)| candidate.starts_with(suffix));
+        }
+        rest = remaining;
+    }
+    true
+}
+
+// Independent materialized reference for variant and membership tests.
+#[cfg(test)]
 fn edited_prefixes(prefix: &str, english: bool) -> HashSet<String> {
     let alphabet = if english {
         "abcdefghijklmnopqrstuvwxyz"
@@ -1005,7 +1117,7 @@ pub(crate) fn configured_abbreviation(text: &str, minimum_end: usize) -> Option<
         .take_while(|&end| end >= minimum_end)
         .find_map(|end| {
             table
-                .get(&text[..end].to_lowercase())
+                .get(fold_for_lookup(&text[..end]).as_ref())
                 .map(|expansion| (end, expansion.clone()))
         })
 }
@@ -1020,6 +1132,18 @@ fn abbreviation(key: &str) -> Option<String> {
         .cloned()
 }
 
+// Most readings are already lowercase. Keep the common rule lookup borrowed.
+fn fold_for_lookup(word: &str) -> Cow<'_, str> {
+    if word
+        .chars()
+        .all(|c| (c.is_ascii() && !c.is_ascii_uppercase()) || ('א'..='ת').contains(&c))
+    {
+        word.into()
+    } else {
+        word.to_lowercase().into()
+    }
+}
+
 /// Whether the user has declared `word` off limits in
 /// `<config>/recast/ignore.txt` — one token per line, `#` for comments.
 ///
@@ -1030,13 +1154,9 @@ fn abbreviation(key: &str) -> Option<String> {
 /// the handful of words each user actually types.
 pub fn ignored(word: &str) -> bool {
     let word = word.trim();
-    ignore_list().lock().is_ok_and(|list| {
-        if word.chars().any(char::is_uppercase) {
-            list.contains(&word.to_lowercase())
-        } else {
-            list.contains(word)
-        }
-    })
+    ignore_list()
+        .lock()
+        .is_ok_and(|list| !list.is_empty() && list.contains(fold_for_lookup(word).as_ref()))
 }
 
 /// Clear test fixtures from suppression, learning, and ignored-word lists.
@@ -1190,9 +1310,10 @@ fn unlearn(word: &str) {
 /// Whether `word` has been undone often enough to be left alone for good.
 pub fn learned(word: &str) -> bool {
     learned_words().lock().is_ok_and(|counts| {
-        counts
-            .get(&word.to_lowercase())
-            .is_some_and(|n| *n >= LEARNED_MIN)
+        !counts.is_empty()
+            && counts
+                .get(fold_for_lookup(word).as_ref())
+                .is_some_and(|n| *n >= LEARNED_MIN)
     })
 }
 
@@ -1217,7 +1338,7 @@ fn write_learned(counts: &HashMap<String, u32>) {
 /// same conclusion, so an undo that only rewrites the screen leaves the user on
 /// a treadmill — which is what made the previous escape hatch (edit
 /// `ignore.txt`, restart the daemon) the only real one. Undoing a word
-/// therefore also retires it: nothing corrects it again until restart.
+/// therefore also retires it: it stays protected until resumed, evicted or restarted.
 ///
 /// Deliberately not persisted: this is the list you land on by reflex, and
 /// `ignore.txt` is the one you land on by deciding. [`unlist`] clears entries
@@ -1267,13 +1388,12 @@ impl SuppressList {
         self.order.retain(|word| self.set.contains(word));
     }
 
-    #[cfg(test)]
     fn remove(&mut self, word: &str) {
         self.retain(|entry| entry != word);
     }
 
     fn contains(&self, word: &str) -> bool {
-        self.set.contains(word)
+        !self.set.is_empty() && self.set.contains(fold_for_lookup(word).as_ref())
     }
 }
 
@@ -1289,11 +1409,17 @@ pub fn suppress(word: &str) {
     }
 }
 
-/// Whether `word` has been undone this session.
+/// Release only the in-memory exception created by undo. Persistent user
+/// rules retain their own controls and never change as a side effect.
+pub fn resume_word(word: &str) {
+    crate::types::lock_forgiving(suppressed_words()).remove(&word.to_lowercase());
+}
+
+/// Whether `word` is currently protected by a session undo.
 pub fn suppressed(word: &str) -> bool {
     suppressed_words()
         .lock()
-        .is_ok_and(|set| set.contains(&word.to_lowercase()))
+        .is_ok_and(|set| set.contains(word))
 }
 
 /// Path of a user list: `<config dir>/recast/<name>`.
@@ -1500,9 +1626,8 @@ const WATCHED: [&str; 3] = ["abbrev.txt", "ignore.txt", LEARNED_FILE];
 /// effect, which for `abbrev.txt` is most of the cost of using it at all: an
 /// abbreviation is written *because* you are about to type it.
 ///
-/// On Linux this blocks on `inotify` and costs nothing at all until something
-/// changes. Everywhere else it polls — see [`poll_watch`] for why that is worth
-/// the difference rather than a filesystem-watch dependency on three platforms.
+/// Linux uses inotify and macOS uses kqueue. Polling covers Windows,
+/// linked paths and native watch failures.
 pub fn spawn_watcher() {
     // Named so that a stray thread in `top -H` or a debugger identifies itself
     // instead of showing up as another anonymous copy of the process name.
@@ -1566,7 +1691,7 @@ fn watch_forever() {
     poll_watch();
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn watch_crosses_symlink(dir: &std::path::Path) -> bool {
     // A watch on the resolved directory stays on the old target if a link changes.
     dir.ancestors()
@@ -1619,16 +1744,15 @@ fn watch_once(inotify: &nix::sys::inotify::Inotify) -> nix::Result<WatchEvent> {
     })
 }
 
-/// Modification-time polling, for the platforms without a watch this cheap.
-///
-/// macOS and Windows both have an equivalent — FSEvents and
-/// `ReadDirectoryChangesW` — but each is a chunk of FFI, and the thing being
-/// saved is three `stat`s every couple of seconds on files that are almost always
-/// absent. That is not the same trade as on Linux, where the daemon is expected
-/// to run for weeks and this was the only thing keeping it from being fully
-/// idle.
+#[cfg(target_os = "macos")]
+mod macos_watch;
+
 #[cfg(not(target_os = "linux"))]
 fn watch_forever() {
+    #[cfg(target_os = "macos")]
+    if let Some(dir) = config_dir() {
+        let _ = macos_watch::run(&dir);
+    }
     poll_watch()
 }
 
@@ -3276,6 +3400,13 @@ mod tests {
     }
 
     #[test]
+    fn rule_lookup_preserves_unicode_lowercasing() {
+        for token in ["lowercase", "API_v2", "שלום", "ǅ", "İ", "ΟΣ"] {
+            assert_eq!(fold_for_lookup(token), token.to_lowercase());
+        }
+    }
+
+    #[test]
     fn invalid_abbreviations_do_not_discard_other_rules() {
         let table = parse_abbreviations(
             "bad = before\0after\ngood = שלום🙂\nbad\0key = text\n\
@@ -3510,6 +3641,42 @@ mod real_data {
                 recovered += all.len() - bounded.len();
             }
             assert!(recovered > 10);
+        }
+    }
+
+    #[test]
+    fn streaming_and_direct_prefix_search_match_materialized_edits() {
+        for prefix in [
+            "abc",
+            "aaaa",
+            "letter",
+            "keyboadr",
+            "אבא",
+            "מקלדת",
+            "שלווום",
+        ] {
+            let english = prefix.is_ascii();
+            let reference = super::edited_prefixes(prefix, english);
+            let mut streamed = HashSet::new();
+            super::visit_edited_prefixes(prefix, english, |run| {
+                streamed.insert(run.to_owned());
+            });
+            assert_eq!(streamed, reference);
+            for run in reference
+                .iter()
+                .map(String::as_str)
+                .chain(["", "xx", "ab3", "מקל׳", "abc#"])
+            {
+                for suffix in ["", "xyz", "ת", "3", "'"] {
+                    let word = format!("{run}{suffix}");
+                    let expected = reference.iter().any(|p| word.starts_with(p));
+                    assert_eq!(
+                        super::matches_edited_prefix(prefix, &word, english),
+                        expected,
+                        "{prefix} {word}"
+                    );
+                }
+            }
         }
     }
 
@@ -4003,6 +4170,9 @@ mod rule_editor_tests {
             read_user_file("ignore.txt"),
             "# Names\nSupino\nשלום\nhostname\n"
         );
+        suppress("supino");
+        resume_word("SUPINO");
+        assert!(ignored("supino") && !suppressed("supino"));
         suppress("supino");
         set_word_ignored("SUPINO", false).unwrap();
         assert!(!ignored("Supino") && !suppressed("supino"));

@@ -12,6 +12,9 @@ type Typed = engine::Typed<Key>;
 
 const T3_BUNDLE_ID: &str = "com.t3tools.t3code";
 
+// AppKit uses different NSTextAlignment values on Intel and Apple Silicon.
+const TEXT_CENTER: isize = if cfg!(target_arch = "aarch64") { 1 } else { 2 };
+
 pub struct Mac;
 impl Platform for Mac {
     const VERIFIED_REPLACEMENT: bool = true;
@@ -21,8 +24,13 @@ impl Platform for Mac {
     type Injector = AtomicBool;
     type Focus = Focus;
     const PREVIEW_ALTERNATIVES: bool = true;
-    fn show_preview(engine: Arc<Engine<Self>>, generation: u64, choices: engine::Preview) {
-        candidate_strip::show(engine, generation, choices);
+    fn show_preview(
+        engine: Arc<Engine<Self>>,
+        generation: u64,
+        choices: engine::Preview,
+        reuse_anchor: bool,
+    ) {
+        candidate_strip::show(engine, generation, choices, reuse_anchor);
     }
     fn show_correction(focus: Focus, start: isize, text: &str, feedback: engine::Feedback) {
         correction_tint::show(focus, start, text, feedback);
@@ -1204,7 +1212,7 @@ fn request_accessibility() -> bool {
     unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0 }
 }
 
-pub(super) fn open_setup_settings() -> Result<(), String> {
+pub(crate) fn open_setup_settings() -> Result<(), String> {
     let action = if accessibility_granted() {
         SetupAction::Keyboards
     } else {

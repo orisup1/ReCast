@@ -554,7 +554,8 @@ fn watch_forever() {
 /// A signal stream built out of lines of text, which is what three of the four
 /// sources are: two of them a subprocess's stdout, one a compositor socket.
 struct Lines<R> {
-    lines: std::io::Lines<R>,
+    reader: R,
+    line: String,
     /// Whether a line means the layout changed. The rest are the other traffic
     /// on the same stream — a `gdbus monitor` reports every signal the
     /// destination emits, and Hyprland's event socket carries thirty-odd event
@@ -573,8 +574,19 @@ impl<R: std::io::BufRead> Iterator for Lines<R> {
             // A read error ends the stream rather than spinning on it: the
             // socket is gone, or the child died, and neither gets better by
             // being read again.
-            let line = self.lines.next()?.ok()?;
-            if (self.interesting)(&line) {
+            use std::io::{BufRead, Read};
+            const MAX_LINE: u64 = 1024 * 1024;
+            self.line.clear();
+            let n = self
+                .reader
+                .by_ref()
+                .take(MAX_LINE + 1)
+                .read_line(&mut self.line)
+                .ok()?;
+            if n == 0 || n as u64 > MAX_LINE {
+                return None;
+            }
+            if (self.interesting)(self.line.trim_end_matches(['\r', '\n'])) {
                 return Some(());
             }
         }
@@ -597,7 +609,8 @@ impl<R: std::io::BufRead + Send + 'static> Lines<R> {
         child: Option<std::process::Child>,
     ) -> Signals {
         Box::new(Lines {
-            lines: reader.lines(),
+            reader,
+            line: String::new(),
             interesting,
             _child: child,
         })
@@ -677,7 +690,12 @@ fn command_output(command: &mut std::process::Command) -> Option<String> {
                     return String::from_utf8(bytes).ok();
                 }
             }
-            std::thread::sleep(Duration::from_millis(1));
+            if eof {
+                // A process may close stdout before exiting.
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                super::reply::wait_ready(&stdout, nix::poll::PollFlags::POLLIN, deadline)?;
+            }
         }
     })();
     if result.is_none() {
@@ -689,6 +707,47 @@ fn command_output(command: &mut std::process::Command) -> Option<String> {
         let _ = child.wait();
     }
     result
+}
+
+/// A full Unix listener queue can block connect before any I/O timeout
+/// applies. On Linux a nonblocking Unix connect then returns EAGAIN.
+/// Drop the socket and let the normal backend retry policy handle it.
+fn connect_compositor(path: &std::path::Path) -> Option<std::os::unix::net::UnixStream> {
+    use nix::sys::socket::{connect, socket, AddressFamily, SockFlag, SockType, UnixAddr};
+    use std::os::fd::AsRawFd;
+
+    let address = UnixAddr::new(path).ok()?;
+    let fd = socket(
+        AddressFamily::Unix,
+        SockType::Stream,
+        SockFlag::SOCK_NONBLOCK | SockFlag::SOCK_CLOEXEC,
+        None,
+    )
+    .ok()?;
+    connect(fd.as_raw_fd(), &address).ok()?;
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(false).ok()?;
+    Some(stream)
+}
+
+#[test]
+fn full_compositor_queue_declines_without_waiting_for_accept() {
+    use std::os::unix::net::UnixListener;
+    let path = std::env::temp_dir().join(format!("recast-queue-{}", std::process::id()));
+    let listener = UnixListener::bind(&path).unwrap();
+    nix::sys::socket::listen(&listener, 0).unwrap();
+    let first = connect_compositor(&path).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn({
+        let path = path.clone();
+        move || tx.send(connect_compositor(&path).is_none()).unwrap()
+    });
+    let declined = rx.recv_timeout(std::time::Duration::from_secs(2));
+    drop(listener);
+    drop(first);
+    std::fs::remove_file(path).unwrap();
+    worker.join().unwrap();
+    assert_eq!(declined, Ok(true));
 }
 
 /// Our own injector, which must never be mistaken for a keyboard the user
@@ -715,7 +774,7 @@ const INJECTOR: &str = "recast-injector";
 /// It also removes a dependency on `hyprctl` being installed and on `PATH` for
 /// whatever session started the daemon.
 mod hypr {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -748,16 +807,18 @@ mod hypr {
     }
 
     pub fn request_with_timeout(command: &str, timeout: Duration) -> Option<String> {
-        request_on(UnixStream::connect(socket_path()?).ok()?, command, timeout)
+        request_on(
+            super::connect_compositor(&socket_path()?)?,
+            command,
+            timeout,
+        )
     }
 
     fn request_on(mut stream: UnixStream, command: &str, timeout: Duration) -> Option<String> {
-        stream.set_read_timeout(Some(timeout)).ok()?;
+        let deadline = Instant::now() + timeout;
         stream.set_write_timeout(Some(timeout)).ok()?;
         stream.write_all(command.as_bytes()).ok()?;
-        let mut reply = String::new();
-        stream.read_to_string(&mut reply).ok()?;
-        Some(reply)
+        super::super::reply::Reply(&stream, deadline).text(1024 * 1024)
     }
 
     #[test]
@@ -900,7 +961,7 @@ mod hypr {
         let path = socket_path()?.parent()?.join(".socket2.sock");
         // No read timeout, unlike `request`: waiting is the whole job here, and
         // a timeout would end the stream on the first quiet quarter-second.
-        let stream = UnixStream::connect(path).ok()?;
+        let stream = super::connect_compositor(&path)?;
         Some(super::Lines::stream(
             std::io::BufReader::new(stream),
             is_layout_event,
@@ -1049,7 +1110,7 @@ mod sway {
     /// to read — a `read_to_string` here would block until sway closed the
     /// connection, which it does not do between messages. Shared with the event
     /// stream, where that property is the point rather than a hazard.
-    fn recv(stream: &mut UnixStream) -> Option<String> {
+    fn recv(stream: &mut impl Read) -> Option<String> {
         let mut header = [0u8; 14];
         stream.read_exact(&mut header).ok()?;
         if &header[..6] != MAGIC {
@@ -1090,11 +1151,11 @@ mod sway {
     }
 
     fn request_with_timeout(kind: u32, payload: &str, timeout: Duration) -> Option<String> {
-        let mut stream = UnixStream::connect(socket_path()?).ok()?;
-        stream.set_read_timeout(Some(timeout)).ok()?;
+        let mut stream = super::connect_compositor(&socket_path()?)?;
+        let deadline = Instant::now() + timeout;
         stream.set_write_timeout(Some(timeout)).ok()?;
         send(&mut stream, kind, payload)?;
-        recv(&mut stream)
+        recv(&mut super::super::reply::Reply(&stream, deadline))
     }
 
     fn succeeded(reply: &serde_json::Value) -> bool {
@@ -1148,17 +1209,19 @@ mod sway {
     /// Use a separate connection for input events. Once subscribed, wait for
     /// events with no idle timeout.
     pub fn subscribe() -> Option<super::Signals> {
-        let stream = UnixStream::connect(socket_path()?).ok()?;
+        let stream = super::connect_compositor(&socket_path()?)?;
         Some(Box::new(subscribe_on(stream, IO_TIMEOUT)?))
     }
 
     fn subscribe_on(mut stream: UnixStream, timeout: Duration) -> Option<Events> {
-        stream.set_read_timeout(Some(timeout)).ok()?;
+        let deadline = Instant::now() + timeout;
         stream.set_write_timeout(Some(timeout)).ok()?;
         send(&mut stream, SUBSCRIBE, "[\"input\"]")?;
         // sway replies to the subscription itself before any event; reading it
         // here keeps the iterator's messages aligned with actual events.
-        let reply = serde_json::from_str(&recv(&mut stream)?).ok()?;
+        let reply =
+            serde_json::from_str(&recv(&mut super::super::reply::Reply(&stream, deadline))?)
+                .ok()?;
         if !succeeded(&reply) {
             return None;
         }
@@ -2282,6 +2345,16 @@ mod tests {
             Err(nix::errno::Errno::ECHILD),
             "a disconnected watcher must not leave a child behind when reconnecting"
         );
+    }
+
+    #[test]
+    fn signal_lines_reject_overflow_and_preserve_framing() {
+        let mut bytes = b"ignored\nvalid\r\n".to_vec();
+        bytes.extend(std::iter::repeat_n(b'x', 1024 * 1024 + 1));
+        bytes.extend_from_slice(b"\nvalid\n");
+        let mut signals = Lines::stream(std::io::Cursor::new(bytes), |line| line == "valid", None);
+        assert_eq!(signals.next(), Some(()));
+        assert_eq!(signals.next(), None);
     }
 
     #[test]

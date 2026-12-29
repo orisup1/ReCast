@@ -135,7 +135,7 @@ For each supported combination:
    least 24 offers, including original-text checkpoints. Repeat with quick taps
    and deliberate taps. The source must stay `ther` while a small strip changes its highlighted offer.
    Verify the filled highlight remains legible in light and dark appearance,
-   including the original-text choice. Check the shortcut hints, long English
+   including the original-text choice. Check long English
    and Hebrew choices, and a caret near each screen edge (including a secondary
    display): the strip must stay on screen and open above a low caret.
    Space accepts exactly once; no leftover first letters such as `wtthrough`.
@@ -187,6 +187,31 @@ Linux Hyprland/GTK trials are recorded in `CORRECTION-UX.md` and `PERFORMANCE.md
 Other native desktops and Windows still require runtime checks. Cross-target
 compilation, engine simulations, and fixture checks must not be reported as
 native acceptance or measured end-to-end typing latency.
+
+### Two-field focus changes on Hyprland
+
+Use a disposable desktop account. This test stops a standalone daemon and
+generates real keyboard input through uinput. Close unrelated windows, keep the
+test window in front and leave the physical keyboard alone. Pass `--restore`
+with the previous binary if it should restart after the trial.
+
+```sh
+python3 scripts/check_linux_replay.py --binary /path/to/candidate/recast \
+  --restore /path/to/installed/recast --output /tmp/recast-focus-helper-0.json \
+  --rounds 8 --spaces 1 --space-hold-ms 125 --focus-delay-ms 0 --helper 1
+```
+
+Repeat at 1, 5, 25 and 125 ms with separate output files. Repeat the series
+with `--helper 0`, then with `--helper 0 --wayland 0`. Confirm the actual
+delivery path in the logs. The requested delay starts when GTK sees the space.
+Compare it with `focus_moved_ms`, measured from the triggering key press.
+
+Each cold start first requires a successful correction without moving focus.
+The second field then contains the same `recieve ` ending as the first.
+During the race, `passed` allows either a complete correction before the move
+or an unchanged word. Count `corrected` and `unchanged` separately. Check
+both buffers, both carets and the layout. Even a transient write to the second
+field or a late edit to the first fails the trial. Retain the JSON on failure.
 
 ## Fluid correction regression checks
 
@@ -264,3 +289,57 @@ opt-in; queued trials and following text measure different workloads. Set
 Undo deliberately suppresses a rejected word for the session, so undo trials use
 one round. Run separate trials for actual native GNOME/KDE Wayland, Sway and X11,
 and for native macOS/Windows apps; cross-compilation cannot validate their UI.
+
+## Keyboard review matrix
+
+Run every row against the same basic journey. Use a disposable profile and
+synthetic text. Record the first point where the writer would have to stop,
+open another window, or repair text by hand.
+
+1. Open Help and Practice. Compare the advertised keys with the current
+   bindings. Complete the three steps in one field, without clearing it.
+   Confirm no new history, learning or first-correction notice. Check the
+   recovery action and Start over when a step is unavailable.
+2. In a supported editor, try a correction, a protected word, a saved
+   abbreviation, a completion, an explicit spelling request and a selected
+   layout conversion. Repeat in the other language. Try `thbyrbhy` on English
+   with Left Shift and normal defaults. Check **אינטרנט**, local alternatives,
+   the original, two trailing spaces and undo. Test application rules separately.
+3. Browse quickly. On Mac, press Space during a delayed highlight change.
+   Verify the displayed choice wins and Space occurs once. Cancel with Escape,
+   focus loss and Enter. Check the original text on every page. Test narrow
+   screens, long shared prefixes, increased contrast and reduced motion.
+   At 360 points wide, mix short Hebrew words with long alternatives.
+   Short choices should remain readable and the original action recognizable.
+4. Tab through all Settings pages, rapidly change examples and check that
+   only the final result remains. Confirm a screen reader announces stable
+   field names as results change. Verify key swaps survive a relaunch and
+   conflicting environment overrides leave bindings unchanged.
+5. Undo a fix, inspect History, and resume just that word. Repeat with a
+   separately saved exception and confirm the saved rule remains. Check
+   incoming corrections, Refresh, resizing and pagination. Stop logging from
+   inside the log window. Confirm entries remain available until a new log
+   starts or the window closes. Verify the tray follows the recording state.
+6. Check the Linux window and terminal dashboard where available. Try 40×12,
+   80×24 and 124×36 terminals. Visit all three tabs, scroll help, select a
+   paused word, resume it with **u**, and confirm Quit stays discoverable.
+
+| Pass | Configuration | Extra check |
+| --- | --- | --- |
+| 1 | Defaults | Run the entire line without moving the caret. |
+| 2 | Prefer Hebrew, minimum window | Check RTL alignment and reachable footer buttons. |
+| 3 | Right Ctrl undo, Left Ctrl double tap | Undo immediately. Double-tap conversion still works. |
+| 4 | Left Ctrl shared with Either Ctrl | Explain the delay and offer to keep undo on the chosen side. |
+| 5 | Swapped Shift keys, wide window | Help, Practice and actual gestures agree. |
+| 6 | Automatic spelling and completion off | Explicit spelling stays available. Ask before enabling completion. |
+| 7 | Double tap and completion key disabled | Guide setup before accepting input for a blocked step. |
+| 8 | Prefer English, 14-character completion minimum | Offer a usable longer prefix. |
+| 9 | Timed pause or missing focus support | Offer recovery without making a silent edit. |
+| 10 | Manual-only application | Keep automatic checks off in that editor. Explicit suggestions still work. |
+
+For automated coverage, run `make test`, the Python desktop and replay tests,
+`node scripts/test_gnome_extension.cjs` and `node scripts/test_native_editing.cjs`.
+Run `RECAST_MINUTE_SEED=2901 make impossible-minute` through seed 2910 for ten
+additional typing schedules. Omit the variable for the full 2,048-seed sweep.
+These checks exercise the engine, CLI and fixtures. Live keyboard permissions,
+screen readers and host editors still require native checks.

@@ -32,6 +32,7 @@ struct RankedCandidate {
     stem: Option<String>,
     context_discount: f32,
     learned_discount: f32,
+    mechanical_discount: f32,
     edits: u8,
 }
 
@@ -175,8 +176,8 @@ fn assess_with_visible(
     for candidate in result.candidates.iter().take(2) {
         let evidence = &candidate.evidence;
         details.push_str(&format!(
-            "\n  {}: score {:.2}, edit cost {}, {} rank {}; context discount {:.2}; learned edit discount {:.2}.",
-            evidence.text, evidence.score, evidence.cost, if candidate.stem.is_some() { "inferred" } else { "frequency" }, evidence.rank, candidate.context_discount, candidate.learned_discount
+            "\n  {}: score {:.2}, edit cost {}, {} rank {}; context discount {:.2}; learned edit discount {:.2}; repeated key or final form discount {:.2}.",
+            evidence.text, evidence.score, evidence.cost, if candidate.stem.is_some() { "inferred" } else { "frequency" }, evidence.rank, candidate.context_discount, candidate.learned_discount, candidate.mechanical_discount
         ));
         if let Some(stem) = &candidate.stem {
             details.push_str(&format!(
@@ -428,14 +429,33 @@ fn search(
                 20.0 * context.offer_boost(&text).ln() as f32
             }
         });
-        let cost = cost
-            + if stem.is_some() {
-                STEM_INFERENCE_COST
-            } else {
-                0
-            };
-        let learned_discount = super::class_discount(typo_class(&plain, &text), typo_counts);
-        let score = super::score(cost, rank, &text) - discount - learned_discount;
+        // A directly attested word recovered by releasing a repeated
+        // key or fixing a final form retains every other letter. Prefer
+        // that evidence over a different root. Apply after the rank
+        // gates so the discount cannot admit a previously ineligible edit.
+        let mechanical = automatic
+            && direct_rank.is_some()
+            && letters.len() >= 5
+            && ((edits == 1 && cost == FINAL_FORM_COST)
+                || (cost == super::COST_DOUBLE && candidate.len() + 1 == letters.len())
+                || (edits == 2
+                    && cost == super::COST_DOUBLE + FINAL_FORM_COST
+                    && candidate.len() + 1 == letters.len()
+                    && !valid_finals(&letters)));
+        let cost = if stem.is_some() {
+            cost + STEM_INFERENCE_COST
+        } else {
+            cost
+        };
+        let learned_discount = if typo_counts == [0; 3] {
+            0.0
+        } else {
+            super::class_discount(typo_class(&plain, &text), typo_counts)
+        };
+        // Half a margin cannot resolve a tie by itself.
+        let mechanical_discount = if mechanical { MIN_SCORE_GAP / 2.0 } else { 0.0 };
+        let score =
+            super::score(cost, rank, &text) - discount - learned_discount - mechanical_discount;
         let visible = if decorations == 0 {
             text.clone()
         } else {
@@ -456,6 +476,7 @@ fn search(
             stem: stem.map(|(stem, _)| stem),
             context_discount: discount,
             learned_discount,
+            mechanical_discount,
             edits,
         };
         if candidates
@@ -733,24 +754,28 @@ pub(crate) fn typo_class(typed: &str, corrected: &str) -> Option<usize> {
     {
         return None;
     }
-    let (a, b): (Vec<_>, Vec<_>) = (typed.chars().collect(), corrected.chars().collect());
-    let prefix = a.iter().zip(&b).take_while(|(a, b)| a == b).count();
-    let (a, b) = (&a[prefix..], &b[prefix..]);
-    if a.len() == b.len() {
-        if a.len() >= 2 && a[0] == b[1] && a[1] == b[0] && a[2..] == b[2..] {
-            return Some(0);
+    // A single edit must explain the first differing letter and leave
+    // identical suffixes. Compare borrowed UTF-8 slices, including final forms.
+    let (mut a, mut b) = (typed.chars(), corrected.chars());
+    loop {
+        let (left, right) = (a.as_str(), b.as_str());
+        let (x, y) = (a.next(), b.next());
+        if x == y {
+            x?;
+            continue;
         }
-        if !a.is_empty()
-            && a[1..] == b[1..]
-            && medial(a[0]) != medial(b[0])
-            && substitution_cost(a[0], b[0]) <= super::COST_ADJACENT_DIAG
-        {
-            return Some(1);
+        if a.as_str() == right || b.as_str() == left {
+            return Some(2);
         }
-    } else if (a.len() == b.len() + 1 && a[1..] == *b) || (b.len() == a.len() + 1 && *a == b[1..]) {
-        return Some(2);
+        let (x, y) = (x?, y?);
+        if a.as_str() == b.as_str() {
+            return (medial(x) != medial(y)
+                && substitution_cost(x, y) <= super::COST_ADJACENT_DIAG)
+                .then_some(1);
+        }
+        return (a.next() == Some(y) && b.next() == Some(x) && a.as_str() == b.as_str())
+            .then_some(0);
     }
-    None
 }
 
 pub(crate) fn is_mark(letter: char) -> bool {
@@ -1226,6 +1251,9 @@ mod tests {
             ("מחבש", "מחשב", 0),
             ("שלופ", "שלום", 1),
             ("מסמךך", "מסמך", 2),
+            ("אב", "א", 2),
+            ("א", "אב", 2),
+            ("בא", "אב", 0),
             ("ספור", "סיפור", 2),
         ] {
             assert_eq!(typo_class(typed, corrected), Some(class), "{typed}");

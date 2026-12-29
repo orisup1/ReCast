@@ -161,7 +161,7 @@ impl<P: Platform> Engine<P> {
             // A shared key must wait long enough to distinguish undo from conversion.
             let engine = Arc::clone(self);
             let bindings = st.shortcut_bindings.clone();
-            thread::spawn(move || {
+            if !super::launch(move || {
                 thread::sleep(super::DOUBLE_TAP_WINDOW);
                 let mut st = engine.lock();
                 st.sync_shortcuts(&crate::config::Config::global());
@@ -172,7 +172,9 @@ impl<P: Platform> Engine<P> {
                     st.last_action_tap = None;
                     engine.perform_action(st, true);
                 }
-            });
+            }) {
+                st.last_action_tap = None;
+            }
         }
     }
 

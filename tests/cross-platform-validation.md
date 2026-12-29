@@ -1,6 +1,7 @@
 # Cross-platform verification — 2026-11-13
 
-This checks the current working tree, including the word-replacement fixes.
+For 0.11.0, see [candidate verification](../DISTRIBUTION.md#0110-candidate-verification).
+This report covers the November working tree, including the word-replacement fixes.
 Passing tests establish the covered behavior, not perfect compatibility with
 every application, keyboard mapping, compositor, or operating-system version.
 

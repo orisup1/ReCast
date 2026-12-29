@@ -14,6 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::complete::config_dir;
 use crate::config::Config;
+use crate::platform::engine::TimingKey;
 
 /// Where personal data lives.
 const PERSONAL_DIR: &str = "personal";
@@ -102,7 +103,7 @@ pub(crate) fn record_use(event: UseEvent) {
     }
     if let Ok(mut counts) = usefulness().lock() {
         increment(&mut counts[event as usize]);
-        USE_DIRTY.store(true, Ordering::Relaxed);
+        mark_dirty(&USE_DIRTY);
     }
 }
 
@@ -205,7 +206,7 @@ pub fn record_rule(tag: &str, undone: bool) {
     });
     if let Ok(mut counts) = rule_stats().lock() {
         increment(&mut counts[index][usize::from(undone)]);
-        RULE_STATS_DIRTY.store(true, Ordering::Relaxed);
+        mark_dirty(&RULE_STATS_DIRTY);
     }
 }
 
@@ -270,7 +271,7 @@ pub(crate) fn record_abstain(abstain: crate::types::Abstain) {
         if abstain.lead.is_some_and(|lead| lead >= 3.0) {
             increment(&mut counts[index][1]);
         }
-        ABSTAIN_DIRTY.store(true, Ordering::Relaxed);
+        mark_dirty(&ABSTAIN_DIRTY);
     }
 }
 
@@ -339,6 +340,21 @@ fn parse_freq_file(text: &str) -> HashMap<String, u64> {
     map
 }
 
+/// Reject common structured tokens in both saved stores. These checks
+/// reduce exposure, but ordinary-looking words can still be sensitive.
+fn learnable_token(word: &str) -> bool {
+    !word.is_empty()
+        && word.len() <= crate::types::MAX_WORD_KEYS * 4
+        && !word.starts_with('#')
+        && !word.contains(['@', '=', '\\', '/'])
+        && !word
+            .get(..4)
+            .is_some_and(|start| start.eq_ignore_ascii_case("www."))
+        && !word.chars().any(|c| c.is_whitespace() || c.is_control())
+        && word.chars().count() <= crate::types::MAX_WORD_KEYS
+        && word.chars().any(char::is_alphabetic)
+}
+
 /// Count a word once across different surrounding sentence punctuation.
 fn frequency_word(text: &str) -> Option<String> {
     let text = text.trim();
@@ -348,10 +364,7 @@ fn frequency_word(text: &str) -> Option<String> {
         text
     };
     let word = word.trim_end_matches(['.', ',', '!', '?', ':', ';']);
-    (!word.is_empty()
-        && !word.starts_with('#')
-        && !word.contains(|c: char| c.is_whitespace() || c.is_control()))
-    .then(|| word.to_lowercase())
+    learnable_token(word).then(|| word.to_lowercase())
 }
 
 /// Record that `word` was typed/accepted. Call for every finished word that
@@ -371,7 +384,7 @@ pub fn record_word(word: &str) {
             return;
         }
         increment(map.entry(word).or_insert(0));
-        FREQ_DIRTY.store(true, Ordering::Relaxed);
+        mark_dirty(&FREQ_DIRTY);
     }
 }
 
@@ -472,10 +485,75 @@ fn confusion_time() -> u64 {
         .as_secs()
 }
 
-/// In-memory confusion map: what the user typed -> what it was corrected to.
-fn confusions_map() -> &'static Mutex<Confusions> {
-    static MAP: OnceLock<Mutex<Confusions>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(load_confusions()))
+// Keep the derived counts under the same lock as votes. Updates and undo
+// invalidate both languages before publishing a changed map.
+#[derive(Default)]
+struct ConfusionStore {
+    pairs: Confusions,
+    stats: Option<TypoStats>,
+}
+
+struct TypoStats {
+    sampled: u64,
+    expires: u64,
+    counts: [[u64; 3]; 2],
+}
+
+impl ConfusionStore {
+    fn edit(&mut self) -> &mut Confusions {
+        self.stats = None;
+        &mut self.pairs
+    }
+
+    fn counts(&mut self, now: u64) -> [[u64; 3]; 2] {
+        if let Some(stats) = &self.stats {
+            if (stats.sampled..stats.expires).contains(&now) {
+                return stats.counts;
+            }
+        }
+        let mut counts = [[0u64; 3]; 2];
+        let mut expires = u64::MAX;
+        for (typed, corrections) in &self.pairs {
+            let language = usize::from(!typed.is_ascii());
+            for (corrected, evidence) in corrections {
+                let votes = evidence.count_at(now);
+                if votes < 2 {
+                    continue;
+                }
+                let class = if language == 0 {
+                    crate::spell::typo_class(typed, corrected)
+                } else {
+                    crate::spell::hebrew::typo_class(typed, corrected)
+                };
+                if let Some(class) = class {
+                    let count = &mut counts[language][class];
+                    *count = count.saturating_add(votes);
+                    // Decay is per pair. New votes do not restart its clock.
+                    let age = now.saturating_sub(evidence.decayed_at) % CONFUSION_HALF_LIFE;
+                    let next = now
+                        .max(evidence.decayed_at)
+                        .saturating_add(CONFUSION_HALF_LIFE - age);
+                    expires = expires.min(next);
+                }
+            }
+        }
+        self.stats = Some(TypoStats {
+            sampled: now,
+            expires,
+            counts,
+        });
+        counts
+    }
+}
+
+fn confusion_store() -> &'static Mutex<ConfusionStore> {
+    static STORE: OnceLock<Mutex<ConfusionStore>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        Mutex::new(ConfusionStore {
+            pairs: load_confusions(),
+            stats: None,
+        })
+    })
 }
 
 /// Load confusions file.
@@ -489,7 +567,7 @@ fn load_confusions() -> Confusions {
             !line.starts_with('#') && line.split('\t').count() == 3
         })
     {
-        CONFUSIONS_DIRTY.store(true, Ordering::Relaxed);
+        mark_dirty(&CONFUSIONS_DIRTY);
     }
     map
 }
@@ -507,19 +585,24 @@ fn parse_confusions_at(text: &str, now: u64) -> Confusions {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let parts: Vec<&str> = line.split('\t').collect();
-        if matches!(parts.len(), 3 | 4) {
-            if let Ok(count) = parts[2].trim().parse::<u64>() {
-                let decayed_at = match parts.get(3) {
+        let mut fields = line.split('\t').map(str::trim);
+        if let (Some(typed), Some(corrected), Some(count)) =
+            (fields.next(), fields.next(), fields.next())
+        {
+            if !learnable_token(typed) || !learnable_token(corrected) {
+                continue;
+            }
+            if let Ok(count) = count.parse::<u64>() {
+                let decayed_at = match fields.next() {
                     Some(timestamp) => match timestamp.trim().parse::<u64>() {
                         Ok(timestamp) => timestamp.min(now),
                         Err(_) => continue,
                     },
                     None => now,
                 };
-                let typed = parts[0].trim().to_lowercase();
-                let corrected = parts[1].trim().to_lowercase();
-                if !typed.is_empty() && !corrected.is_empty() {
+                let typed = typed.to_lowercase();
+                let corrected = corrected.to_lowercase();
+                if fields.next().is_none() && typed != corrected {
                     let known = outer
                         .get(&typed)
                         .is_some_and(|corrections| corrections.contains_key(&corrected));
@@ -567,7 +650,7 @@ fn correction_body(text: &str) -> &str {
 }
 
 fn record_confusion_with_weight(typed: &str, corrected: &str, weight: u64) {
-    if !enabled() {
+    if !enabled() || !learnable_token(typed.trim()) || !learnable_token(corrected.trim()) {
         return;
     }
     let typed = correction_word(typed);
@@ -575,7 +658,8 @@ fn record_confusion_with_weight(typed: &str, corrected: &str, weight: u64) {
     if typed.is_empty() || corrected.is_empty() || typed == corrected {
         return;
     }
-    if let Ok(mut map) = confusions_map().lock() {
+    if let Ok(mut store) = confusion_store().lock() {
+        let map = store.edit();
         let now = confusion_time();
         let known = map
             .get(&typed)
@@ -602,41 +686,25 @@ fn record_confusion_with_weight(typed: &str, corrected: &str, weight: u64) {
             });
         evidence.decay(now);
         evidence.count = evidence.count.saturating_add(weight);
-        CONFUSIONS_DIRTY.store(true, Ordering::Relaxed);
+        mark_dirty(&CONFUSIONS_DIRTY);
     }
 }
 
-/// A snapshot keeps locks and file reads out of the spelling candidate loop.
-/// Repeated passive votes or a stronger explicit selection contribute evidence.
-pub(crate) fn typo_counts() -> [u64; 3] {
-    typo_counts_with(crate::spell::typo_class)
-}
-
-/// Keep Hebrew and English channel evidence separate; their letter and
-/// repetition patterns are not interchangeable despite shared key geometry.
-pub(crate) fn hebrew_typo_counts() -> [u64; 3] {
-    typo_counts_with(crate::spell::hebrew::typo_class)
-}
-
-fn typo_counts_with(classify: fn(&str, &str) -> Option<usize>) -> [u64; 3] {
-    let mut counts = [0u64; 3];
-    if !enabled() {
-        return counts;
-    }
-    if let Ok(map) = confusions_map().lock() {
-        let now = confusion_time();
-        for (typed, corrections) in map.iter() {
-            for (corrected, evidence) in corrections {
-                let count = evidence.count_at(now);
-                if count >= 2 {
-                    if let Some(class) = classify(typed, corrected) {
-                        counts[class] = counts[class].saturating_add(count);
-                    }
-                }
-            }
+fn class_counts() -> [[u64; 3]; 2] {
+    if enabled() {
+        if let Ok(mut store) = confusion_store().lock() {
+            return store.counts(confusion_time());
         }
     }
-    counts
+    [[0; 3]; 2]
+}
+
+pub(crate) fn typo_counts() -> [u64; 3] {
+    class_counts()[0]
+}
+
+pub(crate) fn hebrew_typo_counts() -> [u64; 3] {
+    class_counts()[1]
 }
 
 /// Undo withdraws three votes for this replacement, outweighing passive retention.
@@ -645,14 +713,15 @@ pub(crate) fn reject_confusion(typed: &str, corrected: &str) {
     if !enabled() {
         return;
     }
-    if let Ok(mut map) = confusions_map().lock() {
+    if let Ok(mut store) = confusion_store().lock() {
+        let map = store.edit();
         if let Some(evidence) = map
             .get_mut(&correction_word(typed))
             .and_then(|inner| inner.get_mut(&correction_word(corrected)))
         {
             evidence.decay(confusion_time());
             evidence.count = evidence.count.saturating_sub(3);
-            CONFUSIONS_DIRTY.store(true, Ordering::Relaxed);
+            mark_dirty(&CONFUSIONS_DIRTY);
         }
     }
 }
@@ -671,33 +740,30 @@ pub(crate) fn personal_candidate(typed: &str) -> Option<(String, f32)> {
         return None;
     }
     let typed = correction_word(typed);
-    let map = confusions_map().lock().ok()?;
-    let inner = map.get(&typed)?;
+    let store = confusion_store().lock().ok()?;
+    let inner = store.pairs.get(&typed)?;
     let now = confusion_time();
-    let best = preferred_confusion(inner, now)?;
-    let count = inner.get(best)?.count_at(now);
-    let competing = inner
-        .iter()
-        .filter(|(word, _)| *word != best)
-        .fold(0u64, |total, (_, evidence)| {
-            total.saturating_add(evidence.count_at(now))
-        });
-    let lead = (4.0 + 2.0 * (count.saturating_sub(competing) as f32).ln()).min(12.0);
+    let (best, margin) = preferred_confusion(inner, now)?;
+    let lead = (4.0 + 2.0 * (margin as f32).ln()).min(12.0);
     Some((best.clone(), lead))
 }
 
-fn preferred_confusion(inner: &HashMap<String, Confusion>, now: u64) -> Option<&String> {
-    let (best, count) = inner
+fn preferred_confusion(inner: &HashMap<String, Confusion>, now: u64) -> Option<(&String, u64)> {
+    // Accumulate competing votes separately. Subtracting the winner from
+    // a saturated total would give it a spurious lead on hand-edited data.
+    let mut votes = inner
         .iter()
-        .map(|(word, evidence)| (word, evidence.count_at(now)))
-        .max_by_key(|(_, count)| *count)?;
-    let competing = inner
-        .iter()
-        .filter(|(word, _)| *word != best)
-        .fold(0u64, |sum, (_, evidence)| {
-            sum.saturating_add(evidence.count_at(now))
-        });
-    (count >= 2 && count / 2 >= competing && count.saturating_sub(competing) >= 2).then_some(best)
+        .map(|(word, evidence)| (word, evidence.count_at(now)));
+    let mut best = votes.next()?;
+    let mut competing = 0u64;
+    for mut pair in votes {
+        if pair.1 > best.1 {
+            std::mem::swap(&mut best, &mut pair);
+        }
+        competing = competing.saturating_add(pair.1);
+    }
+    let margin = best.1.saturating_sub(competing);
+    (margin >= 2 && best.1 / 2 >= competing).then_some((best.0, margin))
 }
 
 /// Write confusions to disk atomically.
@@ -706,8 +772,8 @@ fn flush_confusions() -> std::io::Result<()> {
         return Ok(());
     };
     // Clone the map while holding the lock, then release it before writing.
-    let map = match confusions_map().lock() {
-        Ok(m) => m.clone(),
+    let map = match confusion_store().lock() {
+        Ok(store) => store.pairs.clone(),
         Err(_) => return Err(std::io::Error::other("personal confusions lock poisoned")),
     };
     let out = confusions_text(&map);
@@ -784,38 +850,38 @@ impl Pace {
 }
 
 /// In-memory typing profile: aggregated dwell times and digraph intervals.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct TypingProfile {
     pace: Pace,
     /// Key -> list of dwell times (press to release) in microseconds.
-    dwells: HashMap<String, VecDeque<u64>>,
+    dwells: HashMap<TimingKey, VecDeque<u64>>,
     /// Digraph (prev_key, key) -> list of intervals in microseconds.
-    digraphs: HashMap<(String, String), VecDeque<u64>>,
+    digraphs: HashMap<(TimingKey, TimingKey), VecDeque<u64>>,
     /// Total keystrokes seen.
     total_keys: u64,
     /// Last key press time for digraph calculation.
-    last_press: Option<(String, SystemTime)>,
+    last_press: Option<(TimingKey, SystemTime)>,
     /// Press time by held key, for dwell calculation on release.
-    presses: HashMap<String, SystemTime>,
+    presses: HashMap<TimingKey, SystemTime>,
 }
 
 impl TypingProfile {
-    fn press(&mut self, key: String, time: SystemTime) {
+    fn press(&mut self, key: TimingKey, time: SystemTime) {
         if let Some((previous, previous_time)) = self.last_press.take() {
             if let Ok(interval) = time.duration_since(previous_time) {
                 self.pace.observe(interval);
                 if interval < Duration::from_secs(1) {
-                    let samples = self.digraphs.entry((previous, key.clone())).or_default();
+                    let samples = self.digraphs.entry((previous, key)).or_default();
                     push_timing_sample(samples, interval);
                 }
             }
         }
-        self.last_press = Some((key.clone(), time));
+        self.last_press = Some((key, time));
         self.presses.insert(key, time);
         increment(&mut self.total_keys);
     }
 
-    fn release(&mut self, key: String, time: SystemTime) -> bool {
+    fn release(&mut self, key: TimingKey, time: SystemTime) -> bool {
         let Some(dwell) = self
             .presses
             .remove(&key)
@@ -857,58 +923,64 @@ pub(crate) fn reset_key_timing() {
     }
 }
 
-pub(crate) fn record_key_press(key_name: &str, time: SystemTime) -> Duration {
+pub(crate) fn record_key_press(key: TimingKey, time: SystemTime) -> Duration {
     if let Ok(mut profile) = typing_profile().lock() {
-        profile.press(key_name.to_lowercase(), time);
-        PROFILE_DIRTY.store(true, Ordering::Relaxed);
+        profile.press(key, time);
+        mark_dirty(&PROFILE_DIRTY);
         profile.pace.preparation_gap()
     } else {
         MIN_PREPARATION_GAP
     }
 }
 
-pub(crate) fn record_key_release(key_name: &str, time: SystemTime) {
+pub(crate) fn record_key_release(key: TimingKey, time: SystemTime) {
     if let Ok(mut profile) = typing_profile().lock() {
-        if profile.release(key_name.to_lowercase(), time) {
-            PROFILE_DIRTY.store(true, Ordering::Relaxed);
+        if profile.release(key, time) {
+            mark_dirty(&PROFILE_DIRTY);
         }
     }
 }
 
-/// Flush typing profile to disk (JSON-ish text).
+// Preserve the existing upper median for even sample counts.
+fn median(samples: &mut [u64]) -> Option<u64> {
+    if samples.is_empty() {
+        return None;
+    }
+    let middle = samples.len() / 2;
+    Some(*samples.select_nth_unstable(middle).1)
+}
+
 fn flush_profile() -> std::io::Result<()> {
+    use std::fmt::Write;
     let Some(path) = personal_path(PROFILE_FILE) else {
         return Ok(());
     };
-    let profile = match typing_profile().lock() {
-        Ok(p) => p.clone(),
-        Err(_) => return Err(std::io::Error::other("typing profile lock poisoned")),
+    // Keep held keys and their timestamps on the capture side.
+    let (total, mut dwells, mut digraphs) = {
+        let profile = typing_profile()
+            .lock()
+            .map_err(|_| std::io::Error::other("typing profile lock poisoned"))?;
+        (
+            profile.total_keys,
+            profile.dwells.clone(),
+            profile.digraphs.clone(),
+        )
     };
-    let mut out = String::from("# Typing profile — written by ReCast\n");
-    out.push_str(&format!("total_keys: {}\n", profile.total_keys));
-    let mut intervals: Vec<u64> = profile
-        .digraphs
-        .values()
-        .flat_map(|values| values.iter().copied())
-        .collect();
-    intervals.sort_unstable();
-    if let Some(global) = intervals.get(intervals.len() / 2) {
-        out.push_str(&format!("global_median_interval_us: {}\n", global));
+    let mut out = format!("# Typing profile — written by ReCast\ntotal_keys: {total}\n");
+    let mut intervals: Vec<u64> = digraphs.values().flatten().copied().collect();
+    if let Some(global) = median(&mut intervals) {
+        writeln!(out, "global_median_interval_us: {global}").unwrap();
     }
     out.push_str("\n# Per-key median dwell (us)\n");
-    for (key, dq) in &profile.dwells {
-        if !dq.is_empty() {
-            let mut v: Vec<u64> = dq.iter().copied().collect();
-            v.sort_unstable();
-            out.push_str(&format!("{}: {}\n", key, v[v.len() / 2]));
+    for (key, samples) in &mut dwells {
+        if let Some(value) = median(samples.make_contiguous()) {
+            writeln!(out, "{}: {value}", key.label()).unwrap();
         }
     }
     out.push_str("\n# Per-digraph median interval (us)\n");
-    for ((prev, key), dq) in &profile.digraphs {
-        if !dq.is_empty() {
-            let mut v: Vec<u64> = dq.iter().copied().collect();
-            v.sort_unstable();
-            out.push_str(&format!("{} {}: {}\n", prev, key, v[v.len() / 2]));
+    for ((prev, key), samples) in &mut digraphs {
+        if let Some(value) = median(samples.make_contiguous()) {
+            writeln!(out, "{} {}: {value}", prev.label(), key.label()).unwrap();
         }
     }
     write_private(&path, &out)
@@ -918,7 +990,7 @@ fn flush_profile() -> std::io::Result<()> {
 /// Failed writes are retried next time.
 fn flush_if_dirty(dirty: &AtomicBool, flush: impl FnOnce() -> std::io::Result<()>) {
     if dirty.swap(false, Ordering::Relaxed) && flush().is_err() {
-        dirty.store(true, Ordering::Relaxed);
+        mark_dirty(dirty);
     }
 }
 
@@ -966,14 +1038,48 @@ pub(crate) fn flush_on_stop() {
         .expect("start ReCast shutdown worker");
 }
 
+// Only the first change to each store needs to signal. The channel carries
+// no text and coalesces changes while the writer waits to batch a save.
+static FLUSH_WAKE: OnceLock<std::sync::mpsc::SyncSender<()>> = OnceLock::new();
+
+fn mark_dirty(dirty: &AtomicBool) {
+    if !dirty.swap(true, Ordering::Relaxed) {
+        if let Some(wake) = FLUSH_WAKE.get() {
+            let _ = wake.try_send(());
+        }
+    }
+}
+
 fn spawn_periodic_flusher() {
-    std::thread::Builder::new()
+    let (wake, requests) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
         .name("recast-personal-flush".into())
-        .spawn(|| loop {
-            std::thread::sleep(FLUSH_INTERVAL);
-            flush_pending();
+        .spawn(move || {
+            while requests.recv().is_ok() {
+                std::thread::sleep(FLUSH_INTERVAL);
+                // Any notifications already pending belong to this snapshot.
+                let _ = requests.try_recv();
+                flush_pending();
+            }
         })
-        .ok();
+        .is_ok()
+    {
+        let _ = FLUSH_WAKE.set(wake);
+        // Cover changes made before the sender was published.
+        if [
+            &FREQ_DIRTY,
+            &CONFUSIONS_DIRTY,
+            &PROFILE_DIRTY,
+            &RULE_STATS_DIRTY,
+            &ABSTAIN_DIRTY,
+            &USE_DIRTY,
+        ]
+        .into_iter()
+        .any(|flag| flag.load(Ordering::Relaxed))
+        {
+            let _ = FLUSH_WAKE.get().unwrap().try_send(());
+        }
+    }
 }
 
 /// Initialize whichever opt-in local data stores are enabled.
@@ -991,7 +1097,7 @@ pub fn init() {
     START.call_once(|| {
         if enabled() {
             personal_freq_map();
-            confusions_map();
+            confusion_store();
         }
         if Config::global().rule_stats_enabled {
             rule_stats();
@@ -1041,10 +1147,6 @@ const PERSONAL_FILES: [&str; 6] = [
 /// private destination, so a rejected link or bad source leaves no output.
 /// Running instances may still have unsaved edits in memory.
 pub fn export_data(destination: &std::path::Path) -> std::io::Result<usize> {
-    use std::io::Write;
-    #[cfg(unix)]
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-
     let source = data_dir().ok_or_else(|| std::io::Error::other("No personal data directory"))?;
     let mut saved = Vec::new();
     for name in PERSONAL_FILES {
@@ -1055,20 +1157,60 @@ pub fn export_data(destination: &std::path::Path) -> std::io::Result<usize> {
     if saved.is_empty() {
         return Ok(0);
     }
+    write_export(destination, &saved)?;
+    Ok(saved.len())
+}
+
+fn write_export(destination: &std::path::Path, saved: &[(&str, String)]) -> std::io::Result<()> {
+    use std::io::Write;
     #[cfg(unix)]
-    std::fs::DirBuilder::new().mode(0o700).create(destination)?;
-    #[cfg(not(unix))]
-    std::fs::create_dir(destination)?;
-    for (name, text) in &saved {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    // Stage on the destination filesystem. A failed write must not leave
+    // an incomplete export at the requested path or prevent a retry.
+    let parent = destination
+        .parent()
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".recast-export-");
+    #[cfg(unix)]
+    builder.permissions(std::fs::Permissions::from_mode(0o700));
+    let stage = builder.tempdir_in(parent)?;
+    for (name, text) in saved {
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).write(true);
         #[cfg(unix)]
         options.mode(0o600);
-        let mut file = options.open(destination.join(name))?;
+        let mut file = options.open(stage.path().join(name))?;
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
     }
-    Ok(saved.len())
+    // A separate exists() check would race with a concurrent exporter.
+    #[cfg(unix)]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, stage.path(), CWD, destination, RenameFlags::NOREPLACE)?;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide = |path: &std::path::Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let from = wide(stage.path());
+        let to = wide(destination);
+        // SAFETY: both NUL-terminated buffers outlive the call. MoveFileW
+        // refuses an existing destination, including an empty directory.
+        if unsafe { winapi::um::winbase::MoveFileW(from.as_ptr(), to.as_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    // The old temporary name is now vacant. Never clean up a new occupant.
+    let _ = stage.keep();
+    Ok(())
 }
 
 /// Delete only files ReCast owns after all other instances have stopped.
@@ -1271,6 +1413,26 @@ fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn exporting_aborts_on_partial_writes_and_never_replaces_an_existing_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let dest = parent.path().join("export");
+        // A duplicate filename forces create_new to fail after a successful write.
+        let files = [("freq.txt", "one".into()), ("freq.txt", "two".into())];
+        assert!(write_export(&dest, &files).is_err());
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 0);
+        std::fs::create_dir(&dest).unwrap();
+        assert!(write_export(&dest, &files[..1]).is_err());
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 0);
+        std::fs::remove_dir(&dest).unwrap();
+        write_export(&dest, &files[..1]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dest.join("freq.txt")).unwrap(),
+            "one"
+        );
+        assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
+    }
+
     #[cfg(unix)]
     #[test]
     fn stopping_before_the_first_interval_saves_pending_data() {
@@ -1284,7 +1446,10 @@ mod tests {
             flush_on_stop();
             record_word("keyboard");
             record_explicit_confusion("hte", "the");
-            record_key_press("a", SystemTime::now());
+            let time = SystemTime::now();
+            record_key_press('a'.into(), time);
+            record_key_release('a'.into(), time + Duration::from_millis(42));
+            record_key_press('b'.into(), time + Duration::from_millis(75));
             record_rule("spelling", false);
             record_abstain(crate::types::Abstain {
                 tag: "english_no_candidate",
@@ -1332,7 +1497,10 @@ mod tests {
         );
         assert_eq!(parse_freq_file(&freq).get("keyboard"), Some(&1));
         assert_eq!(parse_confusions_file(&pairs)["hte"]["the"].count, 3);
-        assert!(profile.contains("total_keys: 1"));
+        assert!(profile.contains("total_keys: 2"));
+        assert!(profile.contains("global_median_interval_us: 75000"));
+        assert!(profile.contains("'a': 42000"));
+        assert!(profile.contains("'a' 'b': 75000"));
         assert_eq!(parse_rule_stats(&rules)[2], [1, 0]);
         assert_eq!(parse_abstain_stats(&abstains)[0], [1, 0]);
         assert_eq!(parse_usefulness(&uses)[5], 1);
@@ -1372,18 +1540,28 @@ mod tests {
     }
 
     #[test]
+    fn profile_median_matches_sorted_samples() {
+        for len in 0..=100 {
+            let mut samples: Vec<_> = (0..len).map(|i| (i * 47 + 5) % 13).collect();
+            let observed = median(&mut samples);
+            samples.sort_unstable();
+            assert_eq!(observed, samples.get(samples.len() / 2).copied());
+        }
+    }
+
+    #[test]
     fn pace_only_adapts_after_consistent_samples_and_resets_at_boundaries() {
         let mut profile = TypingProfile::default();
         let mut now = SystemTime::UNIX_EPOCH;
         for _ in 0..8 {
-            profile.press("k".into(), now);
+            profile.press('k'.into(), now);
             now += Duration::from_millis(80);
         }
         assert_eq!(profile.pace.preparation_gap(), MIN_PREPARATION_GAP);
-        profile.press("k".into(), now);
+        profile.press('k'.into(), now);
         for gap in [0, 1, 9, 401, 1_000] {
             now += Duration::from_millis(gap);
-            profile.press("k".into(), now);
+            profile.press('k'.into(), now);
             assert_eq!(profile.pace.preparation_gap(), Duration::from_millis(10));
         }
         for _ in 0..300 {
@@ -1400,17 +1578,17 @@ mod tests {
         let mut profile = TypingProfile::default();
         let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
         let at = |ms| start + Duration::from_millis(ms);
-        profile.press("a".into(), at(0));
-        profile.press("b".into(), at(40));
-        assert!(profile.release("a".into(), at(60)));
-        assert_eq!(profile.dwells["a"], [60_000]);
-        assert_eq!(profile.digraphs[&("a".into(), "b".into())], [40_000]);
+        profile.press('a'.into(), at(0));
+        profile.press('b'.into(), at(40));
+        assert!(profile.release('a'.into(), at(60)));
+        assert_eq!(profile.dwells[&'a'.into()], [60_000]);
+        assert_eq!(profile.digraphs[&('a'.into(), 'b'.into())], [40_000]);
 
         profile.reset_context();
-        assert!(!profile.release("b".into(), at(70)));
-        profile.press("c".into(), at(80));
+        assert!(!profile.release('b'.into(), at(70)));
+        profile.press('c'.into(), at(80));
         assert_eq!(profile.digraphs.len(), 1);
-        assert!(!profile.release("c".into(), at(79)));
+        assert!(!profile.release('c'.into(), at(79)));
         assert_eq!(profile.dwells.len(), 1);
         assert_eq!(profile.total_keys, 3);
     }
@@ -1621,6 +1799,98 @@ mod tests {
     }
 
     #[test]
+    fn personal_learning_declines_structured_and_unbounded_input() {
+        for token in [
+            "hello@example.test",
+            "https://example.test",
+            "WWW.example.test",
+            "/private",
+            "notes/private",
+            r"C:\private",
+            "#private",
+            "otp=secret",
+            "123-456",
+            "two words",
+            "one\0two",
+            &"א".repeat(65),
+        ] {
+            assert!(frequency_word(token).is_none(), "{token:?}");
+            for pair in [format!("{token}\tword\t3"), format!("word\t{token}\t3")] {
+                assert!(parse_confusions_file(&pair).is_empty());
+            }
+        }
+        for word in [
+            "array[0]",
+            "node.js",
+            "API_URL",
+            "צה״ל",
+            "שלומ",
+            &"a".repeat(64),
+        ] {
+            assert!(frequency_word(word).is_some());
+        }
+        assert!(parse_confusions_file("word\tother\t2\t3\textra").is_empty());
+    }
+
+    #[test]
+    #[ignore = "release benchmark for a full opt-in profile"]
+    fn benchmark_personal_typo_stats() {
+        // Isolate the temporary opt-in and the synthetic profile from other tests.
+        const CHILD: &str = "RECAST_TYPO_STATS_BENCH";
+        if std::env::var_os(CHILD).is_none() {
+            assert!(std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "personal::tests::benchmark_personal_typo_stats",
+                    "--ignored",
+                    "--nocapture"
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap()
+                .success());
+            return;
+        }
+        Config::update_live(|config| config.personal_enabled = true);
+        let now = confusion_time();
+        let mut store = confusion_store().lock().unwrap();
+        let map = store.edit();
+        for i in 0..MAX_PERSONAL_ENTRIES {
+            let base = if i % 2 == 0 { 'a' } else { 'א' } as u32;
+            let prefix: String = [i / 676, i / 26 % 26, i % 26]
+                .into_iter()
+                .map(|j| char::from_u32(base + j as u32).unwrap())
+                .collect();
+            let (from, to) = if i % 2 == 0 {
+                ("ab", "ba")
+            } else {
+                ("אב", "בא")
+            };
+            map.insert(
+                format!("{prefix}{from}"),
+                HashMap::from([(
+                    format!("{prefix}{to}"),
+                    Confusion {
+                        count: 3,
+                        decayed_at: now,
+                    },
+                )]),
+            );
+        }
+        drop(store);
+        assert_eq!(typo_counts()[0], 7500);
+        assert_eq!(hebrew_typo_counts()[0], 7500);
+        let start = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box((typo_counts(), hebrew_typo_counts()));
+        }
+        eprintln!(
+            "1,000 bilingual profile queries (5,000 pairs): {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
     fn personal_maps_stop_at_their_documented_limit() {
         let freq: String = (0..=MAX_PERSONAL_ENTRIES)
             .map(|i| format!("word{i}\t1\n"))
@@ -1657,7 +1927,7 @@ mod tests {
                     )
                 })
                 .collect();
-            preferred_confusion(&inner, now).cloned()
+            preferred_confusion(&inner, now).map(|(word, _)| word.clone())
         };
         assert_eq!(preferred(&[("cake", 1)]), None);
         assert_eq!(preferred(&[("cake", 2)]), Some("cake".into()));
@@ -1695,7 +1965,7 @@ mod tests {
             return;
         }
         record_explicit_confusion("typo", "chosen");
-        assert!(confusions_map().lock().unwrap().is_empty());
+        assert!(confusion_store().lock().unwrap().pairs.is_empty());
         Config::update_live(|config| config.personal_enabled = true);
 
         record_word("(Qzcustomword!)");
@@ -1719,23 +1989,34 @@ mod tests {
         record_explicit_confusion("typo", "chosen");
         assert_eq!(personal_correction("typo").as_deref(), Some("chosen"));
         {
-            let map = confusions_map().lock().unwrap();
+            let store = confusion_store().lock().unwrap();
+            let map = &store.pairs;
             assert_eq!(map["typo"]["passive"].count, 1);
             assert_eq!(map["typo"]["chosen"].count, 3);
         }
 
         record_explicit_confusion("typo", "chosen");
         reject_confusion("typo", "chosen");
-        assert_eq!(confusions_map().lock().unwrap()["typo"]["chosen"].count, 3);
+        assert_eq!(
+            confusion_store().lock().unwrap().pairs["typo"]["chosen"].count,
+            3
+        );
         reject_confusion("typo", "chosen");
         assert_eq!(personal_correction("typo"), None);
-        assert_eq!(confusions_map().lock().unwrap()["typo"]["chosen"].count, 0);
+        assert_eq!(
+            confusion_store().lock().unwrap().pairs["typo"]["chosen"].count,
+            0
+        );
         reject_confusion("typo", "passive");
-        assert_eq!(confusions_map().lock().unwrap()["typo"]["passive"].count, 0);
+        assert_eq!(
+            confusion_store().lock().unwrap().pairs["typo"]["passive"].count,
+            0
+        );
 
-        confusions_map()
+        confusion_store()
             .lock()
             .unwrap()
+            .edit()
             .get_mut("typo")
             .unwrap()
             .get_mut("chosen")
@@ -1743,7 +2024,7 @@ mod tests {
             .count = u64::MAX;
         record_explicit_confusion("typo", "chosen");
         assert_eq!(
-            confusions_map().lock().unwrap()["typo"]["chosen"].count,
+            confusion_store().lock().unwrap().pairs["typo"]["chosen"].count,
             u64::MAX
         );
 
@@ -1761,7 +2042,8 @@ mod tests {
 
         let now = confusion_time();
         {
-            let mut map = confusions_map().lock().unwrap();
+            let mut store = confusion_store().lock().unwrap();
+            let map = store.edit();
             map.clear();
             let expired = Confusion {
                 count: 1,
@@ -1784,7 +2066,32 @@ mod tests {
         record_explicit_confusion("fresh", "replacement");
         assert_eq!(personal_correction("fresh").as_deref(), Some("replacement"));
         assert_eq!(personal_correction("still").as_deref(), Some("current"));
-        assert_eq!(confusions_map().lock().unwrap().len(), 2);
+        assert_eq!(confusion_store().lock().unwrap().pairs.len(), 2);
+    }
+
+    #[test]
+    fn cached_typo_counts_follow_independent_decay_undo_and_clock_rollback() {
+        let mut store = ConfusionStore::default();
+        let now = 2 * CONFUSION_HALF_LIFE;
+        for (before, after, count, decayed_at) in [
+            ("cmoe", "come", 8, now - 100),
+            ("מחבש", "מחשב", 3, now - 50),
+        ] {
+            store
+                .edit()
+                .entry(before.into())
+                .or_default()
+                .insert(after.into(), Confusion { count, decayed_at });
+        }
+        let deadline = now + CONFUSION_HALF_LIFE;
+        assert_eq!(store.counts(now), [[8, 0, 0], [3, 0, 0]]);
+        assert_eq!(store.counts(deadline - 101), [[8, 0, 0], [3, 0, 0]]);
+        assert_eq!(store.counts(deadline - 100), [[4, 0, 0], [3, 0, 0]]);
+        assert_eq!(store.counts(deadline - 50), [[4, 0, 0], [0, 0, 0]]);
+        assert_eq!(store.counts(now), [[8, 0, 0], [3, 0, 0]]);
+        store.edit().remove("cmoe");
+        assert_eq!(store.counts(now), [[0, 0, 0], [3, 0, 0]]);
+        assert_eq!(store.counts(u64::MAX), [[0; 3]; 2]);
     }
 
     #[test]
@@ -1814,7 +2121,7 @@ mod tests {
         assert_eq!(parsed, reloaded);
         assert_eq!(
             preferred_confusion(&reloaded["typo"], now + 2 * CONFUSION_HALF_LIFE)
-                .map(String::as_str),
+                .map(|(word, _)| word.as_str()),
             Some("cake")
         );
         assert_eq!(

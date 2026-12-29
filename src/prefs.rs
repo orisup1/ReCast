@@ -177,7 +177,6 @@ fn cached_autostart_enabled(
 
 #[cfg(any(target_os = "macos", test))]
 mod macos_autostart {
-    use std::io::Read;
     use std::path::{Path, PathBuf};
     #[cfg(target_os = "macos")]
     use std::process::Command;
@@ -288,11 +287,9 @@ mod macos_autostart {
         if std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
             return false;
         }
-        let previous = match crate::settings::open_user_file(path).and_then(|mut file| {
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)?;
-            Ok(bytes)
-        }) {
+        let previous = match crate::settings::open_user_file(path)
+            .and_then(crate::settings::read_user_bytes)
+        {
             Ok(bytes) => Some(bytes),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(_) => return false,

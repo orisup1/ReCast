@@ -1156,8 +1156,8 @@ fn inject_once(
             engine.injector.locked_mods.load(Ordering::Acquire),
             || {
                 engine.replacement_valid(generation)
-                    && engine.buffered().len() == buffered.len()
                     && Linux::current_layout() == Some(target)
+                    && engine.buffer_matches(generation, &buffered)
                     && !Linux::capture_pending(&engine.injector)
             },
             || engine.injector.started.store(true, Ordering::Release),
@@ -1170,7 +1170,7 @@ fn inject_once(
         let suffix = engine::reading::<Linux>(&buffered, source);
         if !engine.replacement_valid(generation)
             || Linux::capture_pending(&engine.injector)
-            || engine.buffered().len() != buffered.len()
+            || !engine.buffer_matches(generation, &buffered)
         {
             return None;
         }
@@ -1282,8 +1282,8 @@ fn inject_once(
         &evs,
         gaps.batch_gap,
         || {
-            engine.replay_valid(&retyped_keys, generation, buffered.len())
-                && crate::layout::current_layout() == Some(active_layout)
+            crate::layout::current_layout() == Some(active_layout)
+                && engine.replay_valid(&retyped_keys, generation, &buffered)
         },
         |chunk| {
             engine.injector.started.store(true, Ordering::Release);

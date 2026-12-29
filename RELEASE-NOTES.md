@@ -1,40 +1,50 @@
-# ReCast 0.10.0
+# ReCast 0.11.0
 
-ReCast fixes English and Hebrew keyboard-layout mistakes as you type. This release
-keeps corrections responsive during continuous typing and expands bilingual
-spelling and completion.
+ReCast corrects English and Hebrew keyboard-layout and spelling mistakes as
+you type. This release makes corrections easier to spot, skip and undo.
 
-## Typing and corrections
+## Typing and undo
 
-- Automatic correction and suggestion searches run in the background. Supported
-  editors can correct successive words while preserving text you type after them.
-- Undo restores the original text and preserves following text when the editor
-  can verify the full edit. Navigation, focus changes, and Enter cancel stale
-  work. Enter keeps its normal behavior in the host app.
-- Expanded spelling coverage includes contractions, missing spaces in reviewed
-  phrases, and more English and Hebrew word forms. Completion supports custom
-  abbreviations with punctuation and configurable shortcuts for cycling and undo.
-- Choose Full, Layout only, Manual only, or Off per application. Settings include
-  language preference and spelling sensitivity. Recent corrections explain why
-  changes were made and let you manage ignored words.
+- Hold **Shift** while pressing **Space** to leave just that word as typed.
+  Double-tap **Ctrl** to undo as before. For immediate one-tap undo, choose
+  **Use Right Ctrl for undo** in Settings or Practice. With the default
+  shortcuts, double-tap moves to Left Ctrl.
+- Supported editors briefly highlight a verified correction in mint and
+  restored text in amber. An **EN** or **HE** badge shows a layout change.
+  These cues leave document formatting intact.
+- Undo can step back through consecutive verified spelling changes. ReCast
+  checks the field, caret and following text before changing an earlier word.
+  Recent corrections lets you resume corrections for a word after undo.
 
-## Platform improvements
+## Suggestions and reliability
 
-- macOS shows completion and spelling suggestions in a caret-side preview in
-  supported fields. Setup checks Accessibility and both keyboards.
-- Windows verifies matching text and editability before changing native Edit and
-  RichEdit controls. The tray includes guided setup and optional practice.
-- Linux can edit verified AT-SPI fields and use supported Wayland virtual
-  keyboards. The GNOME Shell extension provides live layout detection and
-  switching on GNOME Wayland.
+- English and Hebrew suggestions give more weight to exact prefixes, phrases
+  and saved vocabulary. Spelling alternatives can recover typos made on the
+  wrong keyboard. On macOS, browse the preview by the caret and press **Space**
+  to accept. Windows and Linux cycle choices in place.
+- Automatic correction better protects capitalized names, rare short words
+  and code declarations. It also recognizes more repeated letters and Hebrew
+  final forms. Use the spelling shortcut for ambiguous words.
+- Background searches reuse more work. ReCast rechecks pending edits when
+  typing continues or focus changes. Linux checks the original text again
+  before editing through AT-SPI.
+- Settings show shortcut conflicts and previews. Practice guides you through
+  correction, undo and completion. Personalization remains opt-in. Export
+  saved personal data with `recast --export-personal-data NEW_DIRECTORY`.
+  Exports can include sensitive text. Choose a private folder.
 
-## Downloads
+## Upgrading
 
-Choose `ReCast.app.zip` for Apple Silicon or Intel Macs, `ReCast.exe` for Windows
-x86-64, or `recastLinux` for Linux x86-64. Quit the running copy before replacing
-it. ReCast reads your existing settings and word rules after an upgrade. Enable
-English and Hebrew keyboards before setup. See the [installation guide](https://github.com/orisup1/recast#install)
-for setup and permissions.
+Quit ReCast before replacing it. Choose `ReCast.app.zip` for Intel or Apple
+Silicon Macs, `ReCast.exe` for Windows x86-64, or `recastLinux` for Linux
+x86-64. On GNOME Wayland, update the bundled Shell extension to version 3
+for undo and layout feedback. See the [installation guide](https://github.com/orisup1/recast#install)
+for permissions and keyboard setup.
 
-ReCast processes text locally. Dictionaries are built in. Verify downloads against
-`SHA256SUMS`. Bundled dictionary notices are in `LICENSES.txt`.
+Existing settings and word rules remain in use. Each settings, word-list
+or personal data file is limited to 8 MiB. Back up oversized files and
+reduce them before upgrading. Older personal entries that look like paths,
+identifiers or sensitive data may be omitted on the next save.
+
+Text processing stays local. Verify downloads against `SHA256SUMS`.
+Bundled notices are in `LICENSES.txt`.

@@ -123,11 +123,28 @@ unsafe fn animate(x: i32, y: i32, w: i32, h: i32, feedback: Feedback, current: i
         let badge = feedback.badge().map_or(null_mut(), |label| {
             let class: Vec<_> = "STATIC\0".encode_utf16().collect();
             let title: Vec<_> = label.encode_utf16().chain(Some(0)).collect();
-            let left = if label == "HE" {
+            let mut left = if label == "HE" {
                 x
             } else {
                 x.saturating_add(w - 30)
             };
+            let mut top = y.saturating_add(h + 3);
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                let bounds = info.rcWork;
+                left = left.clamp(
+                    bounds.left,
+                    bounds.right.saturating_sub(30).max(bounds.left),
+                );
+                if top.saturating_add(20) > bounds.bottom {
+                    top = y.saturating_sub(23);
+                    if top < bounds.top {
+                        return null_mut();
+                    }
+                }
+            }
             let badge = CreateWindowExW(
                 WS_EX_LAYERED
                     | WS_EX_TRANSPARENT
@@ -138,7 +155,7 @@ unsafe fn animate(x: i32, y: i32, w: i32, h: i32, feedback: Feedback, current: i
                 title.as_ptr(),
                 WS_POPUP | SS_CENTER | SS_CENTERIMAGE,
                 left,
-                y.saturating_add(h + 3),
+                top,
                 30,
                 20,
                 null_mut(),
@@ -152,6 +169,13 @@ unsafe fn animate(x: i32, y: i32, w: i32, h: i32, feedback: Feedback, current: i
             }
             badge
         });
+        let mut animate: i32 = 1;
+        SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            (&mut animate as *mut i32).cast(),
+            0,
+        );
         let start = Instant::now();
         let mut msg: MSG = std::mem::zeroed();
         while current() && start.elapsed().as_millis() < 650 {
@@ -159,9 +183,18 @@ unsafe fn animate(x: i32, y: i32, w: i32, h: i32, feedback: Feedback, current: i
                 DispatchMessageW(&msg);
             }
             let ms = start.elapsed().as_millis();
-            SetLayeredWindowAttributes(window, 0, opacity(ms), LWA_ALPHA);
+            let alpha = |elapsed| {
+                if animate != 0 {
+                    opacity(elapsed)
+                } else if elapsed < 650 {
+                    61
+                } else {
+                    0
+                }
+            };
+            SetLayeredWindowAttributes(window, 0, alpha(ms), LWA_ALPHA);
             if !badge.is_null() {
-                SetLayeredWindowAttributes(badge, 0, opacity(ms * 650 / 600) * 4, LWA_ALPHA);
+                SetLayeredWindowAttributes(badge, 0, alpha(ms * 650 / 600) * 4, LWA_ALPHA);
             }
             std::thread::sleep(Duration::from_millis(16));
         }

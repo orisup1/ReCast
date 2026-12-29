@@ -24,7 +24,7 @@ pub enum Kind {
     Check(bool),
     Choice(Vec<String>, usize),
     Input,
-    Text,
+    Text(&'static str),
 }
 
 impl Kind {
@@ -56,6 +56,15 @@ impl Element {
             enabled: true,
             rtl: false,
         }
+    }
+
+    // A page change recreates native views. Keep keyboard focus only if
+    // the same control is still present and usable on the new page.
+    fn focus_after_rebuild(&self, elements: &[Element]) -> Option<u16> {
+        elements
+            .iter()
+            .find(|e| e.id == self.id && e.enabled && self.kind.same_control(&e.kind))
+            .map(|e| e.id)
     }
 
     pub fn directional(mut self) -> Self {
@@ -163,6 +172,22 @@ impl Window {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn focus_survives_only_for_a_matching_enabled_control() {
+        let before = Element::new(11, Kind::Button, "Shortcuts", [0.; 4]);
+        let after = Element::new(11, Kind::Button, "✓ Shortcuts", [0.; 4]);
+        assert_eq!(
+            before.focus_after_rebuild(std::slice::from_ref(&after)),
+            Some(11)
+        );
+        assert_eq!(before.focus_after_rebuild(&[after.enabled(false)]), None);
+        assert_eq!(
+            before.focus_after_rebuild(&[Element::new(11, Kind::Label, "", [0.; 4])]),
+            None
+        );
+        assert_eq!(before.focus_after_rebuild(&[]), None);
+    }
+
     #[test]
     fn windows_controls_accept_mixed_line_endings() {
         let native = "one\r\nשתיים\r\n\r\n";

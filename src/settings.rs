@@ -76,9 +76,32 @@ pub(crate) fn read_user_text(path: &std::path::Path) -> std::io::Result<String> 
     read_text_file(open_user_file(path)?)
 }
 
-pub(crate) fn read_text_file(mut file: std::fs::File) -> std::io::Result<String> {
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
+// Keep sparse files and concurrent appends from exhausting the listener.
+// Apply the same limit on save so our own output always fits on reload.
+const USER_FILE_LIMIT: u64 = 8 * 1024 * 1024;
+
+fn check_file_size(len: u64) -> std::io::Result<()> {
+    if len > USER_FILE_LIMIT {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "ReCast user files cannot exceed 8 MiB",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_user_bytes(file: std::fs::File) -> std::io::Result<Vec<u8>> {
+    check_file_size(file.metadata()?.len())?;
+    let mut bytes = Vec::new();
+    file.take(USER_FILE_LIMIT + 1).read_to_end(&mut bytes)?;
+    check_file_size(bytes.len() as u64)?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_text_file(file: std::fs::File) -> std::io::Result<String> {
+    let mut text = String::from_utf8(read_user_bytes(file)?).map_err(|error| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, error.utf8_error())
+    })?;
     if text.starts_with('\u{feff}') {
         text.remove(0);
     }
@@ -121,8 +144,135 @@ fn same_live_setting(key: &str, left: Option<&str>, right: Option<&str>) -> bool
     }
 }
 
+pub fn enable_instant_undo(
+    control: &crate::types::AppControl,
+    setup: crate::config::UndoSetup,
+) -> Result<(), String> {
+    let live = crate::config::Config::global();
+    if live.instant_undo() != Some(setup) {
+        return Err("Shortcuts changed. Review the new keys and try again.".into());
+    }
+    let mut values = vec![("undo_shortcut", setup.undo)];
+    if let Some(action) = setup.action {
+        values.push(("action_shortcut", action));
+    }
+    set_shortcuts(control, &values, Some(&live))
+}
+
+pub fn swap_suggestion_keys(
+    control: &crate::types::AppControl,
+    config: &crate::config::Config,
+) -> Result<(), String> {
+    set_shortcuts(
+        control,
+        &[
+            ("completion_shortcut", &config.correction_shortcut),
+            ("correction_shortcut", &config.completion_shortcut),
+        ],
+        Some(config),
+    )
+}
+
+// Validate and publish the whole gesture change at once. No intermediate
+// conflicting mapping should ever reach disk or the keyboard listener.
+fn set_shortcuts(
+    control: &crate::types::AppControl,
+    changes: &[(&str, &str)],
+    expected: Option<&crate::config::Config>,
+) -> Result<(), String> {
+    let _edit = crate::types::lock_forgiving(&SETTINGS_EDIT);
+    let live = crate::config::Config::global();
+    if expected.is_some_and(|old| old.shortcuts() != live.shortcuts()) {
+        return Err("Shortcuts changed. Review the new keys and try again.".into());
+    }
+    for &(key, value) in changes {
+        let valid = match key {
+            "undo_shortcut" => crate::config::valid_undo_shortcut(value),
+            "action_shortcut" => crate::config::valid_action_shortcut(value),
+            "completion_shortcut" | "correction_shortcut" => {
+                crate::config::valid_completion_shortcut(value)
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err("Invalid setting value".into());
+        }
+        let name = format!("RECAST_{}", key.to_uppercase());
+        if std::env::var(&name).is_ok() {
+            return Err(format!(
+                "Remove the {name} environment override and relaunch to change this shortcut."
+            ));
+        }
+    }
+    let path = file_path().ok_or("No config directory available")?;
+    let previous =
+        read_optional_user_text(&path).map_err(|e| format!("Could not read settings: {e}"))?;
+    let saved = parse(previous.as_deref().unwrap_or_default());
+    let get = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .or_else(|| saved.settings.get(&file_key(name)).cloned())
+    };
+    let mut candidate = live.as_ref().clone();
+    candidate.load_shortcuts(get);
+    if candidate.shortcuts() != live.shortcuts() {
+        return Err("Shortcuts changed in config.toml. Relaunch ReCast to load those changes before saving here.".into());
+    }
+    let change = |key: &str| {
+        changes
+            .iter()
+            .find_map(|&(k, value)| (k == key).then_some(value))
+    };
+    candidate.load_shortcuts(|name| {
+        change(&file_key(name))
+            .map(str::to_owned)
+            .or_else(|| get(name))
+    });
+    for (key, label, before, after) in [
+        (
+            "completion_shortcut",
+            "completion",
+            &live.completion_shortcut,
+            &candidate.completion_shortcut,
+        ),
+        (
+            "correction_shortcut",
+            "spelling suggestions",
+            &live.correction_shortcut,
+            &candidate.correction_shortcut,
+        ),
+    ] {
+        let requested = change(key).unwrap_or(before);
+        if requested != "none" && after == "none" {
+            let advice = if changes
+                .iter()
+                .all(|(key, _)| matches!(*key, "completion_shortcut" | "correction_shortcut"))
+                && (requested == live.completion_shortcut || requested == live.correction_shortcut)
+            {
+                "Choose Swap suggestion keys to exchange them."
+            } else {
+                "Choose a free key or move the conflicting shortcut first."
+            };
+            return Err(format!(
+                "{} conflicts with {label}. {advice}",
+                crate::config::modifier_label(requested)
+            ));
+        }
+    }
+    save_live_values(&path, previous.as_deref(), changes)
+        .map_err(|e| format!("Could not save shortcuts: {e}"))?;
+    if candidate.shortcuts() != live.shortcuts() {
+        crate::config::Config::update_live(|cfg| *cfg = candidate);
+        control.cancel_capture(CaptureChange::CorrectionSettings);
+    }
+    Ok(())
+}
+
 /// Save a menu setting before applying it, so a failed save cannot look successful.
 pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> Result<(), String> {
+    if key.ends_with("_shortcut") {
+        return set_shortcuts(control, &[(key, value)], None);
+    }
     let env_key = format!("RECAST_{}", key.to_uppercase());
     if std::env::var(&env_key).is_ok() {
         return Err(format!("{key} is controlled by an environment variable. Remove that override and relaunch to change it here."));
@@ -133,10 +283,6 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         "prefer" if crate::config::LanguagePreference::parse(value).is_some() => (),
         "exclude_apps" | "layout_only_apps" | "manual_only_apps"
             if !value.contains(['\n', '\r', '"', '\\']) => {}
-        "undo_shortcut" if crate::config::valid_undo_shortcut(value) => (),
-        "action_shortcut" if crate::config::valid_action_shortcut(value) => (),
-        "completion_shortcut" if crate::config::valid_completion_shortcut(value) => (),
-        "correction_shortcut" if crate::config::valid_completion_shortcut(value) => (),
         _ => return Err("Invalid setting value".into()),
     }
     let _edit = crate::types::lock_forgiving(&SETTINGS_EDIT);
@@ -156,62 +302,23 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         "manual_only_apps" => {
             candidate.manual_only_apps = crate::config::parse_excluded_apps(value)
         }
-        "undo_shortcut" | "action_shortcut" | "completion_shortcut" | "correction_shortcut" => (),
         _ => unreachable!(),
     }
     let path = file_path().ok_or("No config directory available")?;
     let previous =
         read_optional_user_text(&path).map_err(|e| format!("Could not read settings: {e}"))?;
     let saved = parse(previous.as_deref().unwrap_or_default());
-    if key.ends_with("_shortcut") {
-        let get = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .or_else(|| saved.settings.get(&file_key(name)).cloned())
-        };
-        candidate.load_shortcuts(get);
-        if candidate.shortcuts() != live.shortcuts() {
-            return Err("Shortcuts changed in config.toml. Relaunch ReCast to load those changes before saving here.".into());
-        }
-        // Reload dependent shortcuts with the same conflict rules as startup.
-        candidate.load_shortcuts(|name| {
-            if name == env_key {
-                Some(value.into())
-            } else {
-                get(name)
-            }
-        });
-        for (shortcut, before, after) in [
-            (
-                "completion_shortcut",
-                &live.completion_shortcut,
-                &candidate.completion_shortcut,
-            ),
-            (
-                "correction_shortcut",
-                &live.correction_shortcut,
-                &candidate.correction_shortcut,
-            ),
-        ] {
-            let conflict = if key == shortcut {
-                after != value
-            } else {
-                before != "none" && after == "none"
-            };
-            if conflict {
-                return Err("Completion and correction must use different keys from each other, double-tap actions, and extra undo. Disable or move the conflicting shortcut first.".into());
-            }
-        }
-    } else {
-        // The disk snapshot protects against edits during the write. Also
-        // protect changes made since startup or the last successful live save.
-        let cache = parsed();
-        let disk = saved.settings.get(key).map(String::as_str);
-        let applied = cache.settings.get(key).map(String::as_str);
-        if !same_live_setting(key, disk, applied) && !same_live_setting(key, disk, Some(value)) {
-            return Err(format!("{key} changed in config.toml. Relaunch ReCast to load that change before saving here."));
-        }
+    // The disk snapshot protects against edits during the write. Also
+    // protect changes made since startup or the last successful live save.
+    let cache = parsed();
+    let disk = saved.settings.get(key).map(String::as_str);
+    let applied = cache.settings.get(key).map(String::as_str);
+    if !same_live_setting(key, disk, applied) && !same_live_setting(key, disk, Some(value)) {
+        return Err(format!(
+            "{key} changed in config.toml. Relaunch ReCast to load that change before saving here."
+        ));
     }
+    drop(cache);
     save_live_values(&path, previous.as_deref(), &[(key, value)])
         .map_err(|e| format!("Could not save settings: {e}"))?;
     let app_rules_changed = candidate.excluded_apps != live.excluded_apps
@@ -342,6 +449,7 @@ fn write_atomic_with(
     bytes: &[u8],
     check: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
+    check_file_size(bytes.len() as u64)?;
     let reject_symlink = || {
         if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err(std::io::Error::other(
@@ -887,6 +995,74 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shortcut_presets_save_together_or_leave_both_keys_alone() {
+        use crate::config::Config;
+        const CHILD: &str = "RECAST_PRESET_TEST";
+        if std::env::var_os(CHILD).is_none() {
+            for overridden in [false, true] {
+                let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+                command
+                    .args([
+                        "--exact",
+                        "settings::tests::shortcut_presets_save_together_or_leave_both_keys_alone",
+                    ])
+                    .env(CHILD, "1")
+                    .env_remove("RECAST_ACTION_SHORTCUT")
+                    .env_remove("RECAST_UNDO_SHORTCUT")
+                    .env_remove("RECAST_CORRECTION_SHORTCUT")
+                    .env_remove("RECAST_COMPLETION_SHORTCUT");
+                if overridden {
+                    command.env("RECAST_ACTION_SHORTCUT", "ctrl");
+                }
+                let output = command.output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stdout)
+                );
+            }
+            return;
+        }
+        let path = file_path().unwrap();
+        let original = "# mine\r\nprefer = hebrew\r\n";
+        write_atomic(&path, original).unwrap();
+        let control = crate::types::AppControl::new_with_config(Config::from_env());
+        let initial = Config::global();
+        let setup = initial.instant_undo().unwrap();
+        assert_eq!(
+            (setup.undo, setup.action),
+            ("right_ctrl", Some("left_ctrl"))
+        );
+        if std::env::var_os("RECAST_ACTION_SHORTCUT").is_some() {
+            assert!(enable_instant_undo(&control, setup).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+            assert_eq!(Config::global().shortcuts(), initial.shortcuts());
+        } else {
+            enable_instant_undo(&control, setup).unwrap();
+            assert_eq!(Config::global().undo_gesture(), "tap Right Ctrl");
+            assert_eq!(Config::global().action_gesture(), "double-tap Left Ctrl");
+            assert!(enable_instant_undo(&control, setup).is_err());
+            let split = Config::global();
+            swap_suggestion_keys(&control, &split).unwrap();
+            assert_eq!(
+                Config::global().shortcuts(),
+                ["right_ctrl", "left_ctrl", "left_shift", "right_shift"]
+            );
+            assert_eq!(Config::from_env().shortcuts(), Config::global().shortcuts());
+            assert!(swap_suggestion_keys(&control, &split).is_err());
+            swap_suggestion_keys(&control, &Config::global()).unwrap();
+            assert_eq!(Config::global().shortcuts(), split.shortcuts());
+            let contents = std::fs::read_to_string(&path).unwrap();
+            assert!(contents.starts_with(original));
+            assert!(!contents.replace("\r\n", "").contains('\n'));
+            save_value(&path, "undo_shortcut", "none").unwrap();
+            assert!(swap_suggestion_keys(&control, &split).is_err());
+            assert_eq!(Config::global().shortcuts(), split.shortcuts());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn shortcut_edits_apply_startup_conflict_resolution() {
         const CHILD: &str = "RECAST_SHORTCUT_RELOAD_TEST";
         if std::env::var_os(CHILD).is_none() {
@@ -1216,7 +1392,7 @@ mod tests {
         let previous = crate::config::Config::global();
         for _ in 0..5 {
             control.record_fix("helo", "hello", crate::types::FixKind::Spelling);
-            control.record_undo();
+            control.record_undo(None);
         }
         assert!(control.tighten_hint().is_some());
         set_live(&control, "spell", "false").unwrap();
@@ -1438,6 +1614,21 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), [0xff]);
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
+    fn oversized_files_are_never_parsed_as_prefixes_or_overwritten_on_save() {
+        let dir = std::env::temp_dir().join(format!("recast-size-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(USER_FILE_LIMIT + 1).unwrap();
+        drop(file);
+        assert!(load_file(&path).read_error.is_some());
+        assert!(save_value(&path, "spell", "true").is_err());
+        assert_eq!(path.metadata().unwrap().len(), USER_FILE_LIMIT + 1);
+        assert!(check_file_size(USER_FILE_LIMIT).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

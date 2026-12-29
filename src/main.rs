@@ -151,7 +151,8 @@ Auto-complete:
 Spelling suggestions:
   Tap Left Shift before or after Space; tap again to cycle alternatives and
   return to your original text. Includes short and already valid words.
-  macOS previews in a passive caret strip: typing or Space accepts; Enter cancels.
+  A confident layout repair can also fix a typo in the other language.
+  On macOS, type or press Space to accept the highlight. Enter cancels.
   Original is a no-op. The strip anchors to the caret or a single-line search field.
   Windows/Linux retain direct replacement cycling.
   This explicit gesture works when automatic spelling or completion is off.
@@ -164,8 +165,10 @@ Undo or convert (Ctrl tapped twice within half a second):
   fields also preserve up to 32 following characters. Enter or cursor movement
   ends the gesture. Enter never triggers a rewrite.
   The optional single-Ctrl undo shortcut only restores corrections; it never unlists
-  skipped words. Practice recommends an available separate Ctrl for immediate undo.
-  Existing bindings are preserved. Shared bindings wait half a second so double taps take priority.
+  skipped words. Practice offers one-tap undo and shows any shortcut changes
+  before you choose them. Shared bindings wait half a second for a double tap.
+  Undo pauses automatic fixes for that word this session. Choose Resume word
+  in Recent corrections to lift that pause. Shift + Space skips one fix.
   Select text in a supported editable field and double-tap Ctrl to convert
   its layout. Repeat to restore the original. Requires accessibility selection
   editing (Linux automatically tries its desktop helper); the clipboard is untouched.

@@ -1,25 +1,12 @@
 //! Optional AT-SPI adapter, isolated from the keyboard process and bounded by deadlines.
-use nix::poll::{poll, PollFd, PollFlags};
+use super::reply::wait_ready;
+use nix::poll::PollFlags;
 use serde_json::{json, Value};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-// Wait for the pipe instead of charging a 1 ms sleep to every focus query.
-// The outer nonblocking loop checks the absolute deadline after each wakeup.
-fn wait_ready(fd: &impl std::os::fd::AsFd, events: PollFlags, deadline: Instant) -> Option<()> {
-    let millis = deadline
-        .saturating_duration_since(Instant::now())
-        .as_nanos()
-        .div_ceil(1_000_000);
-    match poll(&mut [PollFd::new(fd, events)], millis.try_into().ok()?) {
-        Ok(0) => None,
-        Ok(_) | Err(nix::errno::Errno::EINTR) => Some(()),
-        Err(_) => None,
-    }
-}
 
 struct Helper {
     child: Child,
@@ -143,7 +130,7 @@ pub fn request(request: Value) -> Option<Value> {
             return None;
         }
         state.1 = Some(Instant::now());
-        std::thread::spawn(|| {
+        let _ = std::thread::Builder::new().spawn(|| {
             let helper = Helper::start();
             if let Ok(mut state) = HELPER.lock() {
                 state.0 = helper;

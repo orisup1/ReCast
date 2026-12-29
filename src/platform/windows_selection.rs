@@ -16,34 +16,44 @@ impl Drop for Apartment {
     }
 }
 
-fn native_edit(focus: usize) -> bool {
+// A failed class query cannot authorize either capture or keyboard replay.
+// Keep this on the stack: it runs for every physical key in the hook.
+fn native_edit(focus: usize) -> Option<bool> {
+    let mut class = [0u16; 256];
+    let count = unsafe { GetClassNameW(focus as _, class.as_mut_ptr(), class.len() as i32) };
+    if count <= 0 || count as usize >= class.len() - 1 {
+        return None;
+    }
+    let class = &class[..count as usize];
+    let is = |name: &[u8]| {
+        class.len() == name.len()
+            && class
+                .iter()
+                .zip(name)
+                .all(|(&unit, &letter)| unit <= 127 && (unit as u8).eq_ignore_ascii_case(&letter))
+    };
+    Some(is(b"edit") || is(b"richedit20w") || is(b"richedit50w"))
+}
+
+fn editable_style(focus: usize) -> bool {
     unsafe {
-        let mut class = [0u16; 64];
-        let count = GetClassNameW(focus as _, class.as_mut_ptr(), class.len() as i32);
-        let class = String::from_utf16_lossy(&class[..count.max(0) as usize]);
-        matches!(
-            class.to_ascii_lowercase().as_str(),
-            "edit" | "richedit20w" | "richedit50w"
-        )
+        let style = GetWindowLongW(focus as _, GWL_STYLE) as u32;
+        style != 0 && style & (ES_PASSWORD | ES_READONLY) == 0 && IsWindowEnabled(focus as _) != 0
     }
 }
 
 fn writable(focus: usize) -> bool {
-    native_edit(focus)
-        && unsafe {
-            GetWindowLongW(focus as _, GWL_STYLE) as u32 & (ES_PASSWORD | ES_READONLY) == 0
-                && IsWindowEnabled(focus as _) != 0
-        }
+    native_edit(focus) == Some(true) && editable_style(focus)
 }
 
 /// Native controls expose protection flags without a blocking accessibility query.
 pub(super) fn input_allowed(focus: usize) -> bool {
-    !native_edit(focus) || writable(focus)
+    native_edit(focus).is_some_and(|native| !native || editable_style(focus))
 }
 
 /// A failed native match must never fall through to counted Backspaces.
 pub(super) fn keyboard_fallback_allowed(focus: usize) -> bool {
-    !native_edit(focus)
+    native_edit(focus) == Some(false)
 }
 
 fn message(focus: usize, message: u32, wparam: usize, lparam: isize) -> Option<usize> {
@@ -514,6 +524,12 @@ mod tests {
             }
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn missing_control_never_authorizes_capture_or_fallback() {
+        assert!(!input_allowed(0));
+        assert!(!keyboard_fallback_allowed(0));
     }
 
     #[test]

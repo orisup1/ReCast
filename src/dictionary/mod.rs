@@ -576,7 +576,11 @@ fn decide_known(
     // homograph case where both layouts do) → preserve user intent, unless the
     // other reading is decisively more common (frequency tie-break).
     if valid_strict(cur_text, current, en_dict, he_dict) {
+        // A trailing letter such as final pe can become punctuation in
+        // English. A shorter reading is weaker evidence than a complete
+        // dictionary word. Require an established run before discarding it.
         if oth_strict
+            && (run.favours(other) || oth_text.chars().count() >= cur_text.chars().count())
             && !short_block
             && other_decisively_more_common(
                 cur_text, current, oth_text, other, run, en_freq, he_freq,
@@ -1713,35 +1717,9 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
     // Treat initial sh as one consonant.
     let shin = word.starts_with("sh");
     let bytes = &word.as_bytes()[usize::from(shin)..];
-    if !(5..=6).contains(&bytes.len()) {
-        return false;
-    }
-    // A distinct final vowel can turn a common given name into a
-    // family name. Check the full form, including the Hebrew ending.
-    let ending = match bytes {
-        [_, _, _, _, _, b'i'] => Some('י'),
-        [_, _, _, _, b'a'] | [_, _, _, _, _, b'a'] => Some('ה'),
-        _ => None,
-    };
-    let bytes = &bytes[..bytes.len() - usize::from(ending.is_some())];
-    // In a four-letter base the second vowel is the ending itself.
-    let second = if bytes.len() == 4 { 4 } else { bytes.len() - 2 };
-    let mut letters = [None; 6];
-    for (i, &letter) in bytes.iter().enumerate() {
-        if i == 1 || i == second {
-            letters[i] = match letter {
-                b'i' => Some('י'),
-                b'o' | b'u' => Some('ו'),
-                b'a' | b'e' => None,
-                _ => return false,
-            };
-            continue;
-        }
-        let last = i + 1 == bytes.len() && ending.is_none();
-        let he = match letter {
-            b'h' if shin && i == 0 => 'ש',
+    let consonant = |letter, last| {
+        Some(match letter {
             b'f' => 'פ',
-            b'v' if ending.is_some() => 'ו',
             b'b' | b'v' => 'ב',
             b'd' => 'ד',
             b'g' => 'ג',
@@ -1757,12 +1735,105 @@ fn possible_hebrew_name(word: &str, dict: Dict) -> bool {
             b't' => 'ת',
             b'y' => 'י',
             b'z' => 'ז',
-            _ => return false,
+            _ => return None,
+        })
+    };
+    // In short names a vowel can stand for alef or ayin, a doubled
+    // consonant can represent a single letter, and ch can be a single
+    // consonant. Require a complete transcription for these spellings.
+    let form = match *bytes {
+        [b'h', vowel @ (b'a' | b'e' | b'i'), c, end @ (b'i' | b'a')] if shin => consonant(c, false)
+            .map(|c| {
+                let middle = if vowel == b'i' { "י" } else { "" };
+                let ending = if end == b'i' { 'י' } else { 'ה' };
+                format!("ש{middle}{c}{ending}")
+            }),
+        [b'a' | b'e', c, b'a', end] => {
+            consonant(c, false)
+                .zip(consonant(end, true))
+                .map(|(c, end)| {
+                    if c == 'י' {
+                        format!("איי{end}")
+                    } else {
+                        format!("א{c}ע{end}")
+                    }
+                })
+        }
+        [c, b'a', d, b'e', b'l'] => consonant(c, false)
+            .zip(consonant(d, false))
+            .map(|(c, d)| format!("{c}{d}אל")),
+        [c, b'a', d, e, b'a'] if d == e => consonant(c, false)
+            .zip(consonant(d, false))
+            .map(|(c, d)| format!("{c}{d}ה")),
+        [c, b'o' | b'u', b'a', b'c', b'h'] => consonant(c, false).map(|c| format!("{c}וח")),
+        [c, b'a', b'a', b'y', b'a', end] => consonant(c, false)
+            .zip(consonant(end, true))
+            .map(|(c, end)| format!("{c}עיי{end}")),
+        _ => None,
+    };
+    if form.is_some_and(|name| dict.contains(&name)) {
+        return true;
+    }
+    if !(5..=6).contains(&bytes.len()) {
+        return false;
+    }
+    // A distinct final vowel can turn a common given name into a
+    // family name. Check the full form, including the Hebrew ending.
+    let ending = match bytes {
+        [_, _, _, _, _, b'i'] => Some('י'),
+        [_, _, _, _, b'a'] | [_, _, _, _, _, b'a'] => Some('ה'),
+        _ => None,
+    };
+    // A leading vowel can be carried by alef, and consecutive vowels
+    // can mark a syllable boundary. For these forms try one fully spelled
+    // reading only. Omitting vowels as well would admit many short stems.
+    let full = matches!(bytes[0], b'a' | b'e' | b'i')
+        || bytes
+            .windows(2)
+            .any(|pair| matches!(pair, b"ia" | b"ie" | b"io"));
+    let bytes = &bytes[..bytes.len() - usize::from(ending.is_some())];
+    // In a four-letter base the second vowel is the ending itself.
+    let second = if bytes.len() == 4 { 4 } else { bytes.len() - 2 };
+    let mut letters = [None; 6];
+    for (i, &letter) in bytes.iter().enumerate() {
+        if !full && (i == 1 || i == second) {
+            letters[i] = match letter {
+                b'i' => Some('י'),
+                b'o' | b'u' => Some('ו'),
+                b'a' | b'e' => None,
+                _ => return false,
+            };
+            continue;
+        }
+        let last = i + 1 == bytes.len() && ending.is_none();
+        let he = match letter {
+            b'a' | b'e' if full && (i == 0 || bytes[i - 1] == b'i') => 'א',
+            b'a' | b'e' if full => continue,
+            b'i' if full => 'י',
+            b'o' | b'u' if full => 'ו',
+            b'h' if shin && i == 0 => 'ש',
+            b'v' if !full && ending.is_some() => 'ו',
+            _ => match consonant(letter, last) {
+                Some(letter) => letter,
+                None => return false,
+            },
         };
         letters[i] = Some(he);
     }
+    let mut candidate = String::with_capacity(16);
+    if full {
+        for (i, &letter) in bytes.iter().enumerate() {
+            if (i == 0 && letter == b'i') || (letter == b'o' && i > 0 && bytes[i - 1] == b'i') {
+                candidate.push('א');
+            }
+            candidate.extend(letters[i]);
+        }
+        candidate.extend(ending);
+        // Require a near-complete reading. Losing two letters to vowel
+        // omission can turn a stray-key typo into an unrelated short word.
+        return candidate.chars().count() + 1 >= word.len() && dict.contains(&candidate);
+    }
     // Vowels can be omitted independently in unpointed text.
-    let mut candidate = String::with_capacity(12);
     let vowels = |letter: Option<char>| std::iter::once(None).chain(letter.map(Some));
     for first in vowels(letters[1]) {
         for last in vowels(letters[second]) {
@@ -2025,7 +2096,6 @@ fn plan_spelling(
         return SpellingDecision::silent(assessment.abstain);
     };
     if current == Language::English
-        && lang == current
         && case == Case::Title
         && crate::spell::reviewed_repair(en.word, en_dict).is_none()
     {
@@ -2036,18 +2106,21 @@ fn plan_spelling(
                 .strip_prefix(&best.text)
                 .is_some_and(|end| matches!(end, "a" | "i"));
             if (uncommon
+                || lang == Language::Hebrew
+                || en.word.len() == 4
+                || en.word.ends_with("a")
                 || best.weak_name_evidence(en.word)
                 || drops_ending
                 || en.word.starts_with("sh"))
                 && possible_hebrew_name(en.word, he_dict)
             {
-                details.push_str("\nPreserved a possible Hebrew name. Its Latin spelling resembles a Hebrew dictionary entry and the proposed English change lacks strong evidence.");
+                details.push_str("\nPreserved a possible Hebrew name. Its Latin spelling resembles a Hebrew dictionary entry and the proposed change lacks strong evidence.");
                 return SpellingDecision::silent(Some(Abstain {
                     tag: "possible_hebrew_name",
                     lead: Some(lead),
                 }));
             }
-            if best.risks_name_change(en.word, uncommon) {
+            if lang == current && best.risks_name_change(en.word, uncommon) {
                 details.push_str("\nPreserved a possible name. The proposed change alters a vowel or has a high edit cost for a capitalized word.");
                 return SpellingDecision::silent(Some(Abstain {
                     tag: "possible_name",
@@ -6282,6 +6355,46 @@ mod tests {
             plan_for("form", "בםרצ", Some(Language::English), en, he, en_f),
             None
         );
+    }
+
+    #[test]
+    fn short_dictionary_words_and_names_survive_automatic_rewrites() {
+        for (language, words) in [
+            (
+                Language::English,
+                &[
+                    "fele", "juts", "kome", "welk", "Elad", "Miron", "Maayan", "Harel", "Noach",
+                    "Eliav", "Ayal", "Danna", "Shani", "Shira", "Shiri",
+                ][..],
+            ),
+            (Language::Hebrew, &["נואף", "נואף."][..]),
+        ] {
+            for &word in words {
+                let (result, _, details) = crate::explain::preview(word, language, None).unwrap();
+                assert_eq!(result, word, "{details}");
+            }
+        }
+        assert_eq!(
+            crate::explain::preview("Kewboard", Language::English, None)
+                .unwrap()
+                .0,
+            "Keyboard"
+        );
+        assert!(possible_hebrew_name("shani", he_dict()));
+        assert!(!possible_hebrew_name("shani", Dict::new("שן\n")));
+        assert!(possible_hebrew_name("elad", he_dict()));
+        assert!(!possible_hebrew_name("elad", Dict::new("אלד\n")));
+    }
+
+    #[test]
+    fn vowel_initial_and_adjacent_vowel_names_require_the_whole_hebrew_form() {
+        for word in ["aviva", "ilana", "liora", "ariela", "moria", "aharon"] {
+            assert!(possible_hebrew_name(word, he_dict()), "{word}");
+            assert!(!possible_hebrew_name(word, Dict::new("א\nליאור\n")));
+        }
+        for word in ["alwys", "exampel", "recieve", "welcom", "arenab"] {
+            assert!(!possible_hebrew_name(word, he_dict()), "{word}");
+        }
     }
 
     #[test]

@@ -134,7 +134,9 @@ pub struct LastSkip<P: Platform> {
 /// which is what lets the completer guess at all.
 pub struct Cycle<P: Platform> {
     pub(super) preview: bool,
-    pub(super) preview_ready: bool,
+    /// Last highlight acknowledged by the presenter. A tap may already be
+    /// preparing another page when the user accepts the visible word.
+    pub(super) shown_index: Option<usize>,
     /// The word buffer as the user typed it, before any completion.
     pub(super) typed: Vec<Typed<P::Key>>,
     /// Separators already following a finished word, preserved on every offer.
@@ -184,7 +186,7 @@ impl<P: Platform> Clone for Cycle<P> {
     fn clone(&self) -> Self {
         Self {
             preview: self.preview,
-            preview_ready: self.preview_ready,
+            shown_index: self.shown_index,
             typed: self.typed.clone(),
             trailing_spaces: self.trailing_spaces.clone(),
             candidates: self.candidates.clone(),

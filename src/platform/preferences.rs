@@ -1,6 +1,6 @@
 //! Modeless settings pages. All changes use the same validated, atomic saves as the tray.
 
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use tao::event_loop::{EventLoopProxy, EventLoopWindowTarget};
 
 use super::desktop::{Element as E, Kind as K, Window as Form};
@@ -15,14 +15,13 @@ pub enum Action {
 pub struct Window {
     pub form: Form,
     page: usize,
+    shortcuts: Arc<Config>,
     applications: Vec<(String, String)>,
     selected_app: usize,
     message: String,
     example: usize,
     keyboard: usize,
-    preview: String,
-    preview_config: Option<Arc<Config>>,
-    pending: Option<mpsc::Receiver<String>>,
+    preview: crate::explain::LivePreview,
     proxy: EventLoopProxy<()>,
 }
 
@@ -68,14 +67,13 @@ impl Window {
         let mut window = Self {
             form,
             page: 0,
+            shortcuts: Config::global(),
             applications: Vec::new(),
             selected_app: 0,
             message: "Changes save and apply immediately.".into(),
             example: 0,
             keyboard: 0,
-            preview: String::new(),
-            preview_config: None,
-            pending: None,
+            preview: Default::default(),
             proxy,
         };
         window.refresh_apps(control, application);
@@ -124,9 +122,10 @@ impl Window {
             let result = match action {
                 10..=13 => {
                     self.page = (action - 10) as usize;
-                    self.preview_config = None;
                     self.message = "Changes save and apply immediately.".into();
-                    if self.page == 2 {
+                    if self.page == 0 {
+                        self.preview = Default::default();
+                    } else if self.page == 2 {
                         self.refresh_apps(control, application);
                     }
                     break;
@@ -155,19 +154,16 @@ impl Window {
                 }
                 108 => {
                     self.example = self.form.selection(108);
-                    self.keyboard = usize::from(crate::explain::EXAMPLES.get(self.example)
-                        .is_some_and(|word| word.chars().any(|c| ('א'..='ת').contains(&c))));
-                    self.preview_config = None;
+                    self.keyboard = usize::from(crate::explain::example_is_hebrew(self.example));
                     continue;
                 }
                 109 => {
                     self.keyboard = self.form.selection(109);
-                    self.preview_config = None;
                     continue;
                 }
                 105 => {
                     commands.push(Action::OpenConfig);
-                    Ok(())
+                    continue;
                 }
                 106 => LanguagePreference::ALL
                     .get(self.form.selection(106))
@@ -187,9 +183,12 @@ impl Window {
                         .ok_or_else(|| "Choose a shortcut.".to_string())
                         .and_then(|(value, _)| crate::settings::set_live(control, key, value))
                 }
-                206 => crate::config::Config::global().recommended_undo()
-                    .ok_or_else(|| "No separate Ctrl key is available. Choose separate action and undo bindings first.".to_string())
-                    .and_then(|key| crate::settings::set_live(control, "undo_shortcut", key)),
+                206 => self
+                    .shortcuts
+                    .instant_undo()
+                    .ok_or_else(|| "Choose a free Ctrl key first.".to_string())
+                    .and_then(|setup| crate::settings::enable_instant_undo(control, setup)),
+                207 => crate::settings::swap_suggestion_keys(control, &self.shortcuts),
                 301 => {
                     self.selected_app = self.form.selection(301);
                     // Render this application's mode before accepting another action.
@@ -216,68 +215,25 @@ impl Window {
                     commands.push(Action::Edit(
                         crate::complete::RuleKind::ALL[(action - 401) as usize],
                     ));
-                    Ok(())
+                    continue;
                 }
                 404 => crate::complete::try_reload_user_files(),
                 _ => Ok(()),
             };
             self.message = match result {
                 Err(error) => error,
+                Ok(()) if action == 206 => {
+                    "Instant undo is on. Tap your undo key once to restore a correction.".into()
+                }
+                Ok(()) if action == 207 => {
+                    "Suggestion keys swapped. Swap again to switch back.".into()
+                }
                 Ok(()) if action == 404 => "Word lists reloaded.".into(),
                 Ok(()) => "Saved. Changes are active now.".into(),
             };
         }
         self.render(control)?;
         Ok(commands)
-    }
-
-    // The keyboard listener shares the UI thread on macOS. Keep dictionary
-    // searches off it. Dropping the old receiver discards late results.
-    fn refresh_preview(&mut self, config: &Arc<Config>) {
-        if !self
-            .preview_config
-            .as_ref()
-            .is_some_and(|old| Arc::ptr_eq(old, config))
-        {
-            self.preview_config = Some(Arc::clone(config));
-            let word = crate::explain::EXAMPLES
-                .get(self.example)
-                .copied()
-                .unwrap_or("recieve");
-            let layout = if self.keyboard == 0 {
-                crate::types::Language::English
-            } else {
-                crate::types::Language::Hebrew
-            };
-            let proxy = self.proxy.clone();
-            let (send, receive) = mpsc::channel();
-            self.pending = Some(receive);
-            self.preview = "Checking example…".into();
-            std::thread::spawn(move || {
-                let result = match crate::explain::preview(word, layout, None) {
-                    Ok((after, reason, _)) if after == word => {
-                        format!("Unchanged · \u{2068}{word}\u{2069}\n{reason}")
-                    }
-                    Ok((after, reason, _)) => {
-                        format!("\u{2068}{word}\u{2069} becomes \u{2068}{after}\u{2069}\n{reason}")
-                    }
-                    Err(error) => error,
-                };
-                if send.send(result).is_ok() {
-                    let _ = proxy.send_event(());
-                }
-            });
-        }
-        if let Some(receive) = &self.pending {
-            match receive.try_recv() {
-                Ok(result) => self.preview = result,
-                Err(mpsc::TryRecvError::Empty) => return,
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.preview = "Preview unavailable.".into()
-                }
-            }
-            self.pending = None;
-        }
     }
 
     fn render(&mut self, control: &AppControl) -> Result<(), String> {
@@ -312,7 +268,11 @@ impl Window {
         }
         match self.page {
             0 => {
-                self.refresh_preview(&config);
+                let proxy = self.proxy.clone();
+                self.preview
+                    .update(self.example, self.keyboard == 1, &config, move || {
+                        let _ = proxy.send_event(());
+                    });
                 scene.extend([
                     E::new(
                         100,
@@ -396,37 +356,46 @@ impl Window {
                 }
             }
             1 => {
-                for (id, label, values, selected, y) in [
+                self.shortcuts = Arc::clone(&config);
+                for (id, label, values, selected, y, x) in [
                     (
                         204,
-                        "Undo only (single tap)",
+                        "Undo only · single tap",
                         &crate::config::MODIFIER_SHORTCUTS[..3],
-                        config.undo_shortcut.as_str(),
-                        130.0,
+                        &config.undo_shortcut,
+                        154.,
+                        24.,
                     ),
                     (
                         201,
-                        "Undo or convert (double tap)",
+                        "Undo or convert · double tap",
                         crate::config::ACTION_SHORTCUTS,
-                        config.action_shortcut.as_str(),
-                        215.0,
+                        &config.action_shortcut,
+                        154.,
+                        right,
                     ),
                     (
                         202,
-                        "Complete a word (single tap)",
+                        "Complete a word · single tap",
                         crate::config::MODIFIER_SHORTCUTS,
-                        config.completion_shortcut.as_str(),
-                        300.0,
+                        &config.completion_shortcut,
+                        382.,
+                        24.,
                     ),
                     (
                         203,
-                        "Spelling suggestions (single tap)",
+                        "Spelling suggestions · single tap",
                         crate::config::MODIFIER_SHORTCUTS,
-                        config.correction_shortcut.as_str(),
-                        385.0,
+                        &config.correction_shortcut,
+                        382.,
+                        right,
                     ),
                 ] {
-                    scene.extend(choice(id, label, values, selected, y, content));
+                    let mut elements = choice(id, label, values, selected, y, column);
+                    for e in &mut elements {
+                        e.frame[0] = x;
+                    }
+                    scene.extend(elements);
                 }
             }
             2 => {
@@ -487,26 +456,26 @@ impl Window {
                 E::new(108, K::Choice(crate::explain::EXAMPLES.iter().map(|s| s.to_string()).collect(), self.example), "Example word", [24.0, 374.0, column, 32.0]),
                 E::new(111, K::Label, "Keyboard layout", [right, 350.0, column, 22.0]),
                 E::new(109, K::Choice(vec!["English".into(), "Hebrew".into()], self.keyboard), "Preview keyboard layout", [right, 374.0, column, 32.0]),
-                E::new(32, K::Text, &self.preview, [24.0, 416.0, content, 68.0]),
+                E::new(32, K::Text("Live preview result"), &self.preview.text, [24.0, 416.0, content, 68.0]),
                 E::new(33, K::Label, "Examples use your correction settings without app rules, prior words or learning.", [24.0, 494.0, content, 42.0]),
             ]);
         } else if self.page == 1 {
-            scene.push(E::new(
-                30,
-                K::Label,
-                config.undo_setup_hint(),
-                [24.0, 476.0, content, 90.0],
-            ));
-            if config.undo_shortcut == "none" {
-                if let Some(key) = config.recommended_undo() {
-                    scene.push(E::new(
-                        206,
-                        K::Button,
-                        format!("Enable {} undo", crate::config::modifier_label(key)),
-                        [24.0, 570.0, 260.0, 32.0],
-                    ));
-                }
-            }
+            let setup = config.instant_undo();
+            let browsing = if cfg!(target_os = "macos") {
+                "Repeat to browse. Space or typing accepts the highlight. Escape dismisses it."
+            } else {
+                "Repeat to cycle through replacements, including your original word."
+            };
+            scene.extend([
+                E::new(30, K::Heading, "Undo and layout", [24., 110., content, 30.]),
+                E::new(31, K::Label, config.undo_setup_hint(), [24., 226., content, 44.]),
+                E::new(206, K::Button, config.instant_undo_label(), [24., 276., column, 32.]).enabled(setup.is_some()),
+                E::new(32, K::Heading, "Suggestions", [24., 336., content, 30.]),
+                E::new(33, K::Label, browsing, [24., 454., content, 40.]),
+                E::new(207, K::Button, "Swap suggestion keys", [24., 500., column, 32.])
+                    .enabled(config.completion_shortcut != config.correction_shortcut),
+                E::new(34, K::Label, "Tap a key on its own. Holding Shift or using a keyboard shortcut works as usual.", [24., 554., content, 40.]),
+            ]);
         }
         scene.push(E::new(
             90,
@@ -514,6 +483,12 @@ impl Window {
             &self.message,
             [150.0, 22.0, width - 174.0, 36.0],
         ));
+        // Native controls follow creation order during keyboard navigation.
+        scene.sort_by(|a, b| {
+            a.frame[1]
+                .total_cmp(&b.frame[1])
+                .then_with(|| a.frame[0].total_cmp(&b.frame[0]))
+        });
         self.form.render_scrolling(scene)
     }
 }

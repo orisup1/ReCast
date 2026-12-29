@@ -50,6 +50,71 @@ def on_main(schedule, function):
     return result
 
 
+def field_state(buffer):
+    return (buffer.get_text(buffer.get_start_iter(), buffer.get_end_iter(), True),
+            buffer.get_iter_at_mark(buffer.get_insert()).get_offset())
+
+
+class FocusTrial:
+    """Watch both GTK buffers, including transient changes in the second field."""
+
+    def __init__(self, source, other, original, delay_ms, schedule):
+        self.source = source
+        self.other = other
+        self.original = original
+        self.delay_ms = delay_ms
+        self.schedule = schedule
+        self.active = False
+        self.changes = []
+        self.late_changes = []
+        self.moved_at = None
+        self.scheduled = False
+        source.get_buffer().connect("changed", self.changed)
+        other.get_buffer().connect("changed", self.other_changed)
+
+    def arm(self):
+        self.other.get_buffer().set_text(self.original)
+        self.other.get_buffer().place_cursor(self.other.get_buffer().get_end_iter())
+        self.changes.clear()
+        self.late_changes.clear()
+        self.scheduled = False
+        self.moved_at = None
+        self.active = True
+
+    def changed(self, buffer):
+        if self.active and self.moved_at is not None:
+            self.late_changes.append((time.monotonic(), field_state(buffer)[0]))
+        if self.active and not self.scheduled and field_state(buffer)[0] == self.original:
+            self.scheduled = True
+            self.schedule(self.delay_ms, self.move)
+
+    def move(self):
+        if self.active:
+            self.other.grab_focus()
+            self.moved_at = time.monotonic()
+        return False
+
+    def other_changed(self, buffer):
+        if self.active:
+            self.changes.append((time.monotonic(), field_state(buffer)[0]))
+
+    def finish(self, trigger, expected):
+        self.active = False
+        text, caret = field_state(self.source.get_buffer())
+        other, other_caret = field_state(self.other.get_buffer())
+        moved = self.moved_at is not None and self.other.has_focus()
+        safe = (moved and not self.changes and not self.late_changes and other == self.original
+                and other_caret == len(other) and text in (self.original, expected)
+                and caret == len(text) and not self.source.get_buffer().get_has_selection()
+                and not self.other.get_buffer().get_has_selection())
+        self.source.grab_focus()
+        return {"actual": text, "caret": caret, "other": other, "other_caret": other_caret,
+                "late_changes": list(self.late_changes), "other_changes": list(self.changes),
+                "focus_delay_ms": self.delay_ms,
+                "focus_moved_ms": (self.moved_at - trigger) * 1000 if moved else None,
+                "unchanged": text == self.original, "passed": safe}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -74,7 +139,16 @@ def main():
     parser.add_argument("--max-latency-ms", type=float, help="Optional end-to-end replacement budget.")
     parser.add_argument("--space-hold-ms", type=float, default=6,
                         help="Physical Space hold duration for native latency trials (0–300 ms).")
+    parser.add_argument("--focus-delay-ms", type=int,
+                        help="Move focus to an identical second field 0–300 ms after Space appears.")
     args = parser.parse_args()
+    if args.focus_delay_ms is not None and (
+            not 0 <= args.focus_delay_ms <= 300 or args.queued or args.caps or args.layout
+            or args.suffix or args.spaces != 1 or not args.word or ' ' in args.word
+            or args.undo_expected is not None or args.max_latency_ms is not None
+            or args.word == args.expected):
+        parser.error("Focus trials need one English word, --spaces 1, a different expected word, "
+                     "0–300 ms delay and no suffix, Caps Lock, queue, undo or latency limit.")
     if not 0 <= args.space_hold_ms <= 300:
         parser.error("Space hold must be between 0 and 300 ms to avoid auto-repeat.")
     args.binary = args.binary.resolve(strict=True)
@@ -129,10 +203,21 @@ def main():
         window = Gtk.Window(title=title)
         window.set_default_size(600, 200)
         view = Gtk.TextView()
-        window.add(view)
+        focus_trial = None
+        if args.focus_delay_ms is not None:
+            fields = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            other = Gtk.TextView()
+            fields.pack_start(view, True, True, 0)
+            fields.pack_start(other, True, True, 0)
+            window.add(fields)
+            focus_trial = FocusTrial(view, other, args.word + ' ', args.focus_delay_ms,
+                                     GLib.timeout_add)
+        else:
+            window.add(view)
         window.show_all()
         view.grab_focus()
         results = []
+        controls = []
         changes = []
         errors = []
         cancelled = threading.Event()
@@ -166,6 +251,8 @@ def main():
 
         def tap(code):
             assert_focus()
+            if focus_trial and not on_main(GLib.idle_add, view.has_focus):
+                raise RuntimeError("Source field lost focus; stopping synthetic input")
             pressed_at = time.monotonic()
             emit(code, 1)
             try:
@@ -248,12 +335,16 @@ def main():
                         tap(57)
                         on_main(GLib.idle_add, lambda: buffer.set_text(""))
                         expected = args.expected + " " * args.spaces + args.suffix
-                        for trial in range(args.rounds):
+                        # A disabled listener must never pass by doing nothing.
+                        for trial in range(-1 if focus_trial else 0, args.rounds):
+                            race = focus_trial if trial >= 0 else None
                             assert_focus()
                             if args.injector_layout is not None:
                                 hypr("switchxkblayout", "recast-injector", str(args.injector_layout))
                             if args.queued:
                                 os.kill(candidate.pid, signal.SIGSTOP)
+                            if race:
+                                on_main(GLib.idle_add, race.arm)
                             change_start = len(changes)
                             trigger = None
                             try:
@@ -265,6 +356,10 @@ def main():
                                 if args.queued:
                                     os.kill(candidate.pid, signal.SIGCONT)
                             deadline = time.monotonic() + 1
+                            if race:
+                                # Wait the full window, even after success, to catch delayed replay.
+                                time.sleep(1)
+                                assert_focus()
                             actual = text()
                             while actual != expected and time.monotonic() < deadline:
                                 time.sleep(.005)
@@ -296,7 +391,15 @@ def main():
                                                              if key["name"] == "recast-replay-test")
                                 result['corrected'] &= (actual == args.undo_expected
                                                         and result['undo_layout'] == args.layout)
-                            results.append(result)
+                            if race:
+                                result.update(on_main(GLib.idle_add, lambda: race.finish(trigger, expected)))
+                                result["passed"] &= layout_ok and physical_layout == args.layout
+                                result["corrected"] = result["passed"] and not result["unchanged"]
+                            else:
+                                result["passed"] = result["corrected"]
+                            (controls if trial < 0 else results).append(result)
+                            if focus_trial and not result["passed"]:
+                                raise RuntimeError("Two-field trial failed; stopping before cleanup keys")
                             for _ in actual:
                                 tap(14)
                             if text():
@@ -329,7 +432,7 @@ def main():
                         errors.append("Cleanup: " + str(error))
                 try:
                     args.output.write_text(json.dumps({"queued": args.queued, "space_hold_ms": args.space_hold_ms, "results": results,
-                                                       "changes": changes, "errors": errors}, indent=2))
+                                                       "controls": controls, "changes": changes, "errors": errors}, indent=2))
                 except Exception as error:
                     errors.append("Saving results: " + str(error))
                 finally:
@@ -339,7 +442,7 @@ def main():
         thread.start()
         Gtk.main()
         thread.join()
-        passed = sum(result["corrected"] for result in results)
+        passed = sum(result["passed"] for result in results)
         print(f"{passed}/{len(results)} passed; details: {args.output}")
         for error in errors:
             print(error)

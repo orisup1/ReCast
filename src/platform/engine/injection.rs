@@ -9,7 +9,6 @@ use super::{
 };
 use crate::types::{lock_forgiving, AutomaticCheck, FixKind, Language, ReplaceGuard};
 use std::sync::{Arc, MutexGuard};
-use std::thread;
 use std::time::{Duration, Instant};
 
 /// Restore tracked text only when a rewrite failed before injection started.
@@ -383,15 +382,31 @@ impl<P: Platform> Engine<P> {
     /// arrived after its replay suffix was frozen. Focus queries run without
     /// holding either the typing-state lock or the injector lock.
     #[cfg(target_os = "linux")]
-    pub fn replay_valid(&self, keys: &[P::Key], generation: u64, buffered_len: usize) -> bool {
+    pub fn replay_valid(
+        &self,
+        keys: &[P::Key],
+        generation: u64,
+        buffered: &[Typed<P::Key>],
+    ) -> bool {
         if !self.replacement_valid(generation) {
             return false;
         }
         let st = self.lock();
         st.generation == generation
-            && st.buffered_keys.len() == buffered_len
+            && &*st.buffered_keys == buffered
             && !st.replay_keys_held(keys)
             && !P::capture_pending(&self.injector)
+    }
+
+    /// Last local check after blocking platform queries. Compare the actual
+    /// keys, including shift state, without allocating a new snapshot.
+    #[cfg(any(target_os = "linux", target_os = "windows", test))]
+    pub fn buffer_matches(&self, generation: u64, buffered: &[Typed<P::Key>]) -> bool {
+        let st = self.lock();
+        st.generation == generation
+            && st.captures_replacement()
+            && self.control.is_enabled()
+            && &*st.buffered_keys == buffered
     }
 
     /// Keys the user managed to type while a correction was landing. Read while
@@ -459,11 +474,31 @@ impl<P: Platform> Engine<P> {
         st.replacement_generation = generation;
         st.selection_replacing = true;
         drop(st);
-        let engine = Arc::clone(self);
-        thread::spawn(move || {
-            engine.replace_selection(focus, generation);
-            engine.resume_after_replacement();
+        self.launch_replacement(generation, move |engine| {
+            engine.replace_selection(focus, generation)
         });
+    }
+
+    fn launch_replacement(
+        self: &Arc<Self>,
+        generation: u64,
+        edit: impl FnOnce(&Arc<Self>) + Send + 'static,
+    ) {
+        let engine = Arc::clone(self);
+        if !super::launch(move || {
+            edit(&engine);
+            engine.resume_after_replacement();
+        }) {
+            // Capture was gated before dispatch. Release even if an intervening
+            // click has already cancelled this edit and opened a new context.
+            let mut st = self.lock();
+            if st.generation == generation {
+                st.invalidate_text();
+            }
+            ReplaceGuard::new(&self.state, P::injecting_flag(&self.injector)).finish(&mut st);
+            drop(st);
+            self.resume_after_replacement();
+        }
     }
 
     fn replace_selection(&self, focus: P::Focus, generation: u64) {
@@ -548,10 +583,8 @@ impl<P: Platform> Engine<P> {
         st.is_replacing = true;
         st.replacement_generation = generation;
         drop(st);
-        let engine = Arc::clone(self);
-        thread::spawn(move || {
+        self.launch_replacement(generation, move |engine| {
             engine.replace_word(plan, keep, undo, generation, commit, retry);
-            engine.resume_after_replacement();
         });
     }
 
@@ -847,11 +880,11 @@ impl<P: Platform> Engine<P> {
                         std::sync::atomic::Ordering::Relaxed,
                     );
                 }
-                if let Some(word) = suppress.filter(|_| !practice) {
-                    crate::complete::suppress(&word);
-                }
                 if !practice {
-                    self.control.record_undo();
+                    if let Some(word) = &suppress {
+                        crate::complete::suppress(word);
+                    }
+                    self.control.record_undo(suppress);
                     if let Some(rule) = rule {
                         crate::personal::record_rule(rule, true);
                     }

@@ -212,16 +212,34 @@ fn prepare_intent() {
             )
         })
         .collect();
-    // Each retained n-gram implies a retained unigram for its final word.
-    // Store that count alongside the row so a common context need not run
-    // thousands of additional binary searches while the listener holds its lock.
+    // Higher-order predictions only change the relative weight of their own
+    // successors. Embed the one-word baseline mass and matching bigram count
+    // so a common word never requires materializing its entire vocabulary.
+    let mut retained = HashMap::<&str, (u64, usize)>::new();
+    for (&key, &(count, _)) in &counts {
+        if let Some((previous, next)) = key.split_once(' ') {
+            if !next.contains(' ') {
+                let entry = retained.entry(previous).or_default();
+                entry.0 += u64::from(count);
+                entry.1 += 1;
+            }
+        }
+    }
     let mut model = String::with_capacity(data.len());
     for row in data.lines().filter(|line| !line.starts_with('#')) {
         model.push_str(row);
         let (key, _) = row.split_once('\t').expect("intent count row");
-        if let Some((_, word)) = key.rsplit_once(' ') {
+        if let Some((context, word)) = key.rsplit_once(' ') {
             model.push('\t');
             model.push_str(&counts[word].0.to_string());
+            if let Some((_, last)) = context.rsplit_once(' ') {
+                let bigram = &key[context.len() - last.len()..];
+                model.push('\t');
+                model.push_str(&counts.get(bigram).map_or(0, |entry| entry.0).to_string());
+            }
+        } else if let Some((mass, size)) = retained.get(key) {
+            assert!(*mass <= u64::from(counts[key].0));
+            model.push_str(&format!("\t{mass}\t{size}"));
         }
         model.push('\n');
     }
@@ -277,7 +295,7 @@ fn write(path: &PathBuf, content: &str) {
 
 /// Index the supported alphabets without changing the sorted text or folding.
 /// Each row contains the whole first-letter run, then its second-letter runs.
-/// Dictionary blobs append a dense table of three-letter runs.
+/// Both dictionary and frequency blobs include three-letter runs.
 fn write_prefix_index<'a>(
     path: &std::path::Path,
     source: &str,
@@ -294,9 +312,8 @@ fn write_prefix_index<'a>(
             .map(|index| index as usize)
             .filter(|&index| index < letters)
     };
-    let triples = source.ends_with("_dict.txt");
     let pairs = letters * (letters + 1);
-    let mut ranges = vec![(0u32, 0u32); pairs + if triples { letters.pow(3) } else { 0 }];
+    let mut ranges = vec![(0u32, 0u32); pairs + letters.pow(3)];
     for (word, start, end) in entries {
         let mut chars = word.chars();
         if let Some(row) = chars.next().and_then(letter_index) {
@@ -313,10 +330,8 @@ fn write_prefix_index<'a>(
             extend(base);
             if let Some(column) = chars.next().and_then(letter_index) {
                 extend(base + column + 1);
-                if triples {
-                    if let Some(third) = chars.next().and_then(letter_index) {
-                        extend(pairs + (row * letters + column) * letters + third);
-                    }
+                if let Some(third) = chars.next().and_then(letter_index) {
+                    extend(pairs + (row * letters + column) * letters + third);
                 }
             }
         }

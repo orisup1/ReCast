@@ -523,7 +523,7 @@ impl<P: Platform> Engine<P> {
             && self.tracks_key_timing(&st, &config)
             && (!P::requires_focus() || focus.is_some())
         {
-            crate::personal::record_key_press(&format!("{key:?}"), timestamp)
+            crate::personal::record_key_press(key.into(), timestamp)
         } else {
             crate::personal::MIN_PREPARATION_GAP
         };
@@ -775,7 +775,7 @@ impl<P: Platform> Engine<P> {
             };
             st = next;
             if self.tracks_key_timing(&st, &config) && (!P::requires_focus() || focus.is_some()) {
-                crate::personal::record_key_release(&format!("{key:?}"), timestamp);
+                crate::personal::record_key_release(key.into(), timestamp);
             }
         }
 
@@ -830,7 +830,7 @@ impl<P: Platform> Engine<P> {
         st.suggestion_worker = true;
         drop(st);
         let engine = Arc::clone(self);
-        std::thread::spawn(move || loop {
+        if !super::launch(move || loop {
             let mut st = engine.lock();
             if st.is_replacing || P::input_replay_pending(&engine.injector) {
                 st.suggestion_worker = false;
@@ -843,6 +843,11 @@ impl<P: Platform> Engine<P> {
                 return;
             };
             engine.request_suggestion(st, correction);
-        });
+        }) {
+            let mut st = self.lock();
+            st.suggestion_worker = false;
+            st.suggestion_requests.clear();
+            self.wake_word_check_worker(st);
+        }
     }
 }

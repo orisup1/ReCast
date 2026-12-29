@@ -407,6 +407,7 @@ impl Native {
                     DeleteObject(previous_heading as _);
                 }
             }
+            let mut restore_focus = None;
             if self.controls.len() != elements.len()
                 || self
                     .controls
@@ -414,6 +415,12 @@ impl Native {
                     .zip(elements)
                     .any(|((a, _), b)| a.id != b.id || !a.kind.same_control(&b.kind))
             {
+                let current = GetFocus();
+                restore_focus = self
+                    .controls
+                    .iter()
+                    .find(|(_, control)| *control == current)
+                    .and_then(|(element, _)| element.focus_after_rebuild(elements));
                 self.clear();
                 for element in elements {
                     let (class, style) = match element.kind {
@@ -423,7 +430,7 @@ impl Native {
                             ("COMBOBOX", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST)
                         }
                         Kind::Input => ("EDIT", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL),
-                        Kind::Text => (
+                        Kind::Text(_) => (
                             "EDIT",
                             WS_TABSTOP
                                 | WS_BORDER
@@ -485,7 +492,7 @@ impl Native {
                                 );
                             }
                         }
-                        Kind::Input | Kind::Text => {
+                        Kind::Input | Kind::Text(_) => {
                             SendMessageW(child, EM_SETLIMITTEXT.into(), 1024 * 1024, 0);
                         }
                         _ => (),
@@ -555,6 +562,9 @@ impl Native {
                     EnableWindow(*control, if element.enabled { 1 } else { 0 });
                 }
                 *previous = element.clone();
+            }
+            if let Some(id) = restore_focus {
+                self.focus(id);
             }
         }
         Ok(())

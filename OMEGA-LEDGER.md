@@ -444,6 +444,9 @@ and cross-target builds include the subsequent personal-file changes.
 
 ## Dictionary audit
 
+**0.11.0 follow-up.** The [candidate replay](DISTRIBUTION.md#0110-candidate-verification)
+resolved the 19 mismatches reported below with the same shard and case count.
+
 The overlapping shard `0/2048` passed 2,215 cases on both revisions. The
 larger `0/64` exploratory test **failed on both revisions**. Of 14,126
 entries, 32 were unsupported on this simulated keyboard. Each build ran

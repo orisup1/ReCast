@@ -297,6 +297,18 @@ pub fn modifier_label(value: &str) -> &'static str {
         .map_or("Disabled", |(_, label)| *label)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UndoSetup {
+    pub undo: &'static str,
+    pub action: Option<&'static str>,
+}
+
+impl UndoSetup {
+    pub fn label(self) -> String {
+        format!("Use {} for undo", modifier_label(self.undo))
+    }
+}
+
 impl Config {
     /// Recommend only an unused Ctrl; never silently change existing bindings.
     pub fn recommended_undo(&self) -> Option<&'static str> {
@@ -308,16 +320,66 @@ impl Config {
         })
     }
 
-    pub fn undo_setup_hint(&self) -> String {
-        if self.undo_shortcut != "none" {
-            if self.action_shortcut == "ctrl" || self.action_shortcut == self.undo_shortcut {
-                return "Your undo key shares the double-tap action: it waits 500 ms. Choose separate Ctrl keys in Settings > Shortcuts for immediate undo.".into();
-            }
-            return "Your undo-only key acts immediately. It never converts unchanged text.".into();
+    pub fn instant_undo(&self) -> Option<UndoSetup> {
+        // Preserve a chosen side. With Either Ctrl, offer an explicit split
+        // instead of requiring two saves and an intermediate shared shortcut.
+        let shared = self.action_shortcut == "ctrl" || self.action_shortcut == self.undo_shortcut;
+        if self.undo_shortcut != "none" && !shared {
+            return None;
         }
-        match self.recommended_undo() {
-            Some(key) => format!("Recommended: tap {} for immediate undo. Enable it below; existing bindings stay unchanged.", modifier_label(key)),
-            None => "No separate Ctrl is free. In Settings > Shortcuts, assign the double-tap action to one Ctrl and undo only to the other; move any conflicting completion or spelling binding first. Shared keys wait 500 ms.".into(),
+        if self.action_shortcut == "ctrl" {
+            let (undo, action) = if self.undo_shortcut == "left_ctrl" {
+                ("left_ctrl", "right_ctrl")
+            } else {
+                ("right_ctrl", "left_ctrl")
+            };
+            return Some(UndoSetup {
+                undo,
+                action: Some(action),
+            });
+        }
+        self.recommended_undo()
+            .map(|undo| UndoSetup { undo, action: None })
+    }
+
+    pub fn instant_undo_label(&self) -> String {
+        if let Some(setup) = self.instant_undo() {
+            if setup.undo == self.undo_shortcut {
+                return "Make undo instant".into();
+            }
+            setup.label()
+        } else if self.undo_shortcut == "none" || self.action_shortcut == self.undo_shortcut {
+            "No free Ctrl key".into()
+        } else {
+            "Instant undo enabled".into()
+        }
+    }
+
+    pub fn undo_setup_hint(&self) -> String {
+        if self.undo_shortcut != "none"
+            && self.action_shortcut != "ctrl"
+            && self.action_shortcut != self.undo_shortcut
+        {
+            return format!(
+                "Tap {} to undo immediately. It never converts unchanged text.",
+                modifier_label(&self.undo_shortcut)
+            );
+        }
+        let delay = if self.undo_shortcut == "none" {
+            ""
+        } else {
+            "Shared keys wait 500 ms. "
+        };
+        let Some(setup) = self.instant_undo() else {
+            return format!("{delay}Free a Ctrl key in Shortcuts to enable instant undo.");
+        };
+        let undo = modifier_label(setup.undo);
+        match setup.action {
+            Some(action) => format!(
+                "{delay}Use {undo} for instant undo. Double taps move to {}.",
+                modifier_label(action)
+            ),
+            None => format!("{delay}Use {undo} for instant undo. Other shortcuts stay the same."),
         }
     }
 
@@ -342,6 +404,8 @@ impl Config {
     pub fn action_gesture(&self) -> String {
         if self.action_shortcut == "none" {
             "double-tap action disabled".into()
+        } else if self.action_shortcut == "ctrl" {
+            "double-tap either Ctrl key".into()
         } else {
             format!("double-tap {}", modifier_label(&self.action_shortcut))
         }

@@ -10,6 +10,20 @@ and Hebrew spelling, and offers word completion and custom abbreviations.
 Everything runs locally, with dictionaries embedded in the executable. Your
 clipboard is never touched.
 
+## Try one line
+
+Open **Help > Practice correction and undo** or choose **Practice correction and undo**
+in the Linux window. With the default shortcuts and the English keyboard active, keep the
+cursor in the same field throughout.
+
+1. Type `akuo` and press **Space**. ReCast writes **שלום** and switches to Hebrew.
+2. Double-tap either **Ctrl** key. ReCast restores `akuo`, the space, and the English layout.
+3. Type `keyb` and tap **Right Shift**. On macOS, press **Space** to accept the highlighted
+   `keyboard`. Windows and Linux insert it directly.
+
+Keep a word exactly as typed with **Shift + Space**. For immediate undo with one tap,
+open **Settings > Shortcuts** and review the suggested Ctrl keys.
+
 ## How it works
 
 ReCast checks words when you finish them with Space, preserving trailing punctuation.
@@ -17,8 +31,10 @@ ReCast checks words when you finish them with Space, preserving trailing punctua
 After a verified spelling or layout fix, a soft mint tint fades over the corrected
 word in 650 ms. Undo briefly highlights the restored word in amber. When a fix
 or undo switches the keyboard layout, a small **EN** or **HE** badge appears
-for 600 ms. Both indicators let clicks pass through and leave document formatting
-untouched. This works in macOS accessibility editors, Windows Edit/RichEdit
+for about 600 ms. The badge moves above a word near the lower screen edge.
+With reduced motion enabled, supported desktops show a brief static cue.
+Both indicators let clicks pass through and leave document formatting untouched.
+This works in macOS accessibility editors, Windows Edit/RichEdit
 controls with UI Automation, and [Linux AT-SPI editors](integrations/README.md#correction-feedback).
 ReCast skips the tint for keyboard-only replay or missing word bounds.
 
@@ -89,6 +105,16 @@ evidence. Keeping the original token also competes with a replacement: frequency
 evidence, short unknown words, and trusted compound components can prevent an
 otherwise unique suggestion from winning. An unranked dictionary word such as
 `stagy` now needs stronger evidence to change to a common word such as `stay`.
+Short dictionary words such as `juts` get extra protection when a suggested
+spelling changes consonants or letter order. A layout switch that would turn
+the last letter of a valid word into punctuation, as in `נואף` becoming `but;`,
+requires a recent run in the other language.
+
+For Hebrew inputs of five or more letters, ReCast gives a small preference to
+directly ranked words recovered by removing a repeated key or fixing a final
+form. Candidates must first pass the usual edit and frequency limits.
+`recast --explain WORD --layout he` shows the discount and competing scores.
+
 You can still request spelling alternatives manually. Reviewed nonword misspellings remain
 repairable even when the broad layout dictionary contains them; valid rare words
 and regional variants are not added to that reviewed list. Regular inflections
@@ -162,11 +188,11 @@ Once setup is complete, keep typing in your usual apps. No practice exercise is
 required. Optional **Practice correction and undo** is available from **Help**
 in the tray or the Linux controls. The tray app still opens keyboard setup when
 a required keyboard is missing.
-On macOS and Windows, practice shows one step at a time and checks both installed
-keyboards. Windows offers a link to Language settings; the checklist updates when
-you return. The exercise uses a real local text field: try layout correction,
-undo it, then complete `keyb` with Right Shift. Successful steps are confirmed by
-the keyboard engine. Practice does not train word exceptions or personalization,
+Practice shows one step at a time, follows your shortcuts, and adapts the completion
+example to your minimum prefix length. On macOS and Windows, it checks for both
+keyboards and links to keyboard setup. When correction is paused, you can resume
+in the exercise. Enabling correction or completion here also enables it in your apps.
+The keyboard engine confirms each successful step. Practice does not train word exceptions or personalization,
 consume the first-correction hint, or change correction counts. Saved word rules
 and your enabled settings still apply. Linux practice requires a desktop that
 can identify the active application; its field is disabled otherwise.
@@ -230,14 +256,12 @@ Use `-Target service-uninstall` to remove the task, or `-Target help` for all ta
 
 ## Controls
 
-The gestures below are defaults. In **Settings**, choose **Double-tap action
-(undo / convert)**, **Completion (single tap)**, and **Spelling suggestions (single
-tap)** to use Left/Right Ctrl or Left/Right Shift, or disable any gesture.
-Double-tap actions also offer
-**Either Ctrl**. Changes save and apply immediately; help, status, and practice
-show your current bindings. Completion and spelling suggestions need separate keys
-from each other, the double-tap action, and extra single-tap undo. Disable or move
-the conflicting binding first.
+The gestures below are defaults. **Settings > Shortcuts** lets you change or disable
+each one. Choose a left or right Ctrl or Shift key for suggestions or the double-tap
+action. The double tap also supports **Either Ctrl**. Help, status, and practice
+show the new bindings immediately. Each suggestion key needs its own free key.
+Choose **Swap suggestion keys** to exchange them in one step. Choose it again
+to switch back.
 Only bare taps shorter than 300 ms count; double taps must finish within 500 ms
 of each other. Holding a modifier or using it in a chord keeps its normal behavior.
 Completion, spelling-suggestion, and Ctrl action taps tolerate the last letter
@@ -278,6 +302,7 @@ layout conversion can still use the latest fully tracked finished word.
 | Rescue selected text (supported controls) | Select text in an editable field, then tap **Ctrl twice**; repeat to restore it |
 | Convert an unchanged last word to the other layout | Tap **Ctrl twice within half a second**, even for unknown words |
 | Undo the latest correction or completion | Tap **Ctrl twice**, or use the optional single-Ctrl undo shortcut |
+| End a word’s session pause after undo | Choose **Resume word** in Recent corrections, or select it on dashboard tab **2** and press **u**. |
 | Allow an ignored word again | Choose **Allow again** beside it in Recent corrections, or edit Settings > Word rules |
 | Enable/disable or pause | Tray/menubar, Linux control window, or terminal dashboard |
 | Inspect or ignore a correction | Open **Recent corrections…** in the tray, then choose **Details** or **Ignore word**; in the Linux window, expand a correction and choose **Ignore this word**. **Allow again** reverses ignoring. Save failures appear beside the action. |
@@ -304,21 +329,24 @@ Linux automatically tries AT-SPI when available; `desktop_helper = false`
 disables it. Its multi-call edits and keyboard fallback have the limitations
 described in [Linux desktop integration](integrations/README.md).
 
-On macOS, completion and spelling alternatives appear only on explicit request in a compact, passive
-strip near the caret. The original sentence and keyboard layout stay unchanged while
-you browse. Each page includes your original text; choosing it makes no edit and does
-not train learning or count a correction. Typing (including punctuation) or Space
-accepts the highlighted alternative. ReCast holds the accepting key until
+On macOS, requested suggestions appear in a compact strip near the caret.
+The sentence and keyboard layout stay unchanged while you browse. Each page
+includes an option to keep your original text. When space is tight, this option
+reads **Original** or **Keep**. Choosing it makes no edit, trains no rule and
+counts no correction. Typing (including punctuation) or Space accepts the
+highlighted alternative. ReCast holds the accepting key until
 the edit finishes, then delivers it once, even if the editor refused the edit.
 For example, accepting `keyboard` after `keyb` can append `oard` before the
-editor receives your Space. Enter cancels the
-preview and reaches the application once, unchanged; it never accepts, erases or
-replays a possible send/execute action. Escape, Backspace, navigation, command chords,
+editor receives your Space. Enter cancels the preview and reaches the
+application once, unchanged. This keeps send and execute actions under
+the application’s control. Escape, Backspace, navigation, command chords,
 clicks, focus changes, pause and disable dismiss the preview. Holding Shift for
-capitals still works. The strip follows your configured keys, including Left Shift when assigned to completion.
-The highlight moves between choices on the same page while the labels stay
-in place. Cycling, acceptance and dismissal hints appear below the choices.
-Long labels truncate to fit the screen.
+capitals still works. The strip follows your configured keys.
+The labels stay in place as you cycle through a page. If you type while another
+highlight is pending, ReCast uses the choice already shown. Long suggestions
+shorten in the middle so you can compare their endings. Short choices retain
+their width when space allows. Enabling Increase Contrast or Differentiate
+Without Color adds an outline around the selected choice.
 Near the bottom edge, the strip opens above the caret to keep your text visible.
 
 The strip anchors to the caret, the preceding character, or an accessible
@@ -367,9 +395,11 @@ ReCast keeps it for that occurrence. Fully erasing and retyping a word starts a
 fresh check. If you use the undo shortcut after Space, you can request spelling
 alternatives immediately, with your trailing spaces preserved.
 
-One undo suppresses that word for the session. Repeated undos never create persistent word exceptions.
-Use **Ignore this word** to save an explicit exception. Existing legacy exceptions
-remain editable in Word rules; allowing a word again clears its saved exception.
+Undo can pause automatic changes to the original word for this session.
+Choose **Resume word** beside the undone correction to check it again.
+This leaves saved exceptions intact. **Ignore word** saves a spelling exception
+across restarts. **Allow again** removes that saved ignore rule. Legacy learned
+exceptions remain editable in **Settings > Word rules**.
 On macOS, an undo gesture completed while a correction is landing waits for that
 correction to finish; later typing or cursor movement still cancels the queued undo.
 macOS, Windows native Edit/RichEdit controls, and Linux AT-SPI editable controls
@@ -397,21 +427,21 @@ shorter words still have stricter limits. The status submenu suggests Conservati
 spelling if you undo at least five automatic spelling corrections and those undos
 account for at least a third of this session’s spelling corrections. Layout-only
 changes, abbreviation expansions, and completion choices don’t count.
-The Linux control window offers
-language preference and live controls for spelling, completion, and all four spelling sensitivity levels. The
-enabled/disabled switch survives restarts.
+The Linux control window offers language preference and live controls for
+spelling, completion, and all four spelling sensitivity levels. The enabled
+state survives restarts.
 
 Settings uses visible General, Shortcuts, Applications, and Word rules navigation.
 On smaller windows, settings scroll without shrinking controls. General includes
 example previews using the current correction settings without typing, changing
 the keyboard layout, or learning. Previews exclude prior words and application
-restrictions. On macOS and Windows, changing the example selects its keyboard
-layout automatically. You can override that layout. The result updates when
+restrictions. Choosing an example also selects its preview keyboard. You can override that layout. The result updates when
 you change the example, layout, or correction settings. The tray exposes the
 last detected application's mode and temporary pause directly below status.
-Practice offers one-click enablement of an available, separate Ctrl for immediate undo without changing existing bindings automatically. If both Ctrl keys are occupied (including Either Ctrl for the double-tap action), practice explains which bindings need separating in Settings > Shortcuts.
-For immediate undo, assign a Ctrl key different from the double-tap action; sharing
-a key retains the half-second wait needed to distinguish taps.
+Practice and **Settings > Shortcuts** offer a dedicated Ctrl for instant undo.
+With the defaults, choosing **Use Right Ctrl for undo** assigns a single tap of
+Right Ctrl to undo and keeps the double tap on Left Ctrl. Review the proposed
+keys before enabling it. Shared keys keep the half-second wait for a double tap.
 
 ### Command line
 
@@ -440,7 +470,8 @@ The Linux control window offers **Pause for 30 minutes** / **Resume** and
 **Recent corrections**. Expand a correction to see its captured decision evidence,
 then choose **Ignore this word** to save an exception. On macOS and Windows,
 **Recent corrections…** opens a window with separate Original and Replacement
-columns, timestamps, **Details**, and **Ignore**. It shows a snapshot of up to 20
+columns, timestamps, **Details**, and **Ignore word** where applicable. The first
+entry’s details open automatically. The window shows a snapshot of up to 20
 corrections, up to five per page depending on window height. Choose **Refresh** to include newer corrections; rows
 stay stable while you inspect or ignore a word. Closing Settings, history, or
 practice leaves ReCast running in the tray. Undone corrections remain visible and marked. Details
@@ -468,8 +499,11 @@ letters. Automatic spelling still applies. Request spelling suggestions to
 review alternatives.
 Use **Ignore this word** to protect a particular spelling across restarts.
 
-In the terminal dashboard, `e`/Space toggles correction, `p` pauses for 30 minutes,
-`r` reloads lists, and `q` quits. Closing the control window or quitting the dashboard
+In the terminal dashboard, press **1** for status, **2** for corrections, or **3**
+for shortcuts and help. Use Up and Down to select a correction or scroll help.
+Home returns to the top. Press **u** on a paused word to resume it.
+**e** or **Space** toggles correction, **p** pauses or resumes, **r** reloads
+word lists, and **q** quits. Closing the control window or quitting the dashboard
 ends ReCast. On macOS, use the menubar instead of the dashboard.
 
 Starting ReCast normally replaces an existing instance. If a service manager would
@@ -589,7 +623,11 @@ uses the first-run default of enabled.
 | `setup-complete` | macOS setup marker; missing requirements still reopen setup |
 | `personal/` | Opt-in personalization files, `rules.txt` rule counts, `abstains.txt` aggregate near-miss counts, and `usefulness.txt` usage counts |
 
-`abbrev.txt`, `ignore.txt`, and `learned.txt` reload within about two seconds of edits.
+ReCast watches `abbrev.txt`, `ignore.txt`, and `learned.txt` for changes on
+macOS and Linux. Windows and the fallback watcher check every two seconds.
+Settings, word lists and personal data have an 8 MiB limit per file.
+ReCast rejects oversized files without reading a partial set of rules.
+
 **Settings > General > Advanced settings** opens the config file in your editor,
 creating it if needed without overwriting existing content. **Settings > Word
 rules** opens the native editors for ignored words, learned exceptions, and
@@ -620,9 +658,12 @@ disables both abbreviations and word completion.
 The separate spelling-suggestion gesture (Left Shift by default) requests
 alternatives in the current language, including short misspellings (`hte` → `the`)
 and valid English words (`form` / `from`). It works with automatic spelling and
-completion disabled and stays in the word's language. On macOS it previews choices
-without editing until typing or Space accepts; Enter cancels. Windows/Linux keep
-direct cycling. Accepted replacements use the existing undo gesture.
+completion disabled. When the current reading is weak and ReCast recognizes
+a whole word in the other layout, that repair can come first. For example,
+type `thbyrbhy` on the English keyboard and tap **Left Shift** to try **אינטרנט**.
+Tap again for other candidates, including local spellings. On macOS the text and
+layout change only when you accept. Enter cancels. Windows and Linux cycle
+directly. Undo restores the original word, layout, and tracked spaces.
 Requests preserve capitalization and trailing punctuation. Choices use pages of
 four, with the original text between pages; keep tapping to reach later alternatives.
 Explicit correction includes dictionary words absent from the frequency corpus
@@ -738,14 +779,13 @@ in memory. Explicitly ignored words are saved locally. Saving aggregate undo cou
 requires `rule_stats = true`. Debug logging and personalization are off by default.
 Synthetic input replaces text without using the clipboard.
 
-The live log starts only when you choose **Help > Start live log…** in the tray/menubar
-or press **Start logging** in the Linux control window. It shows timestamps,
+Open **Help > Start live log…** in the tray or choose **Live log…** and then
+**Start new log** on Linux. Logging only starts on request. It shows timestamps,
 correction and undo text, and Accessibility, listener, or keyboard setup issues
 as they appear.
-Closing its window stops recording and clears the entries; **Stop live log**
-stops it while keeping the window open for review. Entries stay in memory only,
-up to 500 lines. A new session clears earlier entries. Leave it off when typing
-sensitive text.
+Choose **Stop logging** in the window to review the entries. **Start new log**
+clears them and starts recording again. Closing the window stops and clears
+the log. Up to 500 lines stay in memory. Leave logging off when typing sensitive text.
 
 Live status uses an authenticated connection on localhost only. Its random access
 token is stored under the user's cache directory (owner-only on Unix); status
@@ -808,6 +848,13 @@ detection, the word data can include sensitive text. Personal files are user-onl
 on Unix. Pausing or disabling correction stops tracking words and timing samples.
 It also cancels queued corrections and discards pending learning, even if you
 resume before pressing another key.
+
+Frequency and correction-pair learning skip tokens with slashes, `@`, `=`,
+embedded whitespace or control characters, tokens starting with `#` or `www.`,
+and tokens with no letters or more than 64 characters. Matching old entries
+are skipped on load and can disappear on the next save. This filter cannot
+identify all secrets. It does not erase existing files, history or exports.
+
 After eight eligible press intervals, ReCast also uses recent typing speed
 to space out speculative English searches. The minimum gap ranges from 2 to
 20 milliseconds. This running estimate stays in memory and changes only
@@ -1020,8 +1067,11 @@ abstention and usefulness counts as text. It skips temporary snapshots and
 unrelated files. It creates no directory if there is nothing to export and
 never overwrites an existing directory. Unix permissions are owner-only.
 On Windows, choose a parent directory with appropriate inherited permissions.
-An interrupted write can leave a partial copy. **Exports can contain sensitive
-text.** Keep them private and delete them separately when no longer needed.
+ReCast writes a temporary folder beside the requested destination and renames
+it only after saving every file. A forced quit can leave a hidden
+`.recast-export-*` folder there. **Exports can contain sensitive text.** Use a
+private parent folder and remove unwanted copies, including leftover temporary
+folders, when no export is running.
 
 To clear ReCast's own files,
 **stop ReCast first**, then run:
@@ -1115,13 +1165,14 @@ cargo build --locked --release
 cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
-cargo test --locked --release --test cli
+cargo test --locked --release
 cargo test correction_accuracy_corpus -- --nocapture
 make bench
 ```
 
-See [PERFORMANCE.md](PERFORMANCE.md) for search optimizations, benchmark scope,
-and further latency opportunities.
+See [PERFORMANCE.md](PERFORMANCE.md) for search optimizations and benchmark
+scope, the [backend audit](BACKEND-AUDIT.md) for paired measurements, and
+[0.11.0 verification](DISTRIBUTION.md#0110-candidate-verification) for current results.
 See [cross-platform verification](tests/cross-platform-validation.md) for executed
 checks, feature coverage, known accuracy limits, and native acceptance still needed.
 
@@ -1143,8 +1194,10 @@ screen; focus benchmarks require a desktop session.
 
 [CI](.github/workflows/ci.yml) checks formatting, tests, Clippy, release builds, and
 release CLI behavior on Linux, macOS, and Windows. The manual
-[Binaries workflow](.github/workflows/binaries.yml) stages release assets and
-checksums, with an option to create the GitHub release. It signs and notarizes
+[Binaries workflow](.github/workflows/binaries.yml) checks the release notes,
+audits dependencies, runs the optimized suites and selected stress tests,
+then stages downloads and verifies their checksums. It can create a GitHub
+release. It signs and notarizes
 the supported downloads when repository credentials are configured.
 See [DISTRIBUTION.md](DISTRIBUTION.md) for the release steps and signing secrets.
 `make help` and `.\deploy.ps1 -Target help` list build, install, and service targets.

@@ -25,6 +25,8 @@ pub(crate) mod desktop;
 mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "linux", all(unix, test)))]
+mod reply;
 #[cfg(target_os = "windows")]
 mod windows;
 
