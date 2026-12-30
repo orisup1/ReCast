@@ -857,10 +857,12 @@ It also cancels queued corrections and discards pending learning, even if you
 resume before pressing another key.
 
 Frequency and correction-pair learning skip tokens with slashes, `@`, `=`,
-embedded whitespace or control characters, tokens starting with `#` or `www.`,
-and tokens with no letters or more than 64 characters. Matching old entries
-are skipped on load and can disappear on the next save. This filter cannot
-identify all secrets. It does not erase existing files, history or exports.
+embedded whitespace, control characters or hidden direction markers. They also
+skip tokens starting with `#` or `www.` even inside ASCII quotes or brackets,
+tokens without letters, and words longer than 64 characters before or after
+lowercasing. ReCast skips matching rows on load. They can disappear on the
+next save. This filter cannot identify all secrets. It does not erase existing
+files, history or exports.
 
 After eight eligible press intervals, ReCast also uses recent typing speed
 to space out speculative English searches. The minimum gap ranges from 2 to

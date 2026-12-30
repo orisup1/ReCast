@@ -4662,7 +4662,7 @@ fn completions_and_learning_require_retained_choices() {
         assert_eq!(crate::personal::personal_count("qzcustomname"), Some(count));
     }
     crate::complete::unlist("qzcustomname");
-    assert!(crate::personal::completion_words().contains(&"qzcustomname".into()));
+    assert!(crate::personal::completion_words(|_| true).contains(&"qzcustomname".into()));
     let s = Session::new();
     s.type_text("qzc");
     s.tap(Simulated::SHIFT_RIGHT);

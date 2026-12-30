@@ -19,15 +19,24 @@ TESTS = [
 ]
 
 
-def measurements(output):
+EXTENDED_TESTS = ["benchmark_saved_completion", "benchmark_long_prefix_and_context"]
+EXTENDED_PREFIXES = ["comp", "למחש", "aaitem6", "commnui", "internatio", "מהתלמי"]
+
+
+def measurements(output, extended=False):
     """Return times in microseconds. Fail on missing or renamed workloads."""
     results = {}
-    for name in [
+    means = [
         "completion candidates",
         "dictionary lookup pair, mixed, indexed",
         "explicit dictionary correction",
         "personal phrase snapshot (256 pairs)",
-    ]:
+    ]
+    if extended:
+        means.extend(f"saved completion {word}" for word in EXTENDED_PREFIXES[:3])
+        means.extend(f"edited prefix {word}" for word in EXTENDED_PREFIXES[3:])
+        means.extend(["shared context clear", "shared context advance"])
+    for name in means:
         match = re.search(re.escape(name) + r": .*\(([\d.]+) ns/op\)", output)
         if not match:
             raise ValueError(f"Missing mean for {name}")
@@ -57,7 +66,11 @@ def main():
     parser.add_argument("before", type=Path)
     parser.add_argument("after", type=Path)
     parser.add_argument("output", type=Path, help="new directory for individual runs")
+    parser.add_argument("--extended", action="store_true",
+                        help="also compare full profiles, long prefixes and shared history")
     args = parser.parse_args()
+    tests = TESTS + (EXTENDED_TESTS if args.extended else [])
+    offers = {}
     args.output.mkdir(parents=True)
     runs = {"before": [], "after": []}
     for i in range(6):
@@ -65,11 +78,17 @@ def main():
             path = args.output / f"{side}-{i + 1}.txt"
             with path.open("wb") as log:
                 subprocess.run(
-                    [getattr(args, side).resolve(), *TESTS, "--ignored", "--nocapture",
+                    [getattr(args, side).resolve(), *tests, "--ignored", "--nocapture",
                      "--test-threads=1"],
                     stdout=log, stderr=subprocess.STDOUT, check=True,
                 )
-            runs[side].append(measurements(path.read_text(encoding="utf-8")))
+            output = path.read_text(encoding="utf-8")
+            runs[side].append(measurements(output, args.extended))
+            if args.extended:
+                for prefix in EXTENDED_PREFIXES:
+                    match = re.search(rf"{prefix} (\[.*?\])", output)
+                    if not match or offers.setdefault(prefix, match[1]) != match[1]:
+                        raise ValueError(f"Missing or changed offers for {prefix} in {path}")
     print("workload\tbefore_us\tafter_us")
     for key in runs["before"][0]:
         times = [median(row[key] for row in samples) for samples in runs.values()]

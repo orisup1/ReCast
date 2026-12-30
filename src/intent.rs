@@ -102,7 +102,6 @@ struct Likelihood {
 
 /// Trusted visible words from one uninterrupted typing context. Nothing here
 /// is written to disk, even when persistent personalization is enabled.
-#[derive(Clone)]
 pub(crate) struct Context {
     words: VecDeque<String>,
     // Cached context counts avoid repeating their lookups for every candidate.
@@ -243,15 +242,17 @@ impl Continuations {
             "כתובות" => "כתובת",
             "מספרים" => "מספר",
             "קבצים" => "קובץ",
+            "מסמכים" => "מסמך",
+            "מיילים" => "מייל",
+            "סרטונים" => "סרטון",
             "פגישות" => "פגישה",
             "שיחות" => "שיחה",
             "תורים" => "תור",
-            "links" | "files" | "emails" | "messages" | "photos" | "documents" | "windows"
-            | "tabs" | "tickets" | "meetings" | "calls" | "fields" | "forms" | "books"
-            | "games" | "cards" | "rooms" | "flights" | "tables" | "payments" | "changes"
-            | "decisions" | "minutes" | "chances" | "calendars" | "breaks" => {
-                &word[..word.len() - 1]
-            }
+            "numbers" | "pictures" | "invitations" | "reports" | "attachments" | "links"
+            | "files" | "emails" | "messages" | "photos" | "documents" | "windows" | "tabs"
+            | "tickets" | "meetings" | "calls" | "fields" | "forms" | "books" | "games"
+            | "cards" | "rooms" | "flights" | "tables" | "payments" | "changes" | "decisions"
+            | "minutes" | "chances" | "calendars" | "breaks" => &word[..word.len() - 1],
             _ => word,
         };
         let plural = singular != word || word == "details";
@@ -401,7 +402,19 @@ fn conversational_targets(words: &VecDeque<String>) -> Continuations {
     let targets: &[&str] = match anchor {
         "share" | "נקבע" if indirect => &[],
         "send" | "share" | "forward" => &[
-            "link", "file", "email", "message", "photo", "details", "address",
+            "link",
+            "file",
+            "email",
+            "message",
+            "photo",
+            "details",
+            "address",
+            "document",
+            "number",
+            "picture",
+            "invitation",
+            "report",
+            "attachment",
         ],
         "fill" | "filled" | "filling" if !indirect => &["field", "form"],
         "click" | "follow" if !indirect => &["link"],
@@ -415,7 +428,17 @@ fn conversational_targets(words: &VecDeque<String>) -> Continuations {
         "play" if !indirect => &["game", "music", "video"],
         "read" | "write" => &["book", "email", "message", "code"],
         "check" if !indirect => &["mail", "email", "inbox", "calendar"],
-        "שלח" => &["קישור", "הודעה", "תמונה", "כתובת", "מספר", "קובץ"],
+        "שלח" => &[
+            "קישור",
+            "הודעה",
+            "תמונה",
+            "כתובת",
+            "מספר",
+            "קובץ",
+            "מסמך",
+            "מייל",
+            "סרטון",
+        ],
         "לקבוע" | "נקבע" => &["פגישה", "שיחה", "תור"],
         _ => &[],
     };
@@ -453,6 +476,22 @@ impl Context {
         self.words.back().map(String::as_str)
     }
 
+    pub(crate) fn empty_like(&self) -> Self {
+        Self {
+            model: self.model,
+            ..Self::default()
+        }
+    }
+
+    // Advancing recomputes every derived table. Only the visible words and
+    // model survive, even while a worker owns the previous distribution.
+    pub(crate) fn advanced(&self, word: String) -> Self {
+        let mut next = self.empty_like();
+        next.words = self.words.clone();
+        next.observe(word);
+        next
+    }
+
     pub(crate) fn clear(&mut self) {
         self.words.clear();
         self.repeated = Repetition::None;
@@ -465,34 +504,34 @@ impl Context {
     }
 
     pub(crate) fn observe(&mut self, word: String) {
-        self.words.push_back(word);
-        if self.words.len() > MEMORY {
+        if self.words.len() == MEMORY {
             self.words.pop_front();
         }
+        self.words.push_back(word);
         self.suffixes.clear();
         self.total = 0;
         let last = self.words.back().expect("a word was appended");
         let english = last.is_ascii();
-        let words: Vec<_> = self
-            .words
-            .iter()
-            .rev()
-            .take(ORDER - 1)
-            .take_while(|word| word.is_ascii() == english)
-            .collect();
         if let Some((count, total)) = self.model.row(last) {
             self.total = total;
             if count >= MIN_CONTEXT_COUNT {
                 self.suffixes.push((last.clone(), count));
             }
         }
-        for length in 2..=words.len() {
-            let key = words[..length]
-                .iter()
-                .rev()
-                .map(|word| word.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+        let mut bytes = last.len();
+        for length in 2..=self.words.len().min(ORDER - 1) {
+            let start = self.words.len() - length;
+            let first = &self.words[start];
+            if first.is_ascii() != english {
+                break;
+            }
+            bytes += first.len() + 1;
+            let mut key = String::with_capacity(bytes);
+            key.push_str(first);
+            for word in self.words.range(start + 1..) {
+                key.push(' ');
+                key.push_str(word);
+            }
             if let Some((count, _)) = self.model.row(&key) {
                 if count >= MIN_CONTEXT_COUNT {
                     self.suffixes.push((key, count));
@@ -827,6 +866,38 @@ mod tests {
         assert!(!supports("send לי", "files"));
         assert!(!supports("sent me the wrong", "link"));
         assert!(!supports("sent me the", "line"));
+    }
+
+    #[test]
+    fn delivery_nouns_respect_agreement_and_language_boundaries() {
+        let supports = |phrase: &str, word: &str| {
+            let words = phrase.split_whitespace().map(str::to_owned).collect();
+            conversational_targets(&words).supports(word)
+        };
+        for noun in [
+            "document",
+            "number",
+            "picture",
+            "invitation",
+            "report",
+            "attachment",
+        ] {
+            assert!(supports("send me the", noun));
+            assert!(!supports("sent them both", noun));
+            assert!(supports("sent them both", &format!("{noun}s")));
+            assert!(!supports("sent them one unrelated", noun));
+            assert!(!supports("שלחי לי", noun));
+        }
+        for noun in ["מסמך", "מסמכים", "מייל", "מיילים", "סרטון", "סרטונים"]
+        {
+            assert!(supports("שלחו לי", noun));
+            assert!(supports("שלחו לי את", &format!("ה{noun}")));
+            assert!(!supports("שלחו לי את", noun));
+            assert!(!supports("send me the", noun));
+        }
+        assert!(!supports("send an", "report"));
+        assert!(!supports("send a", "attachment"));
+        assert!(!supports("check my", "attachment"));
     }
 
     #[test]

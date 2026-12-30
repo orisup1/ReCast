@@ -79,8 +79,16 @@ impl PhraseContext {
         self.history.previous_word()
     }
 
+    fn clear_history(&mut self) {
+        if let Some(history) = Arc::get_mut(&mut self.history) {
+            history.clear();
+        } else {
+            self.history = Arc::new(self.history.empty_like());
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
-        Arc::make_mut(&mut self.history).clear();
+        self.clear_history();
         self.forget_learning();
     }
 
@@ -106,22 +114,35 @@ impl PhraseContext {
             || !(word.chars().all(|c| c.is_ascii_lowercase())
                 || word.chars().all(|c| ('א'..='ת').contains(&c)))
         {
-            Arc::make_mut(&mut self.history).clear();
+            self.clear_history();
             return;
         }
         if let Some(previous) = self.history.previous_word().filter(|_| learn) {
-            let pairs = Arc::make_mut(&mut self.pairs);
-            if let Some(count) = pairs.get_mut(previous).and_then(|row| row.get_mut(&word)) {
-                *count = count.saturating_add(1);
-            } else if self.pair_count < 256 {
-                pairs
-                    .entry(previous.to_owned())
-                    .or_default()
-                    .insert(word.clone(), 1);
-                self.pair_count += 1;
+            // A full snapshot cannot accept a new pair. Check first so a
+            // worker holding the old snapshot cannot force a 256-pair copy.
+            if self.pair_count < 256
+                || self
+                    .pairs
+                    .get(previous)
+                    .is_some_and(|row| row.contains_key(&word))
+            {
+                let pairs = Arc::make_mut(&mut self.pairs);
+                if let Some(count) = pairs.get_mut(previous).and_then(|row| row.get_mut(&word)) {
+                    *count = count.saturating_add(1);
+                } else {
+                    pairs
+                        .entry(previous.to_owned())
+                        .or_default()
+                        .insert(word.clone(), 1);
+                    self.pair_count += 1;
+                }
             }
         }
-        Arc::make_mut(&mut self.history).observe(word);
+        if let Some(history) = Arc::get_mut(&mut self.history) {
+            history.observe(word);
+        } else {
+            self.history = Arc::new(self.history.advanced(word));
+        }
     }
 
     fn previous_word_boost(&self, word: &str) -> f64 {
@@ -321,7 +342,7 @@ pub(crate) fn completion_words_for_request(
         freq,
         cfg.complete_min_len,
         cfg.complete_max_rank,
-        &saved_words(),
+        &saved_words(prefix),
         ranking,
     )
 }
@@ -353,16 +374,57 @@ pub fn completions_with(
     )
 }
 
-/// Explicitly saved exceptions also make useful completion vocabulary.
-fn saved_words() -> Vec<String> {
-    let mut words = crate::personal::completion_words();
+fn edit_anchor(prefix: &str, len: usize) -> Option<&str> {
+    if (TWO_EDIT_PREFIX_MIN..=MAX_EDITED_PREFIX_LEN).contains(&len) {
+        prefix.char_indices().nth(2).map(|(end, _)| &prefix[..end])
+    } else {
+        None
+    }
+}
+
+/// Reject unrelated entries before copying any strings out of the three
+/// stores. Ranking can take the profile lock again, so never rank here.
+fn saved_filter(prefix: &str) -> impl Fn(&str) -> bool + '_ {
+    let len = prefix.chars().count();
+    let english = prefix.is_ascii();
+    let exact_only = english && !prefix.bytes().all(|c| c.is_ascii_lowercase());
+    let edited = (3..=MAX_EDITED_PREFIX_LEN).contains(&len);
+    let anchor = edit_anchor(prefix, len);
+    let stems: Vec<_> = crate::dictionary::hebrew_prefix_splits(prefix)
+        .map(|(_, stem)| stem)
+        .filter(|stem| stem.chars().count() >= 2)
+        .collect();
+    // Both keyboard and Hebrew quotes are valid for the same spelling.
+    let quoted = !english && prefix.contains(['\'', '"', '׳', '״']);
+    move |word| {
+        if exact_only {
+            return word.starts_with(prefix);
+        }
+        if quoted {
+            return word.chars().next() == prefix.chars().next();
+        }
+        if stems.iter().any(|stem| word.starts_with(stem)) {
+            return true;
+        }
+        if !edited {
+            return word.starts_with(prefix);
+        }
+        // A final deletion also admits all exact matches.
+        anchor.is_some_and(|start| word.starts_with(start))
+            || matches_edited_prefix(prefix, word, english)
+    }
+}
+
+fn saved_words(prefix: &str) -> Vec<String> {
+    let relevant = saved_filter(prefix);
+    let mut words = crate::personal::completion_words(&relevant);
     if let Ok(list) = ignore_list().lock() {
-        words.extend(list.iter().cloned());
+        words.extend(list.iter().filter(|word| relevant(word)).cloned());
     }
     if let Ok(list) = learned_words().lock() {
         words.extend(
             list.iter()
-                .filter(|(_, count)| **count >= LEARNED_MIN)
+                .filter(|(word, count)| **count >= LEARNED_MIN && relevant(word))
                 .map(|(w, _)| w.clone()),
         );
     }
@@ -536,8 +598,35 @@ fn completions_from<'a>(
             consider(Cow::Borrowed(word), rank, false, false, 0.1);
         });
     };
+    let anchor = edit_anchor(prefix, len);
+    let mut letters = ['\0'; MAX_EDITED_PREFIX_LEN];
     if edited {
-        visit_edited_prefixes(prefix, english, visit);
+        // For long prefixes we already visit every word with the first two
+        // letters intact. Only generate edits that can change that opening.
+        visit_edited_prefixes(
+            prefix,
+            english,
+            if anchor.is_some() { 2 } else { len },
+            visit,
+        );
+        if let Some(anchor) = anchor {
+            for (slot, letter) in letters.iter_mut().zip(prefix.chars()) {
+                *slot = letter;
+            }
+            freq.for_each_with_prefix(anchor, |word, rank| {
+                if rank > max_rank || word.chars().count() <= len {
+                    return;
+                }
+                let penalty = if matches_edited_prefix(prefix, word, english) {
+                    0.1
+                } else if within_two_prefix_edits(&letters[..len], word) {
+                    0.01
+                } else {
+                    return;
+                };
+                consider(Cow::Borrowed(word), rank, false, false, penalty);
+            });
+        }
         for word in saved {
             if !word.starts_with(prefix)
                 && matches_edited_prefix(prefix, word, english)
@@ -570,18 +659,10 @@ fn completions_from<'a>(
             }
         });
     }
-    if (TWO_EDIT_PREFIX_MIN..=MAX_EDITED_PREFIX_LEN).contains(&len) {
-        // Search one narrow run rather than generating every pair of edits.
-        // The intact opening bounds both ambiguity and work for explicit requests.
-        let typed: Vec<_> = prefix.chars().collect();
-        let anchor: String = typed.iter().take(2).collect();
-        freq.for_each_with_prefix(&anchor, |word, rank| {
-            if rank <= max_rank && within_two_prefix_edits(&typed, word) {
-                consider(Cow::Borrowed(word), rank, false, false, 0.01);
-            }
-        });
+    if let Some(anchor) = anchor {
+        let typed = &letters[..len];
         for word in saved {
-            if word.starts_with(&anchor)
+            if word.starts_with(anchor)
                 && word.chars().all(|c| {
                     if english {
                         c.is_ascii_graphic()
@@ -589,7 +670,7 @@ fn completions_from<'a>(
                         ('א'..='ת').contains(&c)
                     }
                 })
-                && within_two_prefix_edits(&typed, word)
+                && within_two_prefix_edits(typed, word)
             {
                 consider(
                     Cow::Borrowed(word),
@@ -601,8 +682,8 @@ fn completions_from<'a>(
             }
         }
         if english {
-            technical_words().for_each_with_prefix(&anchor, |word| {
-                if dict.contains(word) && within_two_prefix_edits(&typed, word) {
+            technical_words().for_each_with_prefix(anchor, |word| {
+                if dict.contains(word) && within_two_prefix_edits(typed, word) {
                     consider(
                         Cow::Borrowed(word),
                         freq.rank(word).unwrap_or(20_000),
@@ -723,47 +804,33 @@ fn completions_from<'a>(
     out
 }
 
-/// Banded Damerau alignment of the typed prefix against a candidate's opening.
-/// The unfinished suffix is free; insertions, deletions, substitutions, and
-/// adjacent transpositions each cost one. Only the next two letters can belong
-/// to the aligned prefix, so long completion suffixes do not enlarge the search.
+/// Search only at a mismatch. Each branch spends one of two edits, so
+/// there are at most 1 + 4 + 16 calls. Matching letters and the unfinished
+/// suffix are free. A swap consumes both letters, just as in the alignment.
 fn within_two_prefix_edits(typed: &[char], word: &str) -> bool {
-    const WIDTH: usize = MAX_EDITED_PREFIX_LEN + 3;
-    let mut intended = ['\0'; WIDTH - 1];
-    let mut len = 0;
-    for (slot, letter) in intended.iter_mut().zip(word.chars()).take(typed.len() + 2) {
-        *slot = letter;
-        len += 1;
-    }
-    if len < typed.len().saturating_sub(2) {
-        return false;
-    }
-    let mut previous = [3u8; WIDTH];
-    let mut before_previous = previous;
-    for (index, cost) in previous.iter_mut().take(len + 1).enumerate() {
-        *cost = index.min(3) as u8;
-    }
-    for i in 1..=typed.len() {
-        let mut current = [3u8; WIDTH];
-        current[0] = i.min(3) as u8;
-        for j in i.saturating_sub(2).max(1)..=len.min(i + 2) {
-            current[j] = (previous[j] + 1)
-                .min(current[j - 1] + 1)
-                .min(previous[j - 1] + u8::from(typed[i - 1] != intended[j - 1]));
-            if i >= 2
-                && j >= 2
-                && typed[i - 1] == intended[j - 2]
-                && typed[i - 2] == intended[j - 1]
-            {
-                current[j] = current[j].min(before_previous[j - 2] + 1);
+    fn fits(mut typed: &[char], mut word: &str, edits: usize) -> bool {
+        while typed.len() > edits {
+            let mut letters = word.chars();
+            let Some(actual) = letters.next() else {
+                return false;
+            };
+            let tail = letters.as_str();
+            if typed[0] != actual {
+                return edits > 0
+                    && (fits(&typed[1..], tail, edits - 1)
+                        || fits(&typed[1..], word, edits - 1)
+                        || fits(typed, tail, edits - 1)
+                        || (typed[1] == actual
+                            && letters.next() == Some(typed[0])
+                            && fits(&typed[2..], letters.as_str(), edits - 1)));
             }
+            typed = &typed[1..];
+            word = tail;
         }
-        before_previous = previous;
-        previous = current;
+        // Delete the remaining typed letters, if any.
+        true
     }
-    previous[typed.len().saturating_sub(2)..=len]
-        .iter()
-        .any(|&cost| cost <= 2)
+    fits(typed, word, 2)
 }
 
 fn technical_words() -> Dict {
@@ -986,10 +1053,15 @@ fn ranked_completions(mut candidates: Vec<Candidate<'_>>, offset: usize, all: bo
 
 /// Stream sorted runs from one reusable buffer. Repeated letters may visit
 /// a run twice, but the candidate map already deduplicates overlapping runs.
-fn visit_edited_prefixes(prefix: &str, english: bool, mut visit: impl FnMut(&str)) {
+fn visit_edited_prefixes(
+    prefix: &str,
+    english: bool,
+    positions: usize,
+    mut visit: impl FnMut(&str),
+) {
     let alphabet = if english { 'a'..='z' } else { 'א'..='ת' };
     let mut run = String::with_capacity(prefix.len() + 2);
-    for (index, current) in prefix.char_indices() {
+    for (index, current) in prefix.char_indices().take(positions) {
         let tail = &prefix[index..];
         let after = &tail[current.len_utf8()..];
         run.clear();
@@ -1133,7 +1205,7 @@ fn abbreviation(key: &str) -> Option<String> {
 }
 
 // Most readings are already lowercase. Keep the common rule lookup borrowed.
-fn fold_for_lookup(word: &str) -> Cow<'_, str> {
+pub(crate) fn fold_for_lookup(word: &str) -> Cow<'_, str> {
     if word
         .chars()
         .all(|c| (c.is_ascii() && !c.is_ascii_uppercase()) || ('א'..='ת').contains(&c))
@@ -2033,6 +2105,72 @@ mod tests {
     }
 
     #[test]
+    fn filtering_saved_words_preserves_every_offer() {
+        let words = [
+            "xompany",
+            "cxmpany",
+            "xcompany",
+            "ocmpany",
+            "company",
+            "ompany",
+            "compuserve",
+            "completions",
+            "coxxletion",
+            "aaitem676",
+            "o'connor",
+            "doctor's",
+            "מחשבונים",
+            "למחשבים",
+            "צה״לית",
+            "צה\"לית",
+            "ומחשבונים",
+            "קודקודים",
+            "חדרים",
+            "unrelated",
+        ]
+        .map(str::to_owned);
+        for prefix in [
+            "com",
+            "comp",
+            "comple",
+            "compuser",
+            "aaitem6",
+            "doctor'",
+            "o'c",
+            "למחש",
+            "ולמחש",
+            "ובמחש",
+            "צה״ל",
+            "צה\"ל",
+            "קוד",
+            "חדר",
+        ] {
+            let relevant = saved_filter(prefix);
+            let filtered: Vec<_> = words
+                .iter()
+                .filter(|word| relevant(word))
+                .cloned()
+                .collect();
+            assert!(filtered.len() < words.len());
+            let offers = |saved: &[String]| {
+                completions_from(
+                    prefix,
+                    dict(&[]),
+                    freq(&[]),
+                    3,
+                    20_000,
+                    saved,
+                    Ranking {
+                        all: true,
+                        ..Default::default()
+                    },
+                )
+            };
+            assert_eq!(offers(&filtered), offers(&words), "{prefix}");
+        }
+    }
+
+    #[test]
     fn saved_identifiers_remain_reachable_after_punctuation_and_digits() {
         let saved =
             ["sha256sum", "my_tool", "node.js", "tool-name", "אבוריג׳יני"].map(str::to_owned);
@@ -2723,8 +2861,41 @@ mod tests {
             }
         }
         assert_eq!(context.pair_count, 256);
+        let snapshot = context.clone();
+        context.retain("unseen");
+        assert!(Arc::ptr_eq(&context.pairs, &snapshot.pairs));
+        assert_eq!(context.previous_word(), Some("unseen"));
+        assert_eq!(snapshot.previous_word(), Some("wordzz"));
         assert_eq!(context.pairs.values().map(HashMap::len).sum::<usize>(), 256);
         assert_eq!(context.pairs["my"]["keyboard"], u16::MAX);
+    }
+
+    #[test]
+    fn shared_context_matches_unshared_after_advancing_and_clearing() {
+        let model = "at the\t10\nat the bank\t9\nbank\t10\nthe\t80\nthe bank\t20\n";
+        for mut context in [PhraseContext::default(), PhraseContext::with_model(model)] {
+            let mut reference = context.clone();
+            for word in "at the bank she sent me the latest email היא שלחה לי את הקישור we are at the # at the".split_whitespace() {
+                let snapshot = context.clone();
+                let before = snapshot.previous_word().map(str::to_owned);
+                reference.observe(word, false);
+                context.observe(word, false);
+                assert_eq!(snapshot.previous_word(), before.as_deref());
+                assert_eq!(context.previous_word(), reference.previous_word());
+                for next in ["bank", "band", "email", "ההודעה", "link"] {
+                    assert_eq!(context.offer_boost(next), reference.offer_boost(next));
+                    assert_eq!(context.automatic_discount(next), reference.automatic_discount(next));
+                }
+            }
+            let snapshot = context.clone();
+            context.clear();
+            assert_eq!(context.previous_word(), None);
+            assert_eq!(snapshot.previous_word(), Some("the"));
+            for word in ["at", "the"] {
+                context.observe(word, false);
+            }
+            assert_eq!(snapshot.boost("bank"), context.boost("bank"));
+        }
     }
 
     #[test]
@@ -2804,6 +2975,45 @@ mod tests {
                 ["term"],
                 "{word}"
             );
+        }
+    }
+
+    #[test]
+    fn bounded_prefix_search_matches_dense_alignment() {
+        fn reference(a: &[char], b: &[char]) -> bool {
+            let mut d = [[0usize; 8]; 8];
+            for i in 0..=a.len() {
+                for j in 0..=b.len() {
+                    if i == 0 || j == 0 {
+                        d[i][j] = i + j;
+                        continue;
+                    }
+                    d[i][j] = (d[i - 1][j] + 1)
+                        .min(d[i][j - 1] + 1)
+                        .min(d[i - 1][j - 1] + usize::from(a[i - 1] != b[j - 1]));
+                    if i >= 2 && j >= 2 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                        d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+                    }
+                }
+            }
+            d[a.len()][..=b.len()].iter().any(|&cost| cost <= 2)
+        }
+        // Exhaustive binary strings through seven scalars. Include multibyte
+        // letters, overlapping swaps, repeated letters and empty suffixes.
+        let words: Vec<_> = (1u16..256)
+            .map(|n| {
+                let word = format!("{n:b}")[1..].replace('1', "א");
+                (word.chars().collect::<Vec<_>>(), word)
+            })
+            .collect();
+        for (typed, prefix) in &words {
+            for (candidate, word) in &words {
+                assert_eq!(
+                    within_two_prefix_edits(typed, word),
+                    reference(typed, candidate),
+                    "{prefix:?} / {word:?}"
+                );
+            }
         }
     }
 
@@ -3658,7 +3868,7 @@ mod real_data {
             let english = prefix.is_ascii();
             let reference = super::edited_prefixes(prefix, english);
             let mut streamed = HashSet::new();
-            super::visit_edited_prefixes(prefix, english, |run| {
+            super::visit_edited_prefixes(prefix, english, usize::MAX, |run| {
                 streamed.insert(run.to_owned());
             });
             assert_eq!(streamed, reference);
@@ -3676,6 +3886,27 @@ mod real_data {
                         "{prefix} {word}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn opening_runs_and_anchor_preserve_every_single_edit() {
+        for prefix in ["internatio", "commnui", "aaaaaa", "מהתלמי", "אוניבסוט"] {
+            let english = prefix.is_ascii();
+            let anchor = super::edit_anchor(prefix, prefix.chars().count()).unwrap();
+            let mut runs = HashSet::new();
+            super::visit_edited_prefixes(prefix, english, 2, |run| {
+                runs.insert(run.to_owned());
+            });
+            for run in super::edited_prefixes(prefix, english) {
+                let word = format!("{run}xyz");
+                assert!(
+                    runs.iter().any(|p| word.starts_with(p))
+                        || (word.starts_with(anchor)
+                            && super::matches_edited_prefix(prefix, &word, english)),
+                    "{prefix} / {word}"
+                );
             }
         }
     }

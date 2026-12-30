@@ -437,7 +437,39 @@ fn continuation_report() {
         ("send me a", "link file message photo"),
         ("send me an updated", "link file message photo"),
     ];
+    // Further transport nouns and nearby alternatives. Keep these separate
+    // from the original evaluation sets and score clean forms independently.
+    let delivery = [
+        (
+            "send me the",
+            "document number picture invitation report attachment",
+        ),
+        (
+            "forwarded those",
+            "documents numbers pictures invitations reports attachments",
+        ),
+        ("please send an", "invitation attachment"),
+        ("sharing the", "document picture report"),
+        ("שלחתי לה", "מסמך מייל סרטון"),
+        ("שלחו לי", "מסמכים מיילים סרטונים"),
+        ("תשלח לי את", "המסמך המייל הסרטון המסמכים המיילים הסרטונים"),
+    ];
+    let nearby = [
+        (
+            "send me the",
+            "doctor member pitcher location resort appointment",
+        ),
+        (
+            "forwarded those",
+            "members statements results requests reminders",
+        ),
+        ("please send an", "invoice announcement"),
+        ("שלחתי לה", "מסר מחיר שיר סימן"),
+        ("תשלח לי את", "המסר המחיר השיר הסימן המילים"),
+    ];
     for (name, group) in [
+        ("delivery", delivery.as_slice()),
+        ("nearby", nearby.as_slice()),
         ("agreement", agreement.as_slice()),
         ("expected", phrases.as_slice()),
         ("other", alternatives.as_slice()),

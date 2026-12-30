@@ -6,6 +6,7 @@
 //! word-frequency and confusion files can contain sensitive text even though
 //! they never leave the machine.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -329,8 +330,8 @@ fn parse_freq_file(text: &str) -> HashMap<String, u64> {
         if let Some((word, count)) = line.split_once('\t') {
             if let Ok(count) = count.trim().parse::<u64>() {
                 if let Some(word) = frequency_word(word) {
-                    if map.len() < MAX_PERSONAL_ENTRIES || map.contains_key(&word) {
-                        let visits = map.entry(word).or_default();
+                    if map.len() < MAX_PERSONAL_ENTRIES || map.contains_key(word.as_ref()) {
+                        let visits = map.entry(word.into_owned()).or_default();
                         *visits = visits.saturating_add(count);
                     }
                 }
@@ -343,20 +344,23 @@ fn parse_freq_file(text: &str) -> HashMap<String, u64> {
 /// Reject common structured tokens in both saved stores. These checks
 /// reduce exposure, but ordinary-looking words can still be sensitive.
 fn learnable_token(word: &str) -> bool {
+    let body = word.trim_start_matches(['(', '[', '{', '\'', '"']);
     !word.is_empty()
         && word.len() <= crate::types::MAX_WORD_KEYS * 4
-        && !word.starts_with('#')
+        && !body.starts_with('#')
         && !word.contains(['@', '=', '\\', '/'])
-        && !word
+        && !body
             .get(..4)
             .is_some_and(|start| start.eq_ignore_ascii_case("www."))
-        && !word.chars().any(|c| c.is_whitespace() || c.is_control())
+        && !word
+            .chars()
+            .any(|c| c.is_whitespace() || crate::types::hidden_control(c))
         && word.chars().count() <= crate::types::MAX_WORD_KEYS
         && word.chars().any(char::is_alphabetic)
 }
 
 /// Count a word once across different surrounding sentence punctuation.
-fn frequency_word(text: &str) -> Option<String> {
+fn frequency_word(text: &str) -> Option<Cow<'_, str>> {
     let text = text.trim();
     let word = if text.starts_with(['(', '[', '{', '\'', '"']) {
         correction_body(text)
@@ -364,7 +368,13 @@ fn frequency_word(text: &str) -> Option<String> {
         text
     };
     let word = word.trim_end_matches(['.', ',', '!', '?', ':', ';']);
-    learnable_token(word).then(|| word.to_lowercase())
+    if !learnable_token(word) {
+        return None;
+    }
+    let folded = crate::complete::fold_for_lookup(word);
+    // Lowercasing can expand a single Unicode scalar into several.
+    (matches!(folded, Cow::Borrowed(_)) || folded.chars().count() <= crate::types::MAX_WORD_KEYS)
+        .then_some(folded)
 }
 
 /// Record that `word` was typed/accepted. Call for every finished word that
@@ -380,10 +390,10 @@ pub fn record_word(word: &str) {
     if let Ok(mut map) = personal_freq_map().lock() {
         // Keep the first 5,000 unique words; evict the least common
         // only if tail learning proves more useful than a hard memory bound.
-        if map.len() >= MAX_PERSONAL_ENTRIES && !map.contains_key(&word) {
+        if map.len() >= MAX_PERSONAL_ENTRIES && !map.contains_key(word.as_ref()) {
             return;
         }
-        increment(map.entry(word).or_insert(0));
+        increment(map.entry(word.into_owned()).or_insert(0));
         mark_dirty(&FREQ_DIRTY);
     }
 }
@@ -394,11 +404,11 @@ pub fn personal_count(word: &str) -> Option<u64> {
         return None;
     }
     let word = frequency_word(word)?;
-    personal_freq_map().lock().ok()?.get(&word).copied()
+    personal_freq_map().lock().ok()?.get(word.as_ref()).copied()
 }
 
 /// Repeatedly retained words can be completed even when absent from the dictionary.
-pub fn completion_words() -> Vec<String> {
+pub fn completion_words(relevant: impl Fn(&str) -> bool) -> Vec<String> {
     if !enabled() {
         return Vec::new();
     }
@@ -406,7 +416,7 @@ pub fn completion_words() -> Vec<String> {
         .lock()
         .map(|map| {
             map.iter()
-                .filter(|(_, count)| **count >= 2)
+                .filter(|(word, count)| **count >= 2 && relevant(word))
                 .map(|(word, _)| word.clone())
                 .collect()
         })
@@ -602,7 +612,11 @@ fn parse_confusions_at(text: &str, now: u64) -> Confusions {
                 };
                 let typed = typed.to_lowercase();
                 let corrected = corrected.to_lowercase();
-                if fields.next().is_none() && typed != corrected {
+                if fields.next().is_none()
+                    && typed != corrected
+                    && typed.chars().count() <= crate::types::MAX_WORD_KEYS
+                    && corrected.chars().count() <= crate::types::MAX_WORD_KEYS
+                {
                     let known = outer
                         .get(&typed)
                         .is_some_and(|corrections| corrections.contains_key(&corrected));
@@ -655,7 +669,7 @@ fn record_confusion_with_weight(typed: &str, corrected: &str, weight: u64) {
     }
     let typed = correction_word(typed);
     let corrected = correction_word(corrected);
-    if typed.is_empty() || corrected.is_empty() || typed == corrected {
+    if typed == corrected || !learnable_token(&typed) || !learnable_token(&corrected) {
         return;
     }
     if let Ok(mut store) = confusion_store().lock() {
@@ -987,10 +1001,15 @@ fn flush_profile() -> std::io::Result<()> {
 }
 
 /// Clear before snapshotting so changes arriving during a save remain dirty.
-/// Failed writes are retried next time.
+/// Retry transient write failures. Invalid data cannot heal on a timer:
+/// wait for a new change instead of waking the writer every 30 seconds.
 fn flush_if_dirty(dirty: &AtomicBool, flush: impl FnOnce() -> std::io::Result<()>) {
-    if dirty.swap(false, Ordering::Relaxed) && flush().is_err() {
-        mark_dirty(dirty);
+    if dirty.swap(false, Ordering::Relaxed) {
+        if let Err(error) = flush() {
+            if error.kind() != std::io::ErrorKind::InvalidData {
+                mark_dirty(dirty);
+            }
+        }
     }
 }
 
@@ -1016,26 +1035,41 @@ pub(crate) fn flush_pending() {
 /// Other Unix listeners receive stop requests outside the UI event loop.
 #[cfg(unix)]
 pub(crate) fn flush_on_stop() {
-    use signal_hook::consts::{SIGINT, SIGTERM};
     if !enabled() && !Config::global().rule_stats_enabled {
         return;
     }
-    let mut signals = match signal_hook::iterator::Signals::new([SIGTERM, SIGINT]) {
-        Ok(signals) => signals,
-        Err(error) => {
-            eprintln!("Cannot save pending data on a stop signal: {error}");
-            return;
-        }
-    };
-    std::thread::Builder::new()
-        .name("recast-shutdown".into())
-        .spawn(move || {
-            if signals.forever().next().is_some() {
-                flush_pending();
-                std::process::exit(0);
-            }
-        })
-        .expect("start ReCast shutdown worker");
+    let result = register_stop_signals(|receiver| {
+        std::thread::Builder::new()
+            .name("recast-shutdown".into())
+            .spawn(move || {
+                if let Ok(mut signals) = receiver.recv() {
+                    if signals.forever().next().is_some() {
+                        flush_pending();
+                        std::process::exit(0);
+                    }
+                }
+            })
+            .map(drop)
+    });
+    if let Err(error) = result {
+        eprintln!("Cannot save pending data on a stop signal: {error}");
+    }
+}
+
+// Install process-wide handlers only after a worker exists to consume them.
+// A failed launch must leave the OS stop behavior intact.
+#[cfg(unix)]
+fn register_stop_signals(
+    launch: impl FnOnce(
+        std::sync::mpsc::Receiver<signal_hook::iterator::Signals>,
+    ) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    launch(receive)?;
+    let signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT])?;
+    send.send(signals)
+        .map_err(|_| std::io::Error::other("shutdown worker exited"))
 }
 
 // Only the first change to each store needs to signal. The channel carries
@@ -1401,7 +1435,10 @@ fn write_private(path: &std::path::Path, content: &str) -> std::io::Result<()> {
         .iter()
         .any(|failed| failed == path)
     {
-        return Err(std::io::Error::other("Personal data failed to load"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Personal data failed to load",
+        ));
     }
     if let Some(dir) = path.parent() {
         create_private_dir(dir)?;
@@ -1431,6 +1468,29 @@ mod tests {
             "one"
         );
         assert_eq!(std::fs::read_dir(parent.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_launch_failure_does_not_intercept_stop_signals() {
+        use std::os::unix::process::ExitStatusExt;
+        const CHILD: &str = "RECAST_TEST_STOP_LAUNCH_FAILURE";
+        if std::env::var_os(CHILD).is_some() {
+            let error =
+                register_stop_signals(|_| Err(std::io::ErrorKind::WouldBlock.into())).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+            nix::sys::signal::raise(nix::sys::signal::Signal::SIGTERM).unwrap();
+            panic!("a failed launch must not consume SIGTERM");
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "personal::tests::shutdown_launch_failure_does_not_intercept_stop_signals",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(nix::libc::SIGTERM));
     }
 
     #[cfg(unix)]
@@ -1666,6 +1726,9 @@ mod tests {
         std::fs::write(&freq, b"word\t4\n\xff").unwrap();
         assert!(personal_freq_map().lock().unwrap().is_empty());
         assert!(flush_personal_freq().is_err());
+        FREQ_DIRTY.store(true, Ordering::Relaxed);
+        flush_if_dirty(&FREQ_DIRTY, flush_personal_freq);
+        assert!(!FREQ_DIRTY.load(Ordering::Relaxed));
         assert_eq!(std::fs::read(freq).unwrap(), b"word\t4\n\xff");
         flush_rule_stats().unwrap();
         std::fs::remove_dir_all(dir.parent().unwrap()).unwrap();
@@ -1786,6 +1849,11 @@ mod tests {
             dirty.load(Ordering::Relaxed),
             "new changes must survive a save"
         );
+        flush_if_dirty(&dirty, || {
+            dirty.store(true, Ordering::Relaxed);
+            Err(std::io::ErrorKind::InvalidData.into())
+        });
+        assert!(dirty.load(Ordering::Relaxed), "a concurrent change wins");
         flush_if_dirty(&dirty, || Ok(()));
         assert!(!dirty.load(Ordering::Relaxed));
     }
@@ -1796,6 +1864,31 @@ mod tests {
         assert!(boost_for_count(2) > boost_for_count(1));
         assert_eq!(boost_for_count(10), 2.0);
         assert_eq!(boost_for_count(10_000), 2.0);
+    }
+
+    #[test]
+    fn personal_learning_checks_wrappers_invisible_controls_and_expanding_case() {
+        for token in [
+            "(WWW.example.test)",
+            "[#private]",
+            "secret\u{2066}value",
+            "q\u{202e}ed",
+            "w\u{200b}ww.test",
+            "a\u{feff}b",
+            "word\u{00ad}",
+            &"İ".repeat(33),
+        ] {
+            assert!(frequency_word(token).is_none(), "{token:?}");
+            assert!(parse_freq_file(&format!("{token}\t3")).is_empty());
+            for pair in [format!("{token}\tword\t3"), format!("word\t{token}\t3")] {
+                assert!(parse_confusions_file(&pair).is_empty(), "{token:?}");
+            }
+        }
+        for token in ["keyboard", "שלום", "node.js", "array[0]"] {
+            assert!(matches!(frequency_word(token), Some(Cow::Borrowed(_))));
+        }
+        assert_eq!(frequency_word("שָׁלוֹם").as_deref(), Some("שָׁלוֹם"));
+        assert_eq!(frequency_word("(API_URL)").as_deref(), Some("api_url"));
     }
 
     #[test]

@@ -163,6 +163,15 @@ pub(crate) struct Abstain {
 /// fallback is on, two words run together.
 pub const MAX_WORD_KEYS: usize = 64;
 
+/// Invisible separators and direction overrides can disguise a token or
+/// reorder neighboring text in a native overlay. Hebrew vowel marks are visible.
+pub(crate) fn hidden_control(c: char) -> bool {
+    c.is_control()
+        || matches!(c,
+        '\u{00ad}' | '\u{061c}' | '\u{200b}'..='\u{200f}' |
+        '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}')
+}
+
 /// The keys of the word being typed, with a hard ceiling.
 ///
 /// This used to be a bare `Vec` that only ever shrank when the user finished a

@@ -78,7 +78,6 @@ pub(crate) use lexicon::{apostrophe_form_rank, reviewed_repair};
 mod rules;
 
 use std::collections::HashSet;
-use std::sync::OnceLock;
 
 use rules::{rules_by_last_byte, LOOKBACK, RULES};
 #[cfg(test)]
@@ -1019,7 +1018,7 @@ impl Prepared {
                         let limit = budget.min(cost_limit_for_rank(rank, max_rank, word.len()));
                         let bytes = cand.as_bytes();
                         if bytes.len().abs_diff(word.len()) as u32 * COST_DOUBLE <= limit
-                            && letters.lower_bound(bytes, limit) <= limit
+                            && letters.edit_bound(bytes, limit) <= limit
                         {
                             if let Some(cost) = dp.distance(word.as_bytes(), bytes, limit) {
                                 candidates.push((cand, rank, cost));
@@ -1273,7 +1272,13 @@ impl<'a> Search<'a> {
         if len_gap > budget {
             return;
         }
-        let lower_bound = len_gap.max(self.typed_letters.lower_bound(cb, budget));
+        // Automatic scans already restrict openings. Only the unrestricted
+        // manual scan benefits from checking the first letter per candidate.
+        let lower_bound = len_gap.max(if self.manual {
+            self.typed_letters.lower_bound(cb, budget)
+        } else {
+            self.typed_letters.edit_bound(cb, budget)
+        });
         if lower_bound > budget {
             return;
         }
@@ -1453,7 +1458,12 @@ impl<'a> Search<'a> {
                 .any(|r| bytes.starts_with(r));
             let penalty = if rotation { 0 } else { COST_INITIAL };
             let limit = budget.min(cost_limit_for_rank(rank, self.max_rank, self.typed.len()));
-            if self.typed_letters.bound(bytes) + penalty <= limit
+            // Here we know the full opening, including rotation order.
+            if self
+                .typed_letters
+                .edit_bound(bytes, limit.saturating_sub(penalty))
+                + penalty
+                <= limit
                 && self
                     .dp
                     .align(self.typed, &bytes[..2], budget, true)
@@ -1678,6 +1688,8 @@ struct Subsequence {
     ordinary: u32,
     full_cost: u32,
     discounted_by: [u32; 26],
+    // First letters reachable without paying the initial position penalty.
+    openings: u32,
     // Intended letters that can be matched or produced by a block rule.
     covered: u32,
     neighbors: u32,
@@ -1698,6 +1710,7 @@ impl Subsequence {
             ordinary: 0,
             full_cost: 0,
             discounted_by: [0; 26],
+            openings: 0,
             covered: 0,
             neighbors: 0,
         }
@@ -1705,11 +1718,15 @@ impl Subsequence {
 
     fn new(word: &str) -> Self {
         let mut bound = Self::from_letters(word);
-        let table = adjacency_table();
         for (i, c) in word.bytes().enumerate() {
             let bit = 1 << (c - b'a');
+            // A match, swap or rotation can start with any of the first
+            // three typed letters. Allow them regardless of the rest.
+            if i < 3 {
+                bound.openings |= bit;
+            }
             bound.covered |= bit;
-            let (row, diag) = table[(c - b'a') as usize];
+            let (row, diag) = ADJACENCY[(c - b'a') as usize];
             bound.neighbors |= row | diag;
             let cost = extra_cost(word.as_bytes(), i + 1);
             if cost > COST_DOUBLE {
@@ -1729,6 +1746,9 @@ impl Subsequence {
             // Even the first output letter anywhere in the candidate
             // grants the entire block an exemption from the surcharge.
             let first = (rule.to.as_bytes()[0] - b'a') as usize;
+            if word.starts_with(rule.from) {
+                bound.openings |= 1 << first;
+            }
             for c in rule.from.bytes() {
                 bound.discounted_by[first] |= 1 << (c - b'a');
             }
@@ -1760,11 +1780,27 @@ impl Subsequence {
     // Each ordinary edit, adjacent swap or three-letter rotation leaves
     // at most one unmatched letter on each side. Concatenating the matches
     // of any alignment gives a subsequence no longer than the LCS.
+    #[cfg(test)]
     fn bound(&self, candidate: &[u8]) -> u32 {
         self.lower_bound(candidate, u32::MAX)
     }
 
     fn lower_bound(&self, candidate: &[u8], budget: u32) -> u32 {
+        // Every other opening needs an ordinary insertion, deletion or
+        // substitution at position zero. The subsequence prices letters
+        // only, so this surcharge is independent of its edit bound.
+        let initial = if candidate
+            .first()
+            .is_some_and(|&c| c.is_ascii_lowercase() && self.openings & (1 << (c - b'a')) == 0)
+        {
+            COST_INITIAL
+        } else {
+            0
+        };
+        initial + self.edit_bound(candidate, budget.saturating_sub(initial))
+    }
+
+    fn edit_bound(&self, candidate: &[u8], budget: u32) -> u32 {
         let common = self.common(candidate);
         let removed = (self.len - common) * COST_DOUBLE;
         let added = (candidate.len() as u32 - common) * COST_DOUBLE;
@@ -1782,14 +1818,13 @@ impl Subsequence {
         let mut adjacent = 0;
         let mut seen = 0;
         let mut repeated = 0;
-        let table = adjacency_table();
         for &c in candidate.iter().filter(|c| c.is_ascii_lowercase()) {
             let index = (c - b'a') as usize;
             let bit = 1 << index;
             repeated |= seen & bit;
             seen |= bit;
             missing &= !(bit | self.discounted_by[index]);
-            let (row, diag) = table[index];
+            let (row, diag) = ADJACENCY[index];
             adjacent |= row | diag;
         }
         let distant = self.full_cost & missing & !adjacent;
@@ -1810,62 +1845,59 @@ impl Subsequence {
     }
 }
 
-fn is_vowel(c: u8) -> bool {
+const fn is_vowel(c: u8) -> bool {
     matches!(c, b'a' | b'e' | b'i' | b'o' | b'u' | b'y')
 }
 
 /// Position of `c` on a QWERTY keyboard as `(row, 2×column)`. The doubled
 /// column lets the half-key stagger between rows be expressed in integers.
-fn qwerty_pos(c: u8) -> Option<(i32, i32)> {
+const fn qwerty_pos(c: u8) -> Option<(i32, i32)> {
     const ROWS: [&[u8]; 3] = [b"qwertyuiop", b"asdfghjkl;'", b"zxcvbnm,./"];
-    for (row, keys) in ROWS.iter().enumerate() {
-        if let Some(col) = keys.iter().position(|&k| k == c) {
-            // Each row sits half a key to the right of the one above it.
-            return Some((row as i32, col as i32 * 2 + row as i32));
+    let mut row = 0;
+    while row < ROWS.len() {
+        let mut col = 0;
+        while col < ROWS[row].len() {
+            if ROWS[row][col] == c {
+                return Some((row as i32, col as i32 * 2 + row as i32));
+            }
+            col += 1;
         }
+        row += 1;
     }
     None
 }
 
-/// Neighbours of each letter as bitmasks over `a..=z`, built once from
-/// [`qwerty_pos`]: `.0` is the key beside it in the same row, `.1` the keys on
-/// the row above or below. Two masks rather than one because the two slips are
-/// not equally likely — see [`COST_ADJACENT_ROW`] and [`COST_ADJACENT_DIAG`].
-///
-/// The matrix asks about adjacency in every substitution cell, and walking the
-/// keyboard rows to answer costs more than the rest of the cell put together —
-/// this is the single hottest lookup in the scan.
-fn adjacency_table() -> &'static [(u32, u32); 26] {
-    static TABLE: OnceLock<[(u32, u32); 26]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [(0u32, 0u32); 26];
-        for a in 0..26u8 {
-            for b in 0..26u8 {
-                let (x, y) = (b'a' + a, b'a' + b);
-                if let (Some((r1, c1)), Some((r2, c2))) = (qwerty_pos(x), qwerty_pos(y)) {
-                    if (r1 - r2).abs() > 1 || (c1 - c2).abs() > 2 || (r1, c1) == (r2, c2) {
-                        continue;
-                    }
-                    let entry = &mut table[a as usize];
-                    if r1 == r2 {
-                        entry.0 |= 1 << b;
-                    } else {
-                        entry.1 |= 1 << b;
-                    }
+/// Fixed QWERTY geometry. Build both spelling tables at compile time so
+/// candidate scans never need to check for lazy initialization.
+static ADJACENCY: [(u32, u32); 26] = {
+    let mut masks = [(0, 0); 26];
+    let mut a = 0;
+    while a < 26 {
+        let (row, col) = qwerty_pos(b'a' + a).unwrap();
+        let mut b = 0;
+        while b < 26 {
+            let (other_row, other_col) = qwerty_pos(b'a' + b).unwrap();
+            if a != b && col.abs_diff(other_col) <= 2 {
+                match row.abs_diff(other_row) {
+                    0 => masks[a as usize].0 |= 1 << b,
+                    1 => masks[a as usize].1 |= 1 << b,
+                    _ => {}
                 }
             }
+            b += 1;
         }
-        table
-    })
-}
+        a += 1;
+    }
+    masks
+};
 
 /// What typing `b` instead of `a` would cost as a finger slip, or `None` if the
 /// two keys are nowhere near each other and one cannot explain the other.
-fn adjacent_cost(a: u8, b: u8) -> Option<u32> {
+const fn adjacent_cost(a: u8, b: u8) -> Option<u32> {
     if !a.is_ascii_lowercase() || !b.is_ascii_lowercase() {
         return None;
     }
-    let (row, diag) = adjacency_table()[(a - b'a') as usize];
+    let (row, diag) = ADJACENCY[(a - b'a') as usize];
     let bit = 1 << (b - b'a');
     if row & bit != 0 {
         Some(COST_ADJACENT_ROW)
@@ -1882,40 +1914,34 @@ fn adjacent(a: u8, b: u8) -> bool {
     adjacent_cost(a, b).is_some()
 }
 
-/// Every substitution cost, precomputed for all 676 letter pairs.
-///
-/// The substitution cell is the hottest arithmetic in the program — every cell
-/// of every matrix of every candidate in the scan asks for one — and answering
-/// it by testing masks and vowels costs more than the table lookup that
-/// replaces it. Fits in `u8` because [`COST_EDIT`] is the most anything costs.
-fn sub_table() -> &'static [[u8; 26]; 26] {
-    static TABLE: OnceLock<[[u8; 26]; 26]> = OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [[0u8; 26]; 26];
-        for a in 0..26u8 {
-            for b in 0..26u8 {
-                let (x, y) = (b'a' + a, b'a' + b);
-                table[a as usize][b as usize] = if x == y {
-                    0
-                } else if let Some(slip) = adjacent_cost(x, y) {
-                    slip as u8
-                } else if is_vowel(x) && is_vowel(y) {
-                    COST_VOWEL as u8
-                } else {
-                    COST_EDIT as u8
-                };
-            }
-        }
-        table
-    })
-}
+/// One byte per pair. Every cell of the alignment matrix uses this lookup.
+static SUBSTITUTIONS: [[u8; 26]; 26] = {
+    const { assert!(COST_EDIT <= u8::MAX as u32) }
+    let mut table = [[0; 26]; 26];
+    let mut i = 0;
+    while i < 26 * 26 {
+        let (a, b) = (i / 26, i % 26);
+        let (x, y) = (b'a' + a as u8, b'a' + b as u8);
+        table[a][b] = if x == y {
+            0
+        } else if let Some(slip) = adjacent_cost(x, y) {
+            slip as u8
+        } else if is_vowel(x) && is_vowel(y) {
+            COST_VOWEL as u8
+        } else {
+            COST_EDIT as u8
+        };
+        i += 1;
+    }
+    table
+};
 
 /// Cost of typing `y` where `x` was meant.
 fn sub_cost(x: u8, y: u8) -> u32 {
     if !x.is_ascii_lowercase() || !y.is_ascii_lowercase() {
         return if x == y { 0 } else { COST_EDIT };
     }
-    sub_table()[(x - b'a') as usize][(y - b'a') as usize] as u32
+    SUBSTITUTIONS[(x - b'a') as usize][(y - b'a') as usize] as u32
 }
 
 /// Cost of the intended word having a letter at `w[i - 1]` that never got
@@ -3642,6 +3668,62 @@ mod tests {
     }
 
     #[test]
+    fn initial_penalty_respects_swaps_rotations_and_block_edits() {
+        for (word, candidate, extra) in [
+            ("hte", "the", 0),
+            ("bca", "abc", 0),
+            ("abc", "bca", 0),
+            ("fone", "phone", 0),
+            ("phone", "fone", 0),
+            ("word", "zord", COST_INITIAL),
+        ] {
+            let letters = Subsequence::new(word);
+            let target = candidate.as_bytes();
+            assert_eq!(
+                letters.bound(target),
+                letters.edit_bound(target, u32::MAX) + extra
+            );
+            assert!(
+                letters.bound(target)
+                    <= Dp::default()
+                        .distance(word.as_bytes(), target, u32::MAX)
+                        .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn initial_pruning_preserves_manual_frequency_offers_and_scores() {
+        let dict = crate::dictionary::en_dict();
+        let freq = crate::dictionary::en_freq();
+        for word in [
+            "hte",
+            "form",
+            "recieve",
+            "fone",
+            "knwo",
+            "xomputer",
+            "neurodivergnet",
+        ] {
+            let scan = |prune: bool| {
+                let budget = if word.len() < DIST2_MIN_LEN { 2 } else { 3 } * COST_EDIT;
+                let mut search = Search::new(word, budget, u32::MAX);
+                if !prune {
+                    // Treat every opening as exempt, as in the original scan.
+                    search.typed_letters.openings = u32::MAX;
+                }
+                search.manual = true;
+                search.offers = Some(Vec::new());
+                freq.for_each_with_prefix("", |candidate, rank| {
+                    search.consider(candidate, rank, dict)
+                });
+                search.offers.unwrap()
+            };
+            assert_eq!(scan(true), scan(false), "{word}");
+        }
+    }
+
+    #[test]
     fn generated_bound_smoke() {
         compare_bounds(2048, 8..17);
         compare_bounds(2048, 1..8);
@@ -3712,6 +3794,43 @@ mod tests {
                     && COST_DOUBLE <= COST_VOWEL
                     && COST_DOUBLE <= COST_EDIT
             )
+        }
+    }
+
+    #[test]
+    fn keyboard_tables_match_reference_geometry() {
+        let rows: &[&[u8]] = &[b"qwertyuiop", b"asdfghjkl;'", b"zxcvbnm,./"];
+        let position = |letter| {
+            rows.iter().enumerate().find_map(|(r, keys)| {
+                keys.iter()
+                    .position(|&key| key == letter)
+                    .map(|c| (r as i32, (2 * c + r) as i32))
+            })
+        };
+        for key in 0..=127 {
+            assert_eq!(qwerty_pos(key), position(key));
+        }
+        for a in b'a'..=b'z' {
+            let (row, col) = position(a).unwrap();
+            for b in b'a'..=b'z' {
+                let (r, c) = position(b).unwrap();
+                let slip = if a == b || (row - r).abs() > 1 || (col - c).abs() > 2 {
+                    None
+                } else if row == r {
+                    Some(COST_ADJACENT_ROW)
+                } else {
+                    Some(COST_ADJACENT_DIAG)
+                };
+                let cost = if a == b {
+                    0
+                } else if is_vowel(a) && is_vowel(b) {
+                    COST_VOWEL
+                } else {
+                    COST_EDIT
+                };
+                assert_eq!(adjacent_cost(a, b), slip);
+                assert_eq!(sub_cost(a, b), slip.unwrap_or(cost));
+            }
         }
     }
 

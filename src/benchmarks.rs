@@ -424,3 +424,95 @@ fn benchmark_prepared_spelling() {
         }
     }
 }
+
+#[test]
+#[ignore = "release benchmark with a synthetic opt-in profile"]
+fn benchmark_saved_completion() {
+    // Isolate the live configuration and bounded profile from other tests.
+    const CHILD: &str = "RECAST_SAVED_COMPLETION_BENCH";
+    if std::env::var_os(CHILD).is_none() {
+        assert!(std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "benchmarks::benchmark_saved_completion",
+                "--ignored",
+                "--nocapture"
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap()
+            .success());
+        return;
+    }
+    crate::config::Config::update_live(|cfg| {
+        cfg.personal_enabled = true;
+        cfg.complete_enabled = true;
+    });
+    for i in 0..5000 {
+        let word = format!(
+            "{}{}item{i}",
+            (b'a' + (i % 26) as u8) as char,
+            (b'a' + (i / 26 % 26) as u8) as char
+        );
+        crate::personal::record_word(&word);
+        crate::personal::record_word(&word);
+    }
+    for (prefix, dict, freq) in [
+        ("comp", en_dict(), en_freq()),
+        ("למחש", he_dict(), he_freq()),
+        ("aaitem6", en_dict(), en_freq()),
+    ] {
+        let request = || crate::complete::completions(prefix, dict, freq);
+        let expected = request();
+        eprintln!("{prefix} {expected:?}");
+        let started = Instant::now();
+        for _ in 0..250 {
+            assert_eq!(black_box(request()), expected);
+        }
+        report(&format!("saved completion {prefix}"), 250, started);
+    }
+}
+
+#[test]
+#[ignore = "release benchmark for long edited prefixes and shared phrase history"]
+fn benchmark_long_prefix_and_context() {
+    for (prefix, dict, freq) in [
+        ("commnui", en_dict(), en_freq()),
+        ("internatio", en_dict(), en_freq()),
+        ("מהתלמי", he_dict(), he_freq()),
+    ] {
+        let request = || {
+            crate::complete::completions_with(
+                prefix,
+                dict,
+                freq,
+                3,
+                crate::config::DEFAULT_COMPLETE_MAX_RANK,
+            )
+        };
+        let expected = request();
+        eprintln!("{prefix} {expected:?}");
+        let started = Instant::now();
+        for _ in 0..500 {
+            assert_eq!(black_box(request()), expected);
+        }
+        report(&format!("edited prefix {prefix}"), 500, started);
+    }
+    let mut context = crate::complete::PhraseContext::default();
+    for word in "when you are ready please send me the".split_whitespace() {
+        context.observe(word, false);
+    }
+    for (action, clear) in [("clear", true), ("advance", false)] {
+        let started = Instant::now();
+        for _ in 0..10_000 {
+            let mut next = context.clone();
+            if clear {
+                next.clear();
+            } else {
+                next.observe("report", false);
+            }
+            black_box(next);
+        }
+        report(&format!("shared context {action}"), 10_000, started);
+    }
+}
