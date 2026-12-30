@@ -35,6 +35,11 @@ it does not verify native drawing, privacy grants, focus, or display scaling.
    result updates without another click. Switch sections and back. The selected
    example and keyboard should persist. Cycle examples rapidly and verify that
    only the last result remains visible.
+   Enable spelling and **Fix merged words**. Preview `howareyou` on Conservative
+   and check that the result explains the edit limit. Change to Balanced and
+   verify `how are you`. Try `תודהרבה` and `akuoguko`, then turn off **Fix merged
+   words**. Check that the selected example stays unchanged and the preview
+   explains why. Restore the original settings.
    Preview must not type, switch the OS layout, learn, or increment correction counts.
    Change sensitivity and preview again. Verify selection and results remain stable
    across tray refreshes. Check original/replacement alignment separately with

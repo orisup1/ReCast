@@ -71,11 +71,8 @@ impl Dict {
     pub fn contains(self, word: &str) -> bool {
         let word = super::quotes::canonical(word);
         let word = word.as_ref();
-        if !self.filter.is_empty() {
-            let (block, mask) = super::filter::probe(word, self.filter.len());
-            if u64::from_le_bytes(self.filter[block]) & mask != mask {
-                return false;
-            }
+        if !may_contain(self.filter, word) {
+            return false;
         }
         let range = self.index.range(word, self.blob.len());
         lookup(&self.blob.as_bytes()[range], word.as_bytes()).is_some()
@@ -222,6 +219,28 @@ impl Freq {
             index: PrefixIndex::NONE,
         }
     }
+}
+
+fn may_contain(filter: &[[u8; 8]], word: &str) -> bool {
+    if filter.is_empty() {
+        return true;
+    }
+    let (block, mask) = super::filter::probe(word, filter.len());
+    u64::from_le_bytes(filter[block]) & mask == mask
+}
+
+/// The filter rejects most misses without touching the phrase table.
+/// The exact tab boundary distinguishes a full key from a shared prefix.
+pub(super) fn spacing_row(word: &str) -> Option<(&'static str, &'static str)> {
+    let data = recast_data::SPACING;
+    let filter = recast_data::SPACING_FILTER.as_chunks::<8>().0;
+    if word.len() < 4 || !may_contain(filter, word) {
+        return None;
+    }
+    let start = lower_bound(data.as_bytes(), word.as_bytes());
+    let row = data[start..].lines().next()?;
+    let (key, fields) = row.split_once('\t')?;
+    (key == word).then(|| fields.split_once('\t'))?
 }
 
 fn lookup<'a>(blob: &'a [u8], needle: &[u8]) -> Option<&'a [u8]> {

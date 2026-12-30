@@ -457,7 +457,7 @@ spelling if you undo at least five automatic spelling corrections and those undo
 account for at least a third of this session’s spelling corrections. Layout-only
 changes, abbreviation expansions, and completion choices don’t count.
 The Linux control window offers language preference and live controls for
-spelling, completion, and all four spelling sensitivity levels. The enabled
+spelling, completion, merged words, and all four spelling sensitivity levels. The enabled
 state survives restarts.
 
 Settings uses visible General, Shortcuts, Applications, and Word rules navigation.
@@ -482,6 +482,7 @@ recast -w              # Control window (Linux only)
 recast --stop          # Linux/macOS; on Windows, quit from the tray
 recast --status        # Running state and configuration diagnostics
 recast --explain "recieve" --layout en  # Preview a correction without typing
+recast --explain "akuoguko" --layout en # Preview a layout change and a missing space
 recast --explain=--quiet --layout en    # Preview text beginning with two hyphens
 recast --explain "יקךךם" --layout he    # Preview visible Hebrew-layout text
 recast --explain "baye" --layout en --context "data" # Preview with preceding text
@@ -593,7 +594,7 @@ to single-tap undo in Settings.
 | Windows | `%APPDATA%\recast\` |
 
 Live UI settings save to `config.toml` and apply immediately. Changing spelling,
-completion, smart selection rescue, or language preference cancels
+merged words, completion, smart selection rescue, or language preference cancels
 pending corrections and previews.
 Manual edits to that file require a restart. If a pending edit conflicts with a change in the UI,
 ReCast keeps the file intact and asks you to restart. Environment variables
@@ -610,19 +611,39 @@ prefer = "balanced" # balanced (default), english, or hebrew
 spell_dist = 1      # Single-edit spelling fixes (default ceiling: 3)
 complete = true    # Completion and abbreviations (default: true)
 smart_selection = true # Rescue only likely wrong-layout words in selections (default: false)
-split = true       # Merged-token last-word correction (default: true)
+split = true       # Restore spaces and check merged-word endings (default: true)
 personal = false   # Persistent personalization (default: false)
 ```
 
-ReCast restores missing spaces in a small list of common English phrases, such
-as `alot`, `eachother`, and `couldnot`. Spelling and `split` must both be enabled.
+**Fix merged words** is on by default in **Settings > General**. With automatic
+spelling enabled, ReCast restores up to three missing spaces in common English
+and Hebrew phrases. Try these examples in the live preview.
 
-When two words run together, ReCast can also recognize a common prefix of at least
-three letters and replace the entire merged token with its corrected final word.
+| Typed text | Result | Minimum sensitivity |
+| --- | --- | --- |
+| `goodmorning` | `good morning` | Conservative |
+| `תודהרבה` | `תודה רבה` | Conservative |
+| `howareyou` | `how are you` | Balanced |
+| `forthefirsttime` | `for the first time` | Flexible |
+| `akuoguko` on the English keyboard | `שלום עולם` | Conservative |
+
+Each inserted space counts as one spelling edit. Every letter must match a
+phrase in ReCast’s bundled data. Changing keyboards as part of the same edit
+requires a reviewed phrase. Capitalization and punctuation carry over, so
+`Goodmorning!` becomes `Good morning!`. Undo restores the original text and
+keyboard layout.
+
+Recognized words and ambiguous forms can stay joined. Tap **Left Shift** to
+review alternatives such as `this is` for `thisis` or `שבת שלום` for `שבתשלום`.
+You can still request spacing suggestions in the current language with automatic
+spelling or **Fix merged words** off.
+
+When no phrase matches, ReCast can also recognize a common prefix of at least
+three letters and **replace the entire merged token with its corrected final word**.
 For example, `hellorecieve` becomes `receive`, and `helloakuo` becomes `שלום`.
 Trailing punctuation and the final word's capitalization are preserved. Undo
-restores the entire original token. Recognized whole tokens take priority. Set
-`split = false` or `RECAST_SPLIT=0` to disable this fallback.
+restores the entire original token. Turn off **Fix merged words**, set
+`split = false`, or use `RECAST_SPLIT=0` to disable both automatic behaviors.
 For capitalized tokens, ReCast avoids discarding the prefix if the remaining
 text would need both a layout switch and a spelling change. It can still
 switch an exact match. Some plausible names also block automatic spelling

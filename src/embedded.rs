@@ -16,4 +16,6 @@ pub static HE_FREQ_RANKS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/he_f
 pub static HE_FREQ_PREFIX: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/he_freq.prefix"));
 pub static INTENT: &str = include_str!(concat!(env!("OUT_DIR"), "/intent.blob"));
 pub static OFFER_PHRASES: &str = include_str!(concat!(env!("OUT_DIR"), "/offer_phrases.blob"));
+pub static SPACING: &str = include_str!(concat!(env!("OUT_DIR"), "/spacing.blob"));
+pub static SPACING_FILTER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spacing.filter"));
 pub static EN_TECH: &str = include_str!(concat!(env!("OUT_DIR"), "/en_tech.blob"));

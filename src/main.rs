@@ -88,7 +88,7 @@ Settings:
   ReCast is started the way it is meant to be.
 
   RECAST_DEBUG=1      Trace automatic decisions and delivery without word text
-  RECAST_SPLIT=0      Disable merged-token last-word correction
+  RECAST_SPLIT=0      Disable automatic merged-word corrections
   RECAST_SMART_SELECTION=1  Rescue only likely wrong-layout words in selections
   RECAST_SHORT=0      Restrict short (≤3 char) switches to very common words
   RECAST_FREQ=0       Disable the homograph frequency tie-break

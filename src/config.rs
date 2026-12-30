@@ -25,7 +25,7 @@ pub struct Config {
     /// with an established run in the target language.
     /// Turning this off restricts them to very common words (rank ≤500).
     pub short_enabled: bool,
-    /// Enable missing‑space split fallback.
+    /// Restore missing spaces in phrases and check the last word of a merged token.
     pub split_enabled: bool,
     /// Enable the homograph frequency tie-break: when a key sequence reads as a
     /// real word in *both* layouts, switch to the reading that is decisively more
@@ -87,6 +87,10 @@ impl Default for Config {
         }
     }
 }
+
+pub const MERGED_WORDS_HINT: &str = "Restore spaces in common phrases when spelling is on. Other merged words may be replaced by their corrected ending alone.";
+
+pub const MERGED_WORDS_LABEL: &str = "Fix merged words";
 
 /// Shipped spelling defaults balance broader recall with word-length and cost gates.
 pub const DEFAULT_SPELL_MIN_LEN: usize = 4;
@@ -152,7 +156,7 @@ impl Config {
     /// Load configuration from environment variables.
     /// RECAST_SHORT – set to `0` to restrict short (≤3 char) switches to very
     ///                common words (default: enabled).
-    /// RECAST_SPLIT – set to `0` to disable merged-token last-word correction
+    /// RECAST_SPLIT – set to `0` to disable automatic merged-word corrections
     ///                (default: enabled).
     /// RECAST_FREQ  – set to `0` to disable the homograph frequency tie-break
     ///                (default: enabled).

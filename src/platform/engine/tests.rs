@@ -3431,6 +3431,94 @@ fn merged_tokens_reinsert_only_the_final_word_and_undo_restores_both() {
 }
 
 #[test]
+fn missing_spaces_are_one_verified_edit_and_undo_restores_every_key() {
+    const CHILD: &str = "RECAST_SPACING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::engine::tests::missing_spaces_are_one_verified_edit_and_undo_restores_every_key", "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    ALLOW_LAYOUT_SWITCH.store(true, Ordering::SeqCst);
+    for (source, keys, result, target) in [
+        (0, "howareyou", "how are you", 0),
+        (0, "forthefirsttime", "for the first time", 0),
+        (1, "akuoguko", "שלום עולם", 1),
+        (0, "akuoguko,", "שלום עולם,", 1),
+        (0, ",usvrcv", "תודה רבה", 1),
+        (1, "goodmorning", "good morning", 0),
+    ] {
+        SIMULATED_LAYOUT.store(source, Ordering::SeqCst);
+        let s = Session::new();
+        s.type_text(keys);
+        let original = s.text();
+        s.type_text(" ");
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), format!("{result} "), "{keys}");
+        assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), target);
+        let history = s.engine.control.history();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].from, original);
+        assert_eq!(history[0].to, result);
+        assert!(history[0].details.contains("missing space"));
+        if keys == "howareyou" {
+            let feedback = FEEDBACK.lock().unwrap().take().unwrap();
+            let spans = feedback
+                .ranges
+                .iter()
+                .map(|span| (span.start, span.text.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(spans, [(3, " "), (7, " ")]);
+        }
+        s.type_text("  ");
+        s.undo();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), format!("{original}   "));
+        assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), source);
+        assert!(s.engine.control.history()[0].undone);
+        s.type_text(&format!("{keys} "));
+        assert_eq!(s.text(), format!("{original}   {original} "));
+        assert!(!s.engine.lock().is_replacing);
+        s.engine.control.history()[0].resume_word();
+    }
+    SIMULATED_LAYOUT.store(0, Ordering::SeqCst);
+    for (typed, last) in [
+        ("goodmorning", Some("morning")),
+        ("howareyou", Some("you")),
+        ("goodmorning,", None),
+    ] {
+        let s = Session::new();
+        s.type_text(&format!("{typed} "));
+        s.pending();
+        s.finish();
+        s.type_text("n");
+        assert_eq!(s.engine.lock().phrase.previous_word(), last);
+    }
+    let s = Session::new();
+    *lock_forgiving(&s.engine.control.layout_only_apps) = vec!["editor".into()];
+    s.type_text("goodmorning cueryuc akuoguko ");
+    assert_eq!(s.text(), "goodmorning cueryuc akuoguko ");
+    assert!(!s.engine.lock().is_replacing);
+
+    REFUSE_LAYOUT_SWITCH.store(true, Ordering::SeqCst);
+    let s = Session::new();
+    s.type_text("akuoguko ");
+    assert_eq!(s.text(), "akuoguko ");
+    assert!(s.ready.try_recv().is_err());
+    assert!(s.engine.control.history().is_empty());
+}
+
+#[test]
 fn automatic_corrections_preserve_host_edits_and_neighboring_words() {
     const CHILD: &str = "RECAST_HOST_EDIT_TEST";
     if std::env::var_os(CHILD).is_none() {
@@ -3451,6 +3539,8 @@ fn automatic_corrections_preserve_host_edits_and_neighboring_words() {
     for (layout, typed, host_word) in [
         (0, "keyboad", "keyboard"),
         (0, "recieve", "receive"),
+        (0, "goodmorning", "good morning"),
+        (0, "akuoguko", "שלום עולם"),
         (0, "akuo", "שלום"),
         (1, "hello", "hello"),
     ] {
@@ -3776,6 +3866,8 @@ fn spelling_tap_rescues_a_wrong_layout_typo_before_speculative_local_alternative
     for (source, physical, target) in [
         (Language::English, "thbyrbhy", "אינטרנט"),
         (Language::Hebrew, "recieve", "receive"),
+        (Language::English, "akuoguko", "שלום עולם"),
+        (Language::Hebrew, "goodmorning", "good morning"),
     ] {
         for spaces in ["", "  "] {
             SIMULATED_LAYOUT.store(usize::from(source == Language::Hebrew), Ordering::SeqCst);
@@ -3811,6 +3903,31 @@ fn spelling_tap_rescues_a_wrong_layout_typo_before_speculative_local_alternative
             entry.resume_word();
             assert!(entry.paused_word().is_none());
         }
+    }
+    // Ambiguous joined words stay intact until an explicit spelling tap.
+    for (layout, physical, expected) in [
+        (0, "thisis", "this is"),
+        (1, "nvakunl", "מה שלומך"),
+        (1, "ac,akuo", "שבת שלום"),
+    ] {
+        SIMULATED_LAYOUT.store(layout, Ordering::SeqCst);
+        let s = Session::new();
+        s.type_text(&format!("{physical}  "));
+        let original = s.text();
+        assert!(!s.engine.lock().is_replacing, "{original}");
+        s.tap(Simulated::SHIFT_LEFT);
+        if preview {
+            assert_eq!(s.text(), original);
+            assert!(s.engine.commit_preview().is_some(), "{original}");
+        }
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), format!("{expected}  "));
+        s.undo();
+        s.pending();
+        s.finish();
+        assert_eq!(s.text(), original);
+        assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), layout);
     }
 }
 
@@ -5111,6 +5228,7 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
     for (layout, typo, corrected) in [
         (0, "recieve", "receive"),
         (0, "couldnot", "could not"),
+        (1, "תודהרבה", "תודה רבה"),
         (1, "תודדה", "תודה"),
     ] {
         SIMULATED_LAYOUT.store(layout, Ordering::SeqCst);
@@ -5173,6 +5291,7 @@ fn continued_typing_during_automatic_search_keeps_the_correction() {
                 let (offset, part) = match typo {
                     "recieve" => (3, "ei"),
                     "couldnot" => (5, " "),
+                    "תודהרבה" => (4, " "),
                     _ => (2, "ד"),
                 };
                 check_feedback(offset, part, false, None);

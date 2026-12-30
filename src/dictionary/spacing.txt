@@ -1,0 +1,76 @@
+# Reviewed spacing repairs. Each line is an exact phrase, never a pattern.
+# Keep these separate from ranking priors used by spelling and completion.
+
+# Common English run-ons
+a lot
+at least
+could not
+did not
+does not
+each other
+had not
+in fact
+in front
+in the
+kind of
+of course
+on the
+sort of
+would not
+
+# Conversation and correspondence
+all the best
+as soon as
+at the moment
+by the way
+good afternoon
+good luck
+good to see you
+have a good day
+have a nice day
+how are you
+in front of
+let me know
+nice to meet you
+no problem
+no worries
+please let me know
+right now
+see you later
+see you soon
+should not
+take care
+talk to you later
+thank you so much
+thank you very much
+thanks again
+thanks a lot
+what about
+what is
+will not
+you are welcome
+
+# Hebrew conversation
+אין בעיה
+אני אוהב אותך
+אני אוהבת אותך
+אני בדרך
+אני לא יודעת
+אפשר בבקשה
+בוקר טוב לכולם
+ברוכים הבאים
+חג שמח לכולם
+כל הזמן
+יום הולדת שמח
+מה העניינים
+מה נשמע
+מה קורה
+מה שלומך
+סוף שבוע נעים
+שיהיה לך יום טוב
+שלום לכולם
+שלום עולם
+תודה לך
+תודה לכם
+תודה רבה לך
+תודה רבה לכם

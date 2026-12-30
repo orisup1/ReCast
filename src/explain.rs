@@ -6,7 +6,18 @@ use crate::types::Language;
 
 const MAX_CONTEXT_WORDS: usize = 16;
 
-pub const EXAMPLES: &[&str] = &["recieve", "xocmputer", "akuo", "thbyrbhy", "תודדה"];
+pub const EXAMPLES: &[&str] = &[
+    "recieve",
+    "xocmputer",
+    "akuo",
+    "thbyrbhy",
+    "תודדה",
+    "goodmorning",
+    "תודהרבה",
+    "howareyou",
+    "forthefirsttime",
+    "akuoguko",
+];
 
 pub fn example_is_hebrew(index: usize) -> bool {
     EXAMPLES

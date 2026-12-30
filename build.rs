@@ -35,7 +35,8 @@ mod quotes;
 #[path = "src/dictionary/signature.rs"]
 mod signature;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::path::PathBuf;
 
 fn main() {
@@ -87,13 +88,7 @@ fn prepare_dictionaries() {
         write(&path, &blob);
         if src != "en_tech.txt" {
             // Eight bits per word. Only the two large dictionaries use this.
-            let mut blocks = vec![0u64; words.len().div_ceil(8)];
-            for word in &words {
-                let (index, mask) = filter::probe(word, blocks.len());
-                blocks[index] |= mask;
-            }
-            let bytes: Vec<_> = blocks.into_iter().flat_map(u64::to_le_bytes).collect();
-            std::fs::write(path.with_extension("filter"), bytes).expect("write dictionary filter");
+            write_filter(&path, words.iter().copied());
             let mut offset = 0;
             write_prefix_index(
                 &path,
@@ -174,6 +169,16 @@ fn prepare_dictionaries() {
     }
 }
 
+fn write_filter<'a>(path: &Path, words: impl ExactSizeIterator<Item = &'a str>) {
+    let mut blocks = vec![0u64; words.len().div_ceil(8)];
+    for word in words {
+        let (index, mask) = filter::probe(word, blocks.len());
+        blocks[index] |= mask;
+    }
+    let bytes: Vec<_> = blocks.into_iter().flat_map(u64::to_le_bytes).collect();
+    std::fs::write(path.with_extension("filter"), bytes).expect("write dictionary filter");
+}
+
 /// Prepare the measured context model and derive explicit-offer priors.
 fn prepare_intent() {
     println!("cargo:rerun-if-changed=src/intent_counts.tsv");
@@ -245,6 +250,7 @@ fn prepare_intent() {
     }
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     write(&out_dir.join("intent.blob"), &model);
+    prepare_spacing(&out_dir, &counts, &allowed);
 
     let mut phrases = Vec::new();
     for (&key, &(count, previous_count)) in &counts {
@@ -273,6 +279,95 @@ fn prepare_intent() {
     }
     phrases.sort_unstable();
     write(&out_dir.join("offer_phrases.blob"), &phrases.join("\n"));
+}
+
+/// Match the entire unspaced token with one lookup. Never try arbitrary
+/// partitions at typing time. Even a rare competing segmentation vetoes a
+/// measured phrase (e.g. "be at the" versus "beat the").
+fn prepare_spacing(out: &Path, counts: &HashMap<&str, (u32, u32)>, allowed: &HashSet<String>) {
+    println!("cargo:rerun-if-changed=src/phrases.tsv");
+    println!("cargo:rerun-if-changed=src/dictionary/spacing.txt");
+    let mut readings = HashMap::new();
+    for (&phrase, &(count, _)) in counts {
+        if phrase.contains(' ') {
+            readings
+                .entry(phrase.replace(' ', ""))
+                .and_modify(|entry| *entry = None)
+                .or_insert(Some((phrase, count)));
+        }
+    }
+
+    // Two spellings that differ by one insertion, deletion, substitution or
+    // adjacent swap share a signature. Some more distant pairs also collide.
+    // In either case leave the measured split to explicit suggestions.
+    let signatures: HashSet<_> = allowed
+        .iter()
+        .flat_map(|word| spelling_signatures(word))
+        .collect();
+    let mut entries = BTreeMap::new();
+    for (joined, reading) in readings {
+        let Some((phrase, count)) = reading else {
+            continue;
+        };
+        let length = joined.chars().count();
+        let words = phrase.split(' ').count();
+        if count < 5
+            || length < 6
+            || counts.contains_key(joined.as_str())
+            || !phrase
+                .split(' ')
+                .all(|part| allowed.contains(part) || (words >= 3 && part == "a"))
+        {
+            continue;
+        }
+        // Longer sequences require evidence for the entire phrase. Repeated
+        // pairs alone cannot establish a three- or four-word reading.
+        let automatic = count >= if words == 2 { 15 } else { 8 }
+            && !spelling_signatures(&joined).any(|key| signatures.contains(&key));
+        entries.insert(
+            joined,
+            (
+                phrase.to_owned(),
+                if automatic { "measured" } else { "manual" },
+            ),
+        );
+    }
+    for row in read("src/phrases.tsv")
+        .lines()
+        .filter(|s| !s.starts_with('#') && !s.is_empty())
+    {
+        let mut parts = row.split('\t');
+        let first = parts.next().expect("phrase start");
+        let last = parts.next().expect("phrase end");
+        entries.insert(
+            format!("{first}{last}"),
+            (format!("{first} {last}"), "curated"),
+        );
+    }
+    for phrase in read("src/dictionary/spacing.txt")
+        .lines()
+        .filter(|s| !s.starts_with('#') && !s.is_empty())
+    {
+        let joined = phrase.replace(' ', "");
+        if let Some((previous, _)) = entries.insert(joined, (phrase.to_owned(), "reviewed")) {
+            assert_eq!(previous, phrase, "conflicting spacing repairs");
+        }
+    }
+    let path = out.join("spacing.blob");
+    write_filter(&path, entries.keys().map(String::as_str));
+    let mut data = String::new();
+    for (word, (phrase, source)) in entries {
+        data.push_str(&format!("{word}\t{phrase}\t{source}\n"));
+    }
+    write(&path, &data);
+}
+
+fn spelling_signatures(word: &str) -> impl Iterator<Item = String> + '_ {
+    std::iter::once(word.to_owned()).chain(word.char_indices().map(|(offset, ch)| {
+        let mut key = word[..offset].to_owned();
+        key.push_str(&word[offset + ch.len_utf8()..]);
+        key
+    }))
 }
 
 /// The apostrophe/quote-free variant of `word`, or `None` when there is nothing

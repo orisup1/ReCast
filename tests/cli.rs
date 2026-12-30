@@ -1333,3 +1333,123 @@ fn rescue_reads_only_stdin_and_protects_saved_rules() {
         assert!(!String::from_utf8_lossy(&result.stderr).contains("secret"));
     }
 }
+
+#[test]
+fn spacing_previews_respect_limits_preferences_and_word_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let check = |word: &str, expected: &str, settings: &[(&str, &str)], reason: &str| {
+        let layout = if word.is_ascii() { "en" } else { "he" };
+        let output = fixture_command(env!("CARGO_BIN_EXE_recast"), dir.path())
+            .envs(settings.iter().copied())
+            .args(["--explain", word, "--layout", layout])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            text.contains(&format!("Replacement: {expected:?}")),
+            "{text}"
+        );
+        assert!(text.contains(reason), "{text}");
+        if word == expected {
+            assert!(!text.contains("Restored"), "{text}");
+        }
+    };
+    check(
+        "(Goodmorning!)",
+        "(Good morning!)",
+        &[],
+        "curated English phrase",
+    );
+    check("תודהרבה,", "תודה רבה,", &[], "curated Hebrew phrase");
+    check("מהשלומך", "מהשלומך", &[], "מה שלומך");
+    check("thisis", "thisis", &[], "this is");
+    check(
+        "forthefirsttime",
+        "for the first time",
+        &[],
+        "measured English phrase",
+    );
+    check("בסופושלדבר", "בסופו של דבר", &[], "measured Hebrew phrase");
+    check("akuoguko,", "שלום עולם,", &[], "alternate layout");
+    check("עםםגצםרמןמע!", "good morning!", &[], "alternate layout");
+    for word in ["goodmorning", "תודהרבה", "akuoguko"] {
+        for (key, value, reason) in [
+            ("RECAST_SPLIT", "0", "Fix merged words is off"),
+            ("RECAST_SPELL", "false", "Automatic spelling is off"),
+            ("RECAST_SPELL_DIST", "0", "Automatic spelling is off"),
+            (
+                "RECAST_SPELL_MIN",
+                "15",
+                "shorter than the spelling minimum",
+            ),
+            ("RECAST_SPELL_RANK", "1", "frequency check"),
+        ] {
+            check(word, word, &[(key, value)], reason);
+        }
+    }
+    check(
+        "howareyou",
+        "howareyou",
+        &[("RECAST_SPELL_DIST", "1")],
+        "edit limit",
+    );
+    check(
+        "howareyou",
+        "how are you",
+        &[("RECAST_SPELL_DIST", "2")],
+        "missing spaces",
+    );
+    check(
+        "forthefirsttime",
+        "forthefirsttime",
+        &[("RECAST_SPELL_DIST", "2")],
+        "edit limit",
+    );
+    check(
+        "akuoguko",
+        "שלום עולם",
+        &[("RECAST_PREFER", "english")],
+        "Every word passed the language preference checks",
+    );
+    check("נקדארקעשרגד", "best regards", &[], "alternate layout");
+    check(
+        "נקדארקעשרגד",
+        "נקדארקעשרגד",
+        &[("RECAST_PREFER", "hebrew")],
+        "Layout preserved by language preference",
+    );
+    #[cfg(unix)]
+    {
+        let config = if cfg!(target_os = "macos") {
+            dir.path().join("Library/Application Support/recast")
+        } else {
+            dir.path().join("recast")
+        };
+        std::fs::create_dir_all(config.join("personal")).unwrap();
+        std::fs::write(config.join("ignore.txt"), "GoodMorning\nשלוםעולם\n").unwrap();
+        std::fs::write(config.join("learned.txt"), "תודהרבה\t20\n").unwrap();
+        std::fs::write(config.join("abbrev.txt"), "bestregards = Thanks\n").unwrap();
+        std::fs::write(config.join("personal/freq.txt"), "howareyou\t3\n").unwrap();
+        for word in ["goodmorning", "תודהרבה", "akuoguko"] {
+            check(word, word, &[], "saved rule");
+        }
+        check("bestregards", "Thanks", &[], "Configured abbreviation");
+        check(
+            "bestregards",
+            "bestregards",
+            &[("RECAST_COMPLETE", "0")],
+            "saved rule",
+        );
+        check(
+            "howareyou",
+            "howareyou",
+            &[("RECAST_PERSONAL", "1")],
+            "personal word",
+        );
+    }
+}

@@ -96,6 +96,10 @@ impl<P: Platform> Engine<P> {
                     || st.cycle.as_ref().is_some_and(|cycle| cycle.preview)
                 {
                     st.interrupt_capture();
+                } else {
+                    // A direct choice is already in the document. Keep its undo,
+                    // but a new tap must search with the new settings.
+                    st.cycle = None;
                 }
             }
         });

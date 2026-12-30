@@ -501,7 +501,14 @@ impl<P: Platform> Engine<P> {
                         crate::personal::record_word(&pending.to);
                         if pending.phrase_boundary {
                             st.phrase.clear();
+                        } else if pending.record_pair {
+                            // A spacing repair commits up to four words at once.
+                            // Only the in-memory context sees the individual words.
+                            for word in pending.to.split(' ') {
+                                st.retain_phrase_word(word);
+                            }
                         } else {
+                            // Never break an arbitrary abbreviation into training words.
                             st.retain_phrase_word(&pending.to);
                         }
                     }

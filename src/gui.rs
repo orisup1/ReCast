@@ -346,13 +346,14 @@ impl eframe::App for App {
                 for (label, key, mut checked) in [
                     ("Correct English/Hebrew spelling", "spell", cfg.spell_enabled),
                     ("Word completion and abbreviations", "complete", cfg.complete_enabled),
-
+                    (crate::config::MERGED_WORDS_LABEL, "split", cfg.split_enabled),
                 ] {
                     if ui.checkbox(&mut checked, label).changed() {
                         let value = if checked { "true" } else { "false" };
                         self.error = crate::settings::set_live(&self.control, key, value).err();
                     }
                 }
+                ui.small(crate::config::MERGED_WORDS_HINT);
                 let mut sensitivity = cfg.spell_max_dist.min(3) as usize;
                 let labels = ["No automatic spelling edits", "Conservative — common typos only", "Balanced — everyday spelling mistakes", "Flexible — more complex typos"];
                 egui::ComboBox::from_id_source("sensitivity").selected_text(labels[sensitivity]).show_ui(ui, |ui| {

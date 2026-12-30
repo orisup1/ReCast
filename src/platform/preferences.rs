@@ -131,11 +131,12 @@ impl Window {
                     break;
                 }
                 100 => control.set_enabled(self.form.checked(100)),
-                101 | 102 | 208 => crate::settings::set_live(
+                101 | 102 | 107 | 208 => crate::settings::set_live(
                     control,
                     match action {
                         101 => "spell",
                         102 => "complete",
+                        107 => "split",
                         _ => "smart_selection",
                     },
                     if self.form.checked(action) {
@@ -341,13 +342,13 @@ impl Window {
                         105,
                         K::Button,
                         "Advanced settings…",
-                        [24.0, 550.0, 190.0, 32.0],
+                        [24.0, 624.0, 190.0, 32.0],
                     ),
                     E::new(
                         4,
                         K::Label,
                         "Config file edits require restarting ReCast.",
-                        [236.0, 556.0, content - 212.0, 32.0],
+                        [236.0, 630.0, content - 212.0, 32.0],
                     ),
                 ]);
                 if let Some(enabled) = crate::prefs::autostart_enabled() {
@@ -455,13 +456,15 @@ impl Window {
             };
             scene.extend([
                 E::new(30, K::Label, sensitivity, [24.0, 264.0, content, 40.0]),
-                E::new(31, K::Heading, "Live preview", [24.0, 310.0, content, 28.0]),
-                E::new(110, K::Label, "Example word", [24.0, 350.0, column, 22.0]),
-                E::new(108, K::Choice(crate::explain::EXAMPLES.iter().map(|s| s.to_string()).collect(), self.example), "Example word", [24.0, 374.0, column, 32.0]),
-                E::new(111, K::Label, "Keyboard layout", [right, 350.0, column, 22.0]),
-                E::new(109, K::Choice(vec!["English".into(), "Hebrew".into()], self.keyboard), "Preview keyboard layout", [right, 374.0, column, 32.0]),
-                E::new(32, K::Text("Live preview result"), &self.preview.text, [24.0, 416.0, content, 68.0]),
-                E::new(33, K::Label, "Examples use your correction settings without app rules, prior words or learning.", [24.0, 494.0, content, 42.0]),
+                E::new(107, K::Check(config.split_enabled), crate::config::MERGED_WORDS_LABEL, [24.0, 304.0, column, 30.0]),
+                E::new(34, K::Label, crate::config::MERGED_WORDS_HINT, [24.0, 336.0, content, 44.0]),
+                E::new(31, K::Heading, "Live preview", [24.0, 384.0, content, 28.0]),
+                E::new(110, K::Label, "Example word", [24.0, 424.0, column, 22.0]),
+                E::new(108, K::Choice(crate::explain::EXAMPLES.iter().map(|example| example.to_string()).collect(), self.example), "Example word", [24.0, 448.0, column, 32.0]),
+                E::new(111, K::Label, "Keyboard layout", [right, 424.0, column, 22.0]),
+                E::new(109, K::Choice(vec!["English".into(), "Hebrew".into()], self.keyboard), "Preview keyboard layout", [right, 448.0, column, 32.0]),
+                E::new(32, K::Text("Live preview result"), &self.preview.text, [24.0, 490.0, content, 68.0]),
+                E::new(33, K::Label, "Examples use your correction settings without app rules, prior words or learning.", [24.0, 568.0, content, 42.0]),
             ]);
         } else if self.page == 1 {
             let setup = config.instant_undo();

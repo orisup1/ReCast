@@ -19,12 +19,13 @@ mod filter;
 pub(crate) mod quotes;
 pub(crate) mod rescue;
 pub(crate) mod signature;
+mod spacing;
 pub use blob::{en_dict, en_freq, he_dict, he_freq, Dict, Freq};
 
 use crate::config::{Config, LanguagePreference};
 use crate::types::{Abstain, FixKind, Language};
 
-/// Correct only the final word of an unrecognized merged token.
+/// Restore spaces in known phrases or check the final word of a merged token.
 /// Set `RECAST_SPLIT=0` to disable this fallback.
 fn split_enabled() -> bool {
     Config::global().split_enabled
@@ -917,6 +918,11 @@ enum Plan {
     HebrewSpell {
         text: String,
     },
+    /// An exact phrase on the current or alternate keyboard.
+    Space {
+        lang: Language,
+        phrase: &'static str,
+    },
     /// A user-configured abbreviation was typed out in full.
     Expand {
         text: String,
@@ -1002,6 +1008,7 @@ fn is_english_text(text: &str) -> bool {
 struct PlanningResult {
     plan: Option<Plan>,
     abstain: Option<Abstain>,
+    keep_reason: Option<&'static str>,
 }
 
 impl PlanningResult {
@@ -1009,6 +1016,7 @@ impl PlanningResult {
         Self {
             plan: Some(plan),
             abstain: None,
+            keep_reason: None,
         }
     }
 
@@ -1016,6 +1024,15 @@ impl PlanningResult {
         Self {
             plan: None,
             abstain,
+            keep_reason: None,
+        }
+    }
+
+    /// The original must stay intact, even if a suffix can be corrected.
+    fn kept(reason: &'static str) -> Self {
+        Self {
+            keep_reason: Some(reason),
+            ..Self::silent(None)
         }
     }
 }
@@ -1087,9 +1104,10 @@ fn plan(
         details,
     );
     let Some(candidate) = candidate.plan else {
-        if candidate
-            .abstain
-            .is_some_and(|a| matches!(a.tag, "possible_hebrew_name" | "possible_name"))
+        if candidate.keep_reason.is_some()
+            || candidate
+                .abstain
+                .is_some_and(|a| matches!(a.tag, "possible_hebrew_name" | "possible_name"))
         {
             *suffix_allowed = false;
         }
@@ -1105,10 +1123,27 @@ fn plan(
     ) {
         PlanningResult::accepted(candidate)
     } else {
-        PlanningResult::silent(Some(Abstain {
-            tag: "preference_rejected",
-            lead: None,
-        }))
+        PlanningResult {
+            abstain: Some(Abstain {
+                tag: "preference_rejected",
+                lead: None,
+            }),
+            ..PlanningResult::kept("Layout preserved by language preference")
+        }
+    }
+}
+
+fn preference_rank_limit(len: usize, established: bool) -> u32 {
+    if len <= SHORT_MAX {
+        if established {
+            FREQ_COMMON_MAX
+        } else {
+            SHORT_COMMON_MAX
+        }
+    } else if established {
+        FREQ_COMMON_MAX_RUN
+    } else {
+        FREQ_COMMON_MAX
     }
 }
 
@@ -1134,6 +1169,7 @@ fn preference_allows_plan(
     let (lang, start, repaired) = match candidate {
         Plan::Switch { lang, start } => (*lang, *start, None),
         Plan::SwitchAndSpell { lang, text } => (*lang, 0, Some(text.as_str())),
+        Plan::Space { lang, phrase } => (*lang, 0, Some(*phrase)),
         _ => return true,
     };
     if !preference.disfavours(lang) || current == Some(lang) {
@@ -1152,27 +1188,34 @@ fn preference_allows_plan(
         )
     };
     let target = repaired.unwrap_or(target);
+    let established = run.favours(lang);
+    if let Plan::Space { phrase, .. } = candidate {
+        // A common component cannot lend its rank to a rarer neighbor.
+        for part in phrase.split(' ') {
+            let limit = preference_rank_limit(part.chars().count(), established);
+            let rank = freq_rank(part, lang, en_freq, he_freq);
+            details.push_str(&format!(
+                "\n{part:?} has frequency rank {}. Switching to {lang:?} requires rank <= {limit}.",
+                rank.map_or_else(|| "unranked".into(), |rank| rank.to_string())
+            ));
+            if rank.is_none_or(|rank| rank > limit) {
+                details.push_str("\nLayout preserved by language preference.");
+                return false;
+            }
+        }
+        details.push_str("\nEvery word passed the language preference checks.");
+        return true;
+    }
     let rank = freq_rank(target, lang, en_freq, he_freq).or_else(|| {
         (lang == Language::Hebrew)
             .then(|| ranked_hebrew_stem(target, he_dict, he_freq, 3))
             .flatten()
             .map(|(_, rank)| rank)
     });
-    let established = run.favours(lang);
     let len = target.chars().count();
     // A recent run relaxes, but never removes, the frequency gate. Combined
     // spelling repairs also need at least five letters, checked below.
-    let max_rank = if len <= SHORT_MAX {
-        if established {
-            FREQ_COMMON_MAX
-        } else {
-            SHORT_COMMON_MAX
-        }
-    } else if established {
-        FREQ_COMMON_MAX_RUN
-    } else {
-        FREQ_COMMON_MAX
-    };
+    let max_rank = preference_rank_limit(len, established);
     let rejection = if valid_loose(source, lang.other(), en_dict, he_dict) && !established {
         Some("the preferred-language reading is already a recognized word or form")
     } else if repaired.is_some() && len < 5 {
@@ -1324,30 +1367,25 @@ fn plan_candidate(
         }
     }
     let prose_tail = en.tail.bytes().all(|c| b".,!?:;)]}\"'".contains(&c));
-    if current == Some(Language::English) && whole.is_none() && !layout_only {
-        if let Some(phrase) = reviewed_missing_space(word_en) {
-            let config = Config::global();
-            if prose_tail
-                && config.split_enabled
-                && config.automatic_spelling_enabled()
-                && word_en.len() >= config.spell_min_len
-                && matches!(case, Case::Lower | Case::Title)
-                && !crate::complete::ignored(word_en)
-                && !crate::complete::learned(word_en)
-                && phrase.split_ascii_whitespace().all(|word| {
-                    en_dict.contains(word)
-                        && en_freq
-                            .rank(word)
-                            .is_some_and(|rank| rank <= config.spell_max_rank)
-                })
-            {
-                details.push_str("\nRestored a missing space in a reviewed English phrase.");
-                return PlanningResult::accepted(Plan::Spell {
-                    text: phrase.to_owned(),
-                });
-            }
-            details.push_str("\nThe reviewed phrase was kept as typed under these settings.");
-            return PlanningResult::silent(None);
+    if let Some(lang) = current.filter(|_| whole.is_none()) {
+        let english = spacing::Input {
+            reading: en,
+            lang: Language::English,
+            dict: en_dict,
+            freq: en_freq,
+        };
+        let hebrew = spacing::Input {
+            reading: he,
+            lang: Language::Hebrew,
+            dict: he_dict,
+            freq: he_freq,
+        };
+        let (source, other) = match lang {
+            Language::English => (english, hebrew),
+            Language::Hebrew => (hebrew, english),
+        };
+        if let Some(decision) = spacing::plan(source, other, case, layout_only, details) {
+            return decision;
         }
     }
     // Restrict case-only rewrites to ordinary prose. The same Shift pattern
@@ -1480,28 +1518,6 @@ fn plan_candidate(
     )
 }
 
-/// Reviewed run-ons whose separated form has a clear meaning in ordinary prose.
-fn reviewed_missing_space(word: &str) -> Option<&'static str> {
-    Some(match word {
-        "alot" => "a lot",
-        "atleast" => "at least",
-        "couldnot" => "could not",
-        "didnot" => "did not",
-        "doesnot" => "does not",
-        "eachother" => "each other",
-        "hadnot" => "had not",
-        "infact" => "in fact",
-        "infront" => "in front",
-        "inthe" => "in the",
-        "kindof" => "kind of",
-        "ofcourse" => "of course",
-        "onthe" => "on the",
-        "sortof" => "sort of",
-        "wouldnot" => "would not",
-        _ => return None,
-    })
-}
-
 /// Rank inferred actions together with leaving the visible token alone.
 /// Equivalent visible actions are one hypothesis, even when two pipelines
 /// proposed them; duplicated evidence must not create artificial ambiguity.
@@ -1539,7 +1555,9 @@ fn select_plan(
             // Split offsets refer to physical keys, not UTF-8 bytes. Leave
             // their validated representation intact rather than guessing text.
             Plan::Switch { .. } => ("validated missing-space split".into(), None),
-            Plan::Expand { .. } => unreachable!("explicit expansions precede inference"),
+            Plan::Space { .. } | Plan::Expand { .. } => {
+                unreachable!("exact phrases and expansions precede inference")
+            }
         };
         let score = -proposal.lead
             + if proposal.context_scored || language.is_none() {
@@ -2293,9 +2311,9 @@ fn compose_spelling(current: Language, target: Language, text: String) -> Plan {
 /// already reads as a real word in the current layout is never touched, and we
 /// switch when the *other* layout yields a confident dictionary word. If that
 /// other reading is instead a confident English misspelling, layout switching
-/// and spelling correction are applied together. The missing-space fallback
-/// corrects only the final word after a recognized prefix; `RECAST_SPLIT=0`
-/// disables it.
+/// and spelling correction are applied together. Exact phrases can recover
+/// their spaces before the fallback tries correcting the final word alone.
+/// `RECAST_SPLIT=0` disables both merged-word behaviors.
 ///
 /// Returns the single [`Fix`] to apply — or `None` to leave the word alone —
 /// alongside the language the word turned out to be, which the caller records
@@ -2785,7 +2803,9 @@ fn check_unwrapped_in_context<K: Copy>(
             }
         }
         return Outcome {
-            reason: "Protected word or no confident correction under these settings",
+            reason: planning
+                .keep_reason
+                .unwrap_or("Protected word or no confident correction under these settings"),
             details,
             rule: None,
             fix: None,
@@ -2803,6 +2823,10 @@ fn check_unwrapped_in_context<K: Copy>(
         Plan::Switch { .. } => ("Missing-space layout correction", "split"),
         Plan::Spell { .. } => ("English spelling or learned replacement", "spelling"),
         Plan::HebrewSpell { .. } => ("Hebrew spelling or learned replacement", "spelling"),
+        Plan::Space { lang, .. } if current != Some(*lang) => {
+            ("Keyboard-layout and missing-space correction", "split")
+        }
+        Plan::Space { .. } => ("Missing-space correction", "spelling"),
         Plan::Expand { .. } => ("Configured abbreviation", "abbreviation"),
         Plan::SwitchAndSpell { .. } => (
             "Keyboard-layout correction with spelling or learned replacement",
@@ -2858,6 +2882,37 @@ fn check_unwrapped_in_context<K: Copy>(
             }),
             Some(Language::Hebrew),
         ),
+        Plan::Space { lang, phrase } => {
+            let tail = if current == Some(Language::English) {
+                en.tail
+            } else {
+                he.tail
+            };
+            let fix = if current == Some(lang) {
+                let case = if lang == Language::English {
+                    case
+                } else {
+                    Case::Lower
+                };
+                Some(Fix::Spelling {
+                    text: respelled(phrase, case, tail),
+                    lang,
+                })
+            } else {
+                switch_layout_to(lang).ready().then(|| Fix::LayoutSpelling {
+                    text: format!("{phrase}{tail}"),
+                    lang,
+                })
+            };
+            details.push_str(if fix.is_none() {
+                "\nKept the original because the keyboard layout could not change."
+            } else if phrase.matches(' ').count() == 1 {
+                "\nRestored a missing space."
+            } else {
+                "\nRestored missing spaces."
+            });
+            (fix, Some(lang))
+        }
         Plan::Expand { text } => {
             let lang = current.unwrap_or(Language::English);
             let text = if lang == Language::English {
@@ -2978,7 +3033,7 @@ fn check_merged_suffix<K: Copy>(
         let suffix = &visible.word[offsets[start]..];
         // A missing-space repair preserves the complete phrase. Applying it
         // as a last-word correction would erase the preceding word.
-        if current == Language::English && reviewed_missing_space(suffix).is_some() {
+        if blob::spacing_row(suffix).is_some() {
             return None;
         }
         if valid_loose(suffix, current, en_dict, he_dict)
@@ -3003,8 +3058,8 @@ fn check_merged_suffix<K: Copy>(
             |_| crate::layout::LayoutSwitch::Switched,
             false,
         );
-        // A configured abbreviation applies only when its key is typed as a word.
-        if outcome.rule == Some("abbreviation") {
+        // Abbreviations and alternate-layout phrases must cover the whole token.
+        if matches!(outcome.rule, Some("abbreviation" | "split")) {
             return None;
         }
         let Some(fix) = outcome.fix.take() else {
@@ -3330,18 +3385,31 @@ pub fn correction_candidates<K: Copy>(
         }
     }
     let reading = Reading::new(body, word_end);
-    let (words, case) = match current {
+    let (words, case, freq) = match current {
         Language::English => (
             crate::spell::correction_suggestions(reading.word, dict, en_freq(), context),
             Case::of(&shifted),
+            en_freq(),
         ),
         Language::Hebrew => (
             crate::spell::hebrew::correction_suggestions(reading.word, dict, he_freq(), context),
             Case::Lower,
+            he_freq(),
         ),
     };
-    words
+    let phrase = spacing::suggestion(
+        spacing::Input {
+            reading,
+            lang: current,
+            dict,
+            freq,
+        },
+        case,
+    );
+    phrase
         .into_iter()
+        .map(str::to_owned)
+        .chain(words)
         .map(|word| format!("{head}{}{frame_tail}", respelled(&word, case, reading.tail)))
         .collect()
 }

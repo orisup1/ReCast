@@ -155,7 +155,9 @@ fn replay(cases: &[Case<'_>], context: bool) -> Vec<Observation> {
             if case.layout_only {
                 phrase.clear();
             } else if context {
-                phrase.observe(&after, false);
+                for word in after.split(' ') {
+                    phrase.observe(word, false);
+                }
             }
             Observation {
                 after,

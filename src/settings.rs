@@ -128,7 +128,7 @@ fn same_live_setting(key: &str, left: Option<&str>, right: Option<&str>) -> bool
         return true;
     }
     match key {
-        "spell" | "complete" | "smart_selection" => {
+        "spell" | "complete" | "split" | "smart_selection" => {
             let default = if key == "smart_selection" {
                 "false"
             } else {
@@ -285,7 +285,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         return Err(format!("{key} is controlled by an environment variable. Remove that override and relaunch to change it here."));
     }
     match key {
-        "spell" | "complete" | "smart_selection" if parse_flag(value).is_some() => (),
+        "spell" | "complete" | "split" | "smart_selection" if parse_flag(value).is_some() => (),
         "spell_dist" if parse_number("RECAST_SPELL_DIST", value).is_ok() => (),
         "prefer" if crate::config::LanguagePreference::parse(value).is_some() => (),
         "exclude_apps" | "layout_only_apps" | "manual_only_apps"
@@ -297,6 +297,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
     let mut candidate = live.as_ref().clone();
     match key {
         "spell" => candidate.spell_enabled = parse_flag(value).unwrap(),
+        "split" => candidate.split_enabled = parse_flag(value).unwrap(),
         "smart_selection" => candidate.smart_selection = parse_flag(value).unwrap(),
         "complete" => candidate.complete_enabled = parse_flag(value).unwrap(),
         "spell_dist" => candidate.spell_max_dist = value.trim().parse().unwrap(),
@@ -334,6 +335,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         || candidate.manual_only_apps != live.manual_only_apps;
     let correction_changed = candidate.spell_enabled != live.spell_enabled
         || candidate.spell_max_dist != live.spell_max_dist
+        || candidate.split_enabled != live.split_enabled
         || candidate.smart_selection != live.smart_selection
         || candidate.complete_enabled != live.complete_enabled
         || candidate.language_preference != live.language_preference;
@@ -897,7 +899,7 @@ pub fn sample() -> String {
 #rule_stats = false    # persist aggregate correction, undo, and completion-use counts
 #smart_selection = false # rescue only likely wrong-layout words in selected text
 #short = true          # short switches: rank <= 30000 (50000 with language history); false limits to 500
-#split = true          # correct only the last word of a merged token
+#split = true          # restore missing spaces and check merged word endings
 #freq = true           # homograph frequency tie-break
 #spell = true          # English and Hebrew spelling autocorrect
 #spell_min = {spell_min}           # shortest word the speller may fix
@@ -1301,6 +1303,7 @@ mod tests {
                     "settings::tests::live_menu_changes_apply_and_persist",
                 ])
                 .env("RECAST_MENU_TEST_CHILD", "1")
+                .env_remove("RECAST_SPLIT")
                 .env_remove("RECAST_SMART_SELECTION")
                 .env_remove("RECAST_SPELL")
                 .env_remove("RECAST_COMPLETE")
@@ -1333,6 +1336,24 @@ mod tests {
             .any(|message| message.contains("correction shortcut disabled")));
         std::env::remove_var("RECAST_CORRECTION_SHORTCUT");
         std::env::remove_var("RECAST_COMPLETION_SHORTCUT");
+        assert!(same_live_setting("split", None, Some("1")));
+        let try_phrase = || {
+            crate::explain::preview("goodmorning", crate::types::Language::English, None)
+                .unwrap()
+                .0
+        };
+        assert_eq!(try_phrase(), "good morning");
+        set_live(&control, "split", "false").unwrap();
+        assert!(!crate::config::Config::from_env().split_enabled);
+        assert_eq!(try_phrase(), "goodmorning");
+        assert!(set_live(&control, "split", "sometimes").is_err());
+        std::env::set_var("RECAST_SPLIT", "1");
+        assert!(set_live(&control, "split", "true").is_err());
+        std::env::remove_var("RECAST_SPLIT");
+        set_live(&control, "split", "true").unwrap();
+        assert_eq!(try_phrase(), "good morning");
+        assert!(crate::config::Config::from_env().split_enabled);
+
         assert!(!crate::config::Config::global().smart_selection);
         assert!(same_live_setting("smart_selection", None, Some("0")));
         assert!(!same_live_setting("smart_selection", None, Some("true")));
