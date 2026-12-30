@@ -541,9 +541,18 @@ fn physical_english_to_hebrew(c: char) -> Option<char> {
 
 fn hebrew_char_to_physical_english(c: char) -> Option<char> {
     if ('א'..='ת').contains(&c) {
-        return (' '..='~')
-            .filter(|key| !key.is_ascii_uppercase())
-            .find(|&key| physical_english_to_hebrew(key) == Some(c));
+        // A selection can contain thousands of letters. Invert the platform's
+        // forward map once, retaining the first matching physical key.
+        static LETTERS: std::sync::LazyLock<[Option<char>; 27]> = std::sync::LazyLock::new(|| {
+            let mut letters = [None; 27];
+            for key in (' '..='~').filter(|key| !key.is_ascii_uppercase()) {
+                if let Some(letter @ 'א'..='ת') = physical_english_to_hebrew(key) {
+                    letters[letter as usize - 'א' as usize].get_or_insert(key);
+                }
+            }
+            letters
+        });
+        return LETTERS[c as usize - 'א' as usize];
     }
     Some(match c {
         '(' => ')',

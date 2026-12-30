@@ -17,6 +17,7 @@ mod blob;
 pub(crate) mod calibration;
 mod filter;
 pub(crate) mod quotes;
+pub(crate) mod rescue;
 pub(crate) mod signature;
 pub use blob::{en_dict, en_freq, he_dict, he_freq, Dict, Freq};
 

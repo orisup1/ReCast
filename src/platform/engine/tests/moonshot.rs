@@ -535,6 +535,52 @@ fn burst_queue_is_bounded_and_enter_retires_every_waiting_word() {
 }
 
 #[test]
+fn smart_selection_uses_one_verified_edit_and_exact_undo() {
+    if !isolated() {
+        return;
+    }
+    crate::config::Config::update_live(|config| config.smart_selection = true);
+    let prefix = "🙂 זֶה ";
+    let original = "See akuo guko!\r\nשלום יקךךם";
+    let converted = "See שלום עולם!\r\nשלום hello";
+    let selection = |text: &str| Selection {
+        start: prefix.encode_utf16().count() as isize,
+        length: text.encode_utf16().count() as isize,
+        text: text.to_owned(),
+    };
+    for (before, after) in [(original, converted), (converted, converted)] {
+        let s = Session::new();
+        *s.engine.injector.text.lock().unwrap() = format!("{prefix}{before} end");
+        *SELECTION.lock().unwrap() = Some(selection(before));
+        let rescue = || {
+            s.tap(Simulated::CTRL_LEFT);
+            s.tap(Simulated::CTRL_LEFT);
+        };
+        rescue();
+        if before == after {
+            s.idle();
+            assert!(s.ready.try_recv().is_err());
+            assert!(s.engine.lock().last_action.is_none());
+        } else {
+            s.pending();
+            s.finish();
+            assert_eq!(s.text(), format!("{prefix}{after} end"));
+            assert_eq!(*SELECTION.lock().unwrap(), Some(selection(after)));
+            // An undo must restore even if a rule now protects the source.
+            crate::complete::suppress("akuo");
+            rescue();
+            s.pending();
+            s.finish();
+        }
+        assert_eq!(s.text(), format!("{prefix}{before} end"));
+        assert_eq!(*SELECTION.lock().unwrap(), Some(selection(before)));
+        assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), 0);
+        assert!(s.engine.control.history().is_empty());
+        assert_eq!(s.engine.control.fixed_count(), 0);
+    }
+}
+
+#[test]
 fn selection_undo_preserves_utf16_offsets_at_the_utf8_limit() {
     if !isolated() {
         return;

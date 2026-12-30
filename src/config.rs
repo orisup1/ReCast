@@ -7,6 +7,8 @@ pub struct Config {
     /// An optional single Ctrl tap for undo, in addition to the action shortcut.
     pub undo_shortcut: String,
     pub action_shortcut: String,
+    /// Restrict selection rescue to likely wrong-layout words.
+    pub smart_selection: bool,
     pub completion_shortcut: String,
     pub correction_shortcut: String,
     /// Persist local word-frequency, correction-pair, and typing-timing data.
@@ -65,6 +67,7 @@ impl Default for Config {
             manual_only_apps: Vec::new(),
             undo_shortcut: "none".into(),
             action_shortcut: "ctrl".into(),
+            smart_selection: false,
             completion_shortcut: "right_shift".into(),
             correction_shortcut: "left_shift".into(),
             personal_enabled: false,
@@ -184,6 +187,7 @@ impl Config {
             language_preference: crate::settings::get("RECAST_PREFER")
                 .and_then(|value| LanguagePreference::parse(&value))
                 .unwrap_or_default(),
+            smart_selection: crate::settings::flag("RECAST_SMART_SELECTION", false),
             short_enabled: crate::settings::flag("RECAST_SHORT", true),
             split_enabled: crate::settings::flag("RECAST_SPLIT", true),
             freq_enabled: crate::settings::flag("RECAST_FREQ", true),
@@ -410,6 +414,20 @@ impl Config {
             format!("double-tap {}", modifier_label(&self.action_shortcut))
         }
     }
+    pub fn selection_hint(&self) -> String {
+        if self.action_shortcut == "none" {
+            return "Choose a double-tap action above to rescue selected text.".into();
+        }
+        let action = if self.smart_selection {
+            "fix likely wrong-layout words in mixed text"
+        } else {
+            "convert the whole selection using its first English or Hebrew letter"
+        };
+        format!(
+            "Select text and {} to {action}. Repeat to restore the original.",
+            self.action_gesture()
+        )
+    }
     pub fn undo_gesture(&self) -> String {
         if self.undo_shortcut != "none" {
             if self.action_shortcut == "ctrl" || self.action_shortcut == self.undo_shortcut {
@@ -497,6 +515,7 @@ pub const BOOLEAN_KEYS: &[&str] = &[
     "RECAST_WAYLAND_INPUT",
     "RECAST_PERSONAL",
     "RECAST_RULE_STATS",
+    "RECAST_SMART_SELECTION",
     "RECAST_SHORT",
     "RECAST_SPLIT",
     "RECAST_FREQ",
@@ -517,6 +536,7 @@ pub const ALL_KEYS: &[&str] = &[
     "RECAST_CORRECTION_SHORTCUT",
     "RECAST_PERSONAL",
     "RECAST_RULE_STATS",
+    "RECAST_SMART_SELECTION",
     "RECAST_SHORT",
     "RECAST_SPLIT",
     "RECAST_FREQ",

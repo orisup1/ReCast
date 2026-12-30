@@ -60,6 +60,10 @@ Options:
                     new ReCast replaces the old one — two at once correct every
                     word twice)
       --status      Show settings and the last automatic check without typed text
+      --rescue-apply FILE  Apply only retained preview rows to stdin
+      --rescue-preview  List proposed layout edits from stdin as TSV
+      --rescue      Fix likely wrong-layout words in mixed text from stdin
+                    (UTF-8, up to 64 KiB). Write only the result to stdout.
       --explain=--flag --layout en   Preview a literal command-line flag
       --explain WORD --layout en|he [--context 'prior visible words']
                     Preview one visible word using an explicit layout, then exit
@@ -85,6 +89,7 @@ Settings:
 
   RECAST_DEBUG=1      Trace automatic decisions and delivery without word text
   RECAST_SPLIT=0      Disable merged-token last-word correction
+  RECAST_SMART_SELECTION=1  Rescue only likely wrong-layout words in selections
   RECAST_SHORT=0      Restrict short (≤3 char) switches to very common words
   RECAST_FREQ=0       Disable the homograph frequency tie-break
   RECAST_PREFER=      balanced (default), english, or hebrew. Require stronger
@@ -182,6 +187,53 @@ Your files (<config dir>/recast/):
   The two lists are re-read within a couple of seconds of being edited;
   config.toml is read once, so a change to it takes a restart.";
 
+fn rescue_stdin(preview: bool, review: Option<&str>) -> Result<(), String> {
+    use platform::engine::MAX_SELECTION_BYTES;
+    use std::io::{self, Read, Write};
+
+    let report = review
+        .map(|path| {
+            // Even a two-byte candidate has ample room for all TSV fields.
+            let limit = MAX_SELECTION_BYTES * 32;
+            let mut report = String::new();
+            std::fs::File::open(path)
+                .and_then(|file| file.take(limit as u64 + 1).read_to_string(&mut report))
+                .map_err(|error| format!("Could not read review file: {error}"))?;
+            if report.len() > limit {
+                return Err("Review file exceeds 2 MiB.".to_owned());
+            }
+            Ok(report)
+        })
+        .transpose()?;
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take(MAX_SELECTION_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read stdin: {error}"))?;
+    if bytes.len() > MAX_SELECTION_BYTES || bytes.contains(&0) {
+        return Err("Expected up to 64 KiB of text without NUL characters.".into());
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text on stdin.")?;
+    let (size, result) = if preview {
+        dictionary::rescue::preview(text)
+    } else {
+        let result = match report {
+            Some(report) => dictionary::rescue::apply_review(text, &report)?,
+            None => dictionary::rescue::convert(text),
+        };
+        (result.len(), result)
+    };
+    if size > MAX_SELECTION_BYTES {
+        return Err("Rescued text exceeds the 64 KiB selection limit.".into());
+    }
+    let mut stdout = io::stdout().lock();
+    stdout
+        .write_all(result.as_bytes())
+        .and_then(|()| stdout.flush())
+        .map_err(|error| format!("Could not write rescued text: {error}"))
+}
+
 fn main() {
     // Windows release builds run as a GUI-subsystem app with no console, so
     // reattach the launching terminal's console first — otherwise stdout is not
@@ -230,11 +282,30 @@ fn main() {
         }
         return;
     }
+    if args.iter().any(|arg| arg == "--rescue-apply") {
+        match args.as_slice() {
+            [flag, path]
+                if flag == "--rescue-apply" && !path.is_empty() && !path.starts_with('-') =>
+            {
+                if let Err(error) = rescue_stdin(false, Some(path)) {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+                return;
+            }
+            _ => {
+                eprintln!("Usage: recast --rescue-apply FILE < original.txt");
+                process::exit(2);
+            }
+        }
+    }
     if args.len() > 1 {
         if let Some(command) = args.iter().find(|arg| {
             matches!(
                 arg.as_str(),
                 "-s" | "--stop"
+                    | "--rescue"
+                    | "--rescue-preview"
                     | "--status"
                     | "--write-config"
                     | "--clear-personal-data"
@@ -261,6 +332,13 @@ fn main() {
             "-s" | "--stop" => with_kill = true,
             "-f" | "--foreground" => with_foreground = true,
             "--keep-others" => keep_others = true,
+            "--rescue" | "--rescue-preview" => {
+                if let Err(error) = rescue_stdin(arg == "--rescue-preview", None) {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+                return;
+            }
             "--status" => {
                 status::print();
                 return;

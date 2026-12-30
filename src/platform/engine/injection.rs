@@ -544,7 +544,13 @@ impl<P: Platform> Engine<P> {
         };
         // Keep the exact undo text on transient native failures. Every
         // retry still has to match the converted selection before writing.
-        let text = original.unwrap_or_else(|| crate::keymap::convert_selection(&selected.text));
+        let text = original.unwrap_or_else(|| {
+            if crate::config::Config::global().smart_selection {
+                crate::dictionary::rescue::convert(&selected.text)
+            } else {
+                crate::keymap::convert_selection(&selected.text)
+            }
+        });
         if text == selected.text
             || text.len() > MAX_SELECTION_BYTES
             || !self.replacement_valid(generation)

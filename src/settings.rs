@@ -128,8 +128,15 @@ fn same_live_setting(key: &str, left: Option<&str>, right: Option<&str>) -> bool
         return true;
     }
     match key {
-        "spell" | "complete" => parse_flag(left.unwrap_or("true"))
-            .is_some_and(|flag| parse_flag(right.unwrap_or("true")) == Some(flag)),
+        "spell" | "complete" | "smart_selection" => {
+            let default = if key == "smart_selection" {
+                "false"
+            } else {
+                "true"
+            };
+            parse_flag(left.unwrap_or(default))
+                .is_some_and(|flag| parse_flag(right.unwrap_or(default)) == Some(flag))
+        }
         "spell_dist" => {
             let distance = |value: Option<&str>| {
                 value.map_or(
@@ -278,7 +285,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         return Err(format!("{key} is controlled by an environment variable. Remove that override and relaunch to change it here."));
     }
     match key {
-        "spell" | "complete" if parse_flag(value).is_some() => (),
+        "spell" | "complete" | "smart_selection" if parse_flag(value).is_some() => (),
         "spell_dist" if parse_number("RECAST_SPELL_DIST", value).is_ok() => (),
         "prefer" if crate::config::LanguagePreference::parse(value).is_some() => (),
         "exclude_apps" | "layout_only_apps" | "manual_only_apps"
@@ -290,6 +297,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
     let mut candidate = live.as_ref().clone();
     match key {
         "spell" => candidate.spell_enabled = parse_flag(value).unwrap(),
+        "smart_selection" => candidate.smart_selection = parse_flag(value).unwrap(),
         "complete" => candidate.complete_enabled = parse_flag(value).unwrap(),
         "spell_dist" => candidate.spell_max_dist = value.trim().parse().unwrap(),
         "prefer" => {
@@ -326,6 +334,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         || candidate.manual_only_apps != live.manual_only_apps;
     let correction_changed = candidate.spell_enabled != live.spell_enabled
         || candidate.spell_max_dist != live.spell_max_dist
+        || candidate.smart_selection != live.smart_selection
         || candidate.complete_enabled != live.complete_enabled
         || candidate.language_preference != live.language_preference;
     crate::config::Config::update_live(|cfg| *cfg = candidate);
@@ -886,6 +895,7 @@ pub fn sample() -> String {
 #correction_shortcut = \"left_shift\" # explicit spelling offers; separate from completion/action/undo
 #personal = false      # persist local word/correction/timing data (privacy-sensitive)
 #rule_stats = false    # persist aggregate correction, undo, and completion-use counts
+#smart_selection = false # rescue only likely wrong-layout words in selected text
 #short = true          # short switches: rank <= 30000 (50000 with language history); false limits to 500
 #split = true          # correct only the last word of a merged token
 #freq = true           # homograph frequency tie-break
@@ -1291,6 +1301,7 @@ mod tests {
                     "settings::tests::live_menu_changes_apply_and_persist",
                 ])
                 .env("RECAST_MENU_TEST_CHILD", "1")
+                .env_remove("RECAST_SMART_SELECTION")
                 .env_remove("RECAST_SPELL")
                 .env_remove("RECAST_COMPLETE")
                 .env_remove("RECAST_SPELL_DIST")
@@ -1322,6 +1333,22 @@ mod tests {
             .any(|message| message.contains("correction shortcut disabled")));
         std::env::remove_var("RECAST_CORRECTION_SHORTCUT");
         std::env::remove_var("RECAST_COMPLETION_SHORTCUT");
+        assert!(!crate::config::Config::global().smart_selection);
+        assert!(same_live_setting("smart_selection", None, Some("0")));
+        assert!(!same_live_setting("smart_selection", None, Some("true")));
+        set_live(&control, "smart_selection", "true").unwrap();
+        assert!(crate::config::Config::global().smart_selection);
+        assert!(crate::config::Config::from_env().smart_selection);
+        assert_eq!(
+            load_file(&file_path().unwrap()).settings["smart_selection"],
+            "true"
+        );
+        assert!(set_live(&control, "smart_selection", "typo").is_err());
+        std::env::set_var("RECAST_SMART_SELECTION", "0");
+        assert!(!crate::config::Config::from_env().smart_selection);
+        assert!(set_live(&control, "smart_selection", "false").is_err());
+        std::env::remove_var("RECAST_SMART_SELECTION");
+        set_live(&control, "smart_selection", "false").unwrap();
         use crate::config::LanguagePreference;
         assert_eq!(
             crate::config::Config::global().language_preference,

@@ -1229,3 +1229,107 @@ fn personal_export_is_private_exclusive_and_limited_to_saved_files() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn rescue_reads_only_stdin_and_protects_saved_rules() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let config = if cfg!(target_os = "macos") {
+        home.path().join("Library/Application Support/recast")
+    } else {
+        home.path().join("recast")
+    };
+    let review = home.path().join("review.tsv");
+    let run_rescue = |flag: &str, input: &[u8]| {
+        let mut child = fixture_command(env!("CARGO_BIN_EXE_recast"), home.path())
+            .arg(flag)
+            .args((flag == "--rescue-apply").then_some(&review))
+            .env("RECAST_PERSONAL", "1")
+            .env("RECAST_RULE_STATS", "1")
+            .env("RECAST_SMART_SELECTION", "0")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let rescue = |input: &[u8]| run_rescue("--rescue", input);
+    let preview = run_rescue("--rescue-preview", "🙂 tbh akuo\r\nיקךךם".as_bytes());
+    assert!(preview.status.success() && preview.stderr.is_empty());
+    assert_eq!(
+        String::from_utf8(preview.stdout).unwrap(),
+        concat!(
+            "line\tcolumn\tstart_byte\tend_byte\tfrom\tto\tevidence\n",
+            "1\t3\t5\t8\ttbh\tאני\tneighbor\n",
+            "1\t7\t9\t13\takuo\tשלום\tword\n",
+            "2\t1\t15\t25\tיקךךם\thello\tword\n",
+        )
+    );
+    let draft = "🙂 tbh akuo\r\nיקךךם".as_bytes();
+    let report = String::from_utf8(run_rescue("--rescue-preview", draft).stdout).unwrap();
+    let rows: Vec<_> = report.lines().collect();
+    let apply = |saved: &str| {
+        std::fs::write(&review, saved).unwrap();
+        run_rescue("--rescue-apply", draft)
+    };
+    assert_eq!(apply(&report).stdout, rescue(draft).stdout);
+    assert_eq!(apply(rows[0]).stdout, draft);
+    let subset = format!("\u{feff}{}\r\n{}\r\n{}", rows[0], rows[2], rows[3]);
+    let selected = apply(&subset);
+    assert!(selected.status.success() && selected.stderr.is_empty());
+    assert_eq!(selected.stdout, "🙂 tbh שלום\r\nhello".as_bytes());
+    for invalid in [
+        String::new(),
+        report.replace("hello", "changed"),
+        report.replace("15\t25", "14\t25"),
+        format!("{report}{}", rows[3]),
+        [rows[0], rows[3], rows[1]].join("\n"),
+    ] {
+        let failed = apply(&invalid);
+        assert!(!failed.status.success() && failed.stdout.is_empty() && !failed.stderr.is_empty());
+    }
+    std::fs::remove_file(&review).unwrap();
+    let input = "🙂 hello\t(akuo), guko!\r\nשלום יקךךם cshev";
+    let result = rescue(input.as_bytes());
+    assert!(result.status.success() && result.stderr.is_empty());
+    assert_eq!(
+        result.stdout,
+        "🙂 hello\t(שלום), עולם!\r\nשלום hello בדיקה".as_bytes()
+    );
+
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("ignore.txt"), "akuo\n").unwrap();
+        std::fs::write(config.join("learned.txt"), "guko\t10\n").unwrap();
+        std::fs::write(config.join("abbrev.txt"), "cshev = expansion\n").unwrap();
+        let result = rescue(input.as_bytes());
+        assert!(result.status.success() && result.stderr.is_empty());
+        assert_eq!(result.stdout, input.replace("יקךךם", "hello").as_bytes());
+        assert!(!config.join("personal").exists());
+    }
+    let invalid = fixture_command(env!("CARGO_BIN_EXE_recast"), home.path())
+        .args(["--rescue", "--write-config"])
+        .output()
+        .unwrap();
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(!config.join("config.toml").exists());
+    let limit = 64 * 1024;
+    let exact = vec![b'a'; limit];
+    assert_eq!(rescue(&exact).stdout, exact);
+    for bytes in [
+        b"secret\0".to_vec(),
+        b"secret\xff".to_vec(),
+        vec![b'x'; limit + 1],
+        "tuvc ".repeat(8000).into_bytes(),
+    ] {
+        let result = rescue(&bytes);
+        assert_eq!(result.status.code(), Some(1));
+        assert!(result.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&result.stderr).contains("secret"));
+    }
+}

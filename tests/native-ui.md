@@ -126,6 +126,12 @@ For each supported combination:
    ReCast must leave the new selection intact and never replace its text. Test
    readonly/password controls, an empty selection, and a selection over 64 KiB:
    all must be declined. The clipboard must remain unchanged.
+   Enable Smart selection rescue in Settings > Shortcuts. Select
+   `See akuo guko! שלום יקךךם` between emoji. Double-Ctrl should leave
+   `See שלום עולם! שלום hello` selected. Repeat to restore the original.
+   Check that the layout, clipboard and correction count stay unchanged.
+   Try a clean bilingual sentence and check that no edit or undo entry appears.
+   Disable the option and verify the original whole-selection behavior.
 5. Test Dvorak, Colemak, a dead-key layout, standard US and Hebrew. macOS/Linux
    must pause on incompatible mappings and resume on supported layouts. Linux
    custom mappings using unchanged standard names are outside name validation.

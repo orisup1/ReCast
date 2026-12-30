@@ -1181,6 +1181,22 @@ pub(crate) fn longest_abbreviation(text: &str, minimum_end: usize) -> Option<(us
 /// Inspect saved rules even when expansion is disabled.
 pub(crate) fn configured_abbreviation(text: &str, minimum_end: usize) -> Option<(usize, String)> {
     let table = abbreviations().lock().ok()?;
+    matching_abbreviation(&table, text, minimum_end)
+        .map(|(end, expansion)| (end, expansion.to_owned()))
+}
+
+/// Selection rescue protects shortcuts without copying their expansions.
+pub(crate) fn has_abbreviation(text: &str, minimum_end: usize) -> bool {
+    abbreviations()
+        .lock()
+        .is_ok_and(|table| matching_abbreviation(&table, text, minimum_end).is_some())
+}
+
+fn matching_abbreviation<'a>(
+    table: &'a HashMap<String, String>,
+    text: &str,
+    minimum_end: usize,
+) -> Option<(usize, &'a str)> {
     if table.is_empty() {
         return None;
     }
@@ -1190,7 +1206,7 @@ pub(crate) fn configured_abbreviation(text: &str, minimum_end: usize) -> Option<
         .find_map(|end| {
             table
                 .get(fold_for_lookup(&text[..end]).as_ref())
-                .map(|expansion| (end, expansion.clone()))
+                .map(|expansion| (end, expansion.as_str()))
         })
 }
 

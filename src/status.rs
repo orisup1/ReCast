@@ -498,6 +498,12 @@ fn diagnostics(control: Option<&AppControl>) -> String {
         }
     )
     .unwrap();
+    writeln!(
+        out,
+        "    smart selection      {}",
+        on_off(cfg.smart_selection)
+    )
+    .unwrap();
     writeln!(out, "    action shortcut      {}", cfg.action_gesture()).unwrap();
     writeln!(out, "    completion shortcut  {}", cfg.completion_gesture()).unwrap();
     writeln!(out, "    correction shortcut  {}", cfg.correction_gesture()).unwrap();

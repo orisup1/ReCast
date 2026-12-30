@@ -373,7 +373,7 @@ The optional single-Ctrl shortcut only undoes corrections. It never converts unc
 key, the single-tap action waits half a second so double taps take priority.
 The double-tap action can still be remapped or disabled in Settings.
 
-Selected-text rescue converts physical English/Hebrew key positions,
+By default, selected-text rescue converts physical English/Hebrew key positions,
 without dictionary checks. The first English or Hebrew letter determines the
 source layout; select one language at a time for predictable results. Spaces,
 line breaks, digits, and unmapped characters are preserved. Converted text stays
@@ -388,6 +388,26 @@ Linux AT-SPI replacement requires multiple calls: an interruption after insertio
 can leave both texts rather than risk deleting the original. See the
 [integration limits](integrations/README.md).
 App exclusions, pause/disabled state, and Secure Input still apply.
+
+**Rescue mixed English and Hebrew text**
+
+Turn on **Settings > Shortcuts > Smart selection rescue**. Select a passage
+such as `See akuo guko! שלום יקךךם` and double-tap Ctrl. You should get
+`See שלום עולם! שלום hello`. Repeat while the result is still selected to
+restore the entire original passage. Your configured double-tap key also
+works here.
+
+Smart rescue checks each word against both dictionaries. It preserves recognized
+words, capitalized English, mixed-script tokens, saved exceptions, abbreviation
+keys and backtick-delimited code. Two- and three-letter repairs require a
+neighboring longer repair in the same direction. It keeps spacing and line
+breaks, applies no spelling fixes or expansions, and never trains on the text.
+If nothing qualifies, the editor receives no replacement.
+
+Some key positions are ambiguous. For example, `tuvc,` can mean `אוהבת` or
+`אוהב` followed by a comma. Smart rescue favors the ranked whole word
+`אוהבת`. For unfamiliar names or a literal key-by-key conversion, turn the
+option off and select one language at a time.
 
 Holding Shift for capitals keeps automatic correction active without requesting
 suggestions. Ctrl chords remain ordinary shortcuts.
@@ -465,6 +485,7 @@ recast --explain "recieve" --layout en  # Preview a correction without typing
 recast --explain=--quiet --layout en    # Preview text beginning with two hyphens
 recast --explain "יקךךם" --layout he    # Preview visible Hebrew-layout text
 recast --explain "baye" --layout en --context "data" # Preview with preceding text
+printf '%s' 'See akuo guko!' | recast --rescue  # Prints See שלום עולם!
 recast --write-config  # Create a commented config without overwriting one
 recast --help          # All options and environment settings
 ```
@@ -488,6 +509,38 @@ include both layout readings, dictionary/form matches, frequency ranks, and spel
 scores and competing candidates when spelling was evaluated. Evidence is captured
 when the decision is made, stays in the bounded in-memory history, and is not
 recomputed using later settings. Inspecting a correction does not add a word rule.
+
+`--rescue` runs smart selection rescue offline, even when the desktop option
+is off. It reads UTF-8 from standard input and writes the result to standard
+output without adding a newline. Use `recast --rescue < draft.txt` to review
+a file without changing it. Both input and result must fit in 64 KiB. Invalid
+UTF-8, NUL characters or oversized text produce an error before any output.
+Saved word rules apply. The command does not connect to the running listener,
+capture keys, change layouts or save the passage.
+
+Use `recast --rescue-preview < draft.txt` to review only proposed edits.
+The tab-separated report has one row per change, or just the header when
+nothing qualifies. Line and column start at 1 and count LF breaks and Unicode
+scalars respectively. Byte ranges start at 0 and exclude the end offset.
+All positions refer to the original input. For scripts, apply changes from
+last to first to keep offsets valid. Evidence `word` means the word qualified
+alone. A short word marked `neighbor` needed an adjacent longer correction
+in the same direction. All rescue commands skip backtick and tilde fenced code.
+
+To accept individual fixes, save the preview and delete unwanted rows in a
+text editor. Keep the header, tabs and original row order.
+
+```sh
+recast --rescue-preview < draft.txt > review.tsv
+# Edit review.tsv, then run
+recast --rescue-apply review.tsv < draft.txt > corrected.txt
+```
+
+ReCast checks every retained row against fresh suggestions before writing
+anything. Duplicate, reordered or mismatched rows fail the whole review.
+Keep only the header to leave the draft unchanged. Checks cover retained
+suggestions only, so use the same draft throughout. Keep the output path
+separate from the input because shell redirection truncates the output file.
 
 `--explain` accepts one visible word with optional trailing punctuation and requires
 an explicit `en` or `he` layout. It reports the replacement, planner operation,
@@ -540,7 +593,8 @@ to single-tap undo in Settings.
 | Windows | `%APPDATA%\recast\` |
 
 Live UI settings save to `config.toml` and apply immediately. Changing spelling,
-completion, or language preference cancels pending corrections and previews.
+completion, smart selection rescue, or language preference cancels
+pending corrections and previews.
 Manual edits to that file require a restart. If a pending edit conflicts with a change in the UI,
 ReCast keeps the file intact and asks you to restart. Environment variables
 override the file. Run `recast --write-config` for every supported
@@ -555,6 +609,7 @@ Keys are environment names lowercased without `RECAST_`; for example,
 prefer = "balanced" # balanced (default), english, or hebrew
 spell_dist = 1      # Single-edit spelling fixes (default ceiling: 3)
 complete = true    # Completion and abbreviations (default: true)
+smart_selection = true # Rescue only likely wrong-layout words in selections (default: false)
 split = true       # Merged-token last-word correction (default: true)
 personal = false   # Persistent personalization (default: false)
 ```

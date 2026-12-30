@@ -131,9 +131,13 @@ impl Window {
                     break;
                 }
                 100 => control.set_enabled(self.form.checked(100)),
-                101 | 102 => crate::settings::set_live(
+                101 | 102 | 208 => crate::settings::set_live(
                     control,
-                    if action == 101 { "spell" } else { "complete" },
+                    match action {
+                        101 => "spell",
+                        102 => "complete",
+                        _ => "smart_selection",
+                    },
                     if self.form.checked(action) {
                         "true"
                     } else {
@@ -379,7 +383,7 @@ impl Window {
                         "Complete a word · single tap",
                         crate::config::MODIFIER_SHORTCUTS,
                         &config.completion_shortcut,
-                        382.,
+                        430.,
                         24.,
                     ),
                     (
@@ -387,7 +391,7 @@ impl Window {
                         "Spelling suggestions · single tap",
                         crate::config::MODIFIER_SHORTCUTS,
                         &config.correction_shortcut,
-                        382.,
+                        430.,
                         right,
                     ),
                 ] {
@@ -468,13 +472,46 @@ impl Window {
             };
             scene.extend([
                 E::new(30, K::Heading, "Undo and layout", [24., 110., content, 30.]),
-                E::new(31, K::Label, config.undo_setup_hint(), [24., 226., content, 44.]),
-                E::new(206, K::Button, config.instant_undo_label(), [24., 276., column, 32.]).enabled(setup.is_some()),
-                E::new(32, K::Heading, "Suggestions", [24., 336., content, 30.]),
-                E::new(33, K::Label, browsing, [24., 454., content, 40.]),
-                E::new(207, K::Button, "Swap suggestion keys", [24., 500., column, 32.])
-                    .enabled(config.completion_shortcut != config.correction_shortcut),
-                E::new(34, K::Label, "Tap a key on its own. Holding Shift or using a keyboard shortcut works as usual.", [24., 554., content, 40.]),
+                E::new(
+                    31,
+                    K::Label,
+                    config.undo_setup_hint(),
+                    [24., 226., content, 44.],
+                ),
+                E::new(
+                    206,
+                    K::Button,
+                    config.instant_undo_label(),
+                    [24., 276., column, 32.],
+                )
+                .enabled(setup.is_some()),
+                E::new(
+                    208,
+                    K::Check(config.smart_selection),
+                    "Smart selection rescue",
+                    [right, 276., column, 32.],
+                ),
+                E::new(
+                    36,
+                    K::Label,
+                    config.selection_hint(),
+                    [24., 320., content, 54.],
+                ),
+                E::new(32, K::Heading, "Suggestions", [24., 388., content, 30.]),
+                E::new(33, K::Label, browsing, [24., 500., content, 40.]),
+                E::new(
+                    207,
+                    K::Button,
+                    "Swap suggestion keys",
+                    [24., 544., column, 32.],
+                )
+                .enabled(config.completion_shortcut != config.correction_shortcut),
+                E::new(
+                    34,
+                    K::Label,
+                    "Tap a key on its own. Other shortcuts still work.",
+                    [right, 542., column, 46.],
+                ),
             ]);
         }
         scene.push(E::new(

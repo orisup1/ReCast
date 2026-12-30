@@ -415,6 +415,13 @@ impl eframe::App for App {
                 if ui.add_enabled(cfg.completion_shortcut != cfg.correction_shortcut, egui::Button::new("Swap suggestion keys")).clicked() {
                     self.error = crate::settings::swap_suggestion_keys(&self.control, &cfg).err();
                 }
+                ui.separator();
+                ui.strong("Selected text");
+                let mut smart = cfg.smart_selection;
+                if ui.checkbox(&mut smart, "Smart selection rescue").changed() {
+                    self.error = crate::settings::set_live(&self.control, "smart_selection", if smart { "true" } else { "false" }).err();
+                }
+                ui.small(cfg.selection_hint());
                 }
                 if self.settings_page == 2 {
                 ui.heading("Application modes");
