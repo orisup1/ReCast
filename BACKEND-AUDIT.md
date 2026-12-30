@@ -1,5 +1,220 @@
 # ReCast backend audit
 
+## Follow-up on the 0.11.0 codebase
+
+The second audit starts at `83b6cfa`, including correction highlights and
+undo previews. It uses synthetic text. The original 17 passes and their
+older baselines are preserved below.
+
+### Fifteen additional passes
+
+Each pass targeted a separate failure or cost, then ran project-wide checks.
+The last column counts passing Mac unit tests. The checks also covered
+17 CLI tests, macOS input-source queries, 43 Linux helper tests (45 from pass 30),
+GNOME and native-editing fixtures, formatting, and Clippy with warnings denied on
+Apple Silicon, Linux x64 and Windows x64. The baseline release binary
+passed 633 unit tests.
+
+Six Cargo debug fingerprints still pointed at an extracted release archive.
+The default command found only 658 tests. The baseline and passes 18 and 19
+were verified with release binaries. Later debug checks used
+`CARGO_INCREMENTAL=0` and checked test discovery. After backing up the
+six stale fingerprints and rebuilding, the default command discovered the
+same 677 tests and passed the suite. Use separate target directories for
+different source snapshots.
+
+| Pass | Change and evidence | Tests |
+| ---: | --- | ---: |
+| 18 | Filter personal, ignored and learned words before cloning and sorting. Compare complete offer lists against unfiltered lists across identifiers, quotes, attached Hebrew prefixes and edits. | 634 |
+| 19 | Spend at most two edits at mismatches. Compare with dense alignment on every pair of binary strings through seven characters, including a multibyte letter. All 65,025 pairs agreed. | 635 |
+| 20 | Share phrase snapshots without copying discarded probability tables. Avoid copying a full 256-pair map for an unseen pair. Check snapshots, resets, custom models and mixed languages. | 636 |
+| 21 | Reject wrapped addresses, invisible formatting controls and case expansions over the storage bound. Borrow already folded profile lookup keys. Check both stores and preserve Hebrew vowel marks. | 637 |
+| 22 | Hide unsafe feedback and stream Quartz payloads through a 20-unit buffer. Interrupt six press/release positions and round-trip emoji at chunk boundaries. | 639 |
+| 23 | Check Sway reply and event types before allocating a body. Test every split of a UTF-8 frame and reject truncation, oversize, invalid UTF-8 and wrong acknowledgments. | 640 |
+| 24 | Recheck selected text after potentially blocking focus validation, then check cancellation. Reject invalid ranges and inconsistent undo receipts. Simulate a host replacing the same nine characters at the same offsets. | 640 |
+| 25 | Keep the automatic worker alive after an unwind. Force failure during a search with a second word queued. Both remain unchanged and the next eligible typo is repaired. Recheck native focus and field eligibility around selection reads. | 641 |
+| 26 | Extend bilingual delivery nouns with singular, plural and article checks. Compare new typo, clean and nearby control panels at the existing score threshold. | 642 |
+| 27 | Reuse the two-letter frequency run for longer requests, generating single edits only at the opening. Compare coverage with materialized single edits and test order on both alphabets. | 643 |
+| 28 | Start the Unix shutdown worker before installing signal handlers. Simulate thread exhaustion and verify default SIGTERM behavior in a child. Stop retrying permanently unreadable profiles while preserving concurrent changes and transient save retries. | 644 |
+| 29 | Skip English candidates whose cheapest possible opening and remaining edits exceed the budget. Exempt matching letters, swaps, rotations and applicable block rules. Compare complete ranked offers and scores against the prior search for seven inputs over the bundled frequency list. | 646 |
+| 30 | Reproduce five Linux editor races. Verify both text spans after querying selection offsets and recheck the document before moving a stationary caret. | 646 |
+| 31 | Share native UTF-16 range checks between macOS and Windows. Reject invalid, overflowing or moved spans before requesting their text. Check range stability after reading, including Hebrew and surrogate pairs. | 647 |
+| 32 | Limit the extra first-letter filter to explicit spelling requests. Generate QWERTY adjacency and substitution costs at compile time. Verify all 128 ASCII positions and all 676 letter pairs against independent row and cost calculations. | 648 |
+
+[Meta's profiling write-up](https://engineering.fb.com/2025/01/21/production-engineering/strobelight-a-profiling-service-built-on-open-source-technology/)
+describes finding unnecessary copies on busy paths. The full-profile and
+shared-context workloads below isolate two such costs using local test data.
+The [Sway IPC specification](https://man.archlinux.org/man/sway-ipc.7.en)
+identifies input events as `0x80000015`. The
+[Unicode bidirectional algorithm](https://www.unicode.org/reports/tr9/)
+describes how direction controls change display order. ReCast declines
+these tokens for profile storage and hides affected previews without
+removing characters from the editor.
+
+[Abseil's notes on constant initialization](https://abseil.io/tips/140)
+distinguish fixed data from work done at run time. Here the keyboard
+geometry is fixed. Rust can compute both tables from the same three rows,
+eliminating two lazy initialization checks without storing a separate
+handwritten mapping.
+
+Windows sets [UI Automation's text limit](https://learn.microsoft.com/en-us/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationtextrange-gettext)
+to the observed UTF-16 length plus one so a longer selection with an identical
+prefix can be detected. The native offsets and decoded length must still agree.
+
+In the Linux AT-SPI fixture, the host changed `akuo` to `HOST` during the
+selection query after insertion. The old code deleted `HOST` and returned
+success. All five new regression cases failed before the fix and passed
+afterwards. AT-SPI does not make these calls atomic. If verification fails
+mid-edit, the inserted text may remain beside the host's change. ReCast
+declines to delete a range it can no longer verify.
+
+### Correction checks
+
+For each target the conversational probe generated one deletion or adjacent
+swap at a time, excluding real words and slips shorter than four letters.
+The comparison uses the same probes immediately before the vocabulary
+change and in the final build. Both used a discount of 32. The last column
+counts clean targets preserved before and after. Neither run changed any
+of those targets.
+
+| Panel | Correct before / after | Missed | Wrong | Clean preserved |
+| --- | ---: | ---: | ---: | ---: |
+| New delivery phrases | 242 / 264 | 60 / 59 | 26 / 5 | 29 / 29 |
+| New nearby alternatives | 154 / 154 | 37 / 37 | 20 / 20 | 22 / 22 |
+| Prior agreement | 151 / 151 | 57 / 57 | 4 / 4 | 26 / 26 |
+| Prior expected | 221 / 222 | 102 / 102 | 17 / 16 | 50 / 50 |
+| Prior alternatives | 117 / 118 | 58 / 59 | 23 / 21 | 33 / 33 |
+
+The new panel was designed for these vocabulary additions. It does not
+measure general typing accuracy. All 1,250 calibration summary, change
+and abstention rows matched the baseline. The frozen evaluation still
+had 50 correct, 3 wrong and 9 missed, preserving all 96 clean words.
+Both name panels passed. Capitalized typos and inserted letters still
+had 4/34 and 30/200 mismatches, respectively.
+
+### Follow-up measurements
+
+Apple M1, macOS 14.8.9, Homebrew Rust 1.100.1. Times are microseconds.
+Each number is the median of six run means or of six reported percentiles.
+Execution order alternated within pairs. The baseline used the production code
+at `83b6cfa` with the new benchmarks copied in. All six additional completion
+queries returned the same ordered lists in every run. The saved profile
+held 5,000 synthetic entries. These measurements exclude screen refresh
+and calls to real editors.
+
+| Workload | Before | After |
+| --- | ---: | ---: |
+| Mixed completion, mean | 83.08 | 59.86 |
+| Saved profile, `comp` | 785.52 | 260.52 |
+| Saved profile, `למחש` | 684.34 | 158.02 |
+| Saved profile, `aaitem6` | 511.84 | 24.44 |
+| Long prefix, `commnui` | 214.00 | 95.56 |
+| Long prefix, `internatio` | 169.02 | 42.98 |
+| Long prefix, `מהתלמי` | 77.77 | 36.01 |
+| Explicit English and Hebrew suggestions, mean | 2,045.30 | 1,479.34 |
+| Shared context, clone and clear | 0.704 | 0.049 |
+| Shared context, clone and advance | 4.495 | 4.263 |
+| Phrase snapshot with 256 pairs | 0.011 | 0.011 |
+| Indexed dictionary pair | 0.319 | 0.319 |
+| English context construction, p95 | 20.79 | 21.75 |
+| Hebrew context construction, p95 | 11.44 | 11.21 |
+| English spelling with context, p95 | 268.17 | 265.96 |
+| Hebrew spelling with context, p95 | 40.83 | 41.42 |
+| Mixed English spelling, p95 | 125.31 | 128.17 |
+| Warm letter capture, p99 | 5.33 | 5.17 |
+| Warm Space capture, p99 | 15.35 | 12.73 |
+| Simulated Space to editor mutation, p50 | 172.35 | 162.67 |
+| Simulated Space to editor mutation, p95 | 317.44 | 314.96 |
+| Simulated Space to editor mutation, p99 | 394.65 | 437.94 |
+
+Pass 31 had a repeatable regression on the slowest contextual English
+spelling example. An 18-round comparison rotated three builds through
+`benchmark_explicit_dictionary_correction`, `benchmark_intent_latency_distribution`,
+`benchmark_prepared_spelling` and `benchmark_spelling_latency_distribution`.
+English contextual p95 was 266.69 µs
+on the baseline, 277.60 µs at pass 31 and 266.25 µs with the pass 32 code.
+For `comqztxr`, median preparation cost was 231.48, 239.67 and 218.00 µs.
+The tradeoff was a small increase in median mixed English spelling time,
+from 72.65 to 74.56 µs. Prepared and ordinary results agreed on every run.
+A separate variation that reused exact costs earlier produced no reliable
+additional improvement and was dropped.
+
+The delivery benchmark includes worker scheduling. On the final build,
+18 more alternating pairs running only `benchmark_moonshot_delivery`
+gave p50 of 204.29 and 213.17 µs, p95 of 332.71 and 332.92 µs and p99 of
+462.83 and 439.96 µs. Both p50 and p99 changed direction compared with
+the six combined runs. There is no reliable evidence here of a change
+in actual editor latency.
+
+For the CLI check both release executables had the same name in separate
+directories. The builds swapped paths between batches. Across 600 pairs
+of fresh processes, median wall time was 4.535 and 4.537 ms, CPU time was
+3.248 and 3.233 ms, and peak resident memory was 6,736 and 6,768 KiB.
+The executable grew by 16,576 bytes. These results do not establish a startup
+win. Listener readiness, sustained energy use and the time until an update
+becomes visible remain unmeasured.
+
+### Follow-up validation
+
+- The debug and release suites each passed 648 Rust unit tests and 17 CLI
+  tests. The release unit run skipped 29 opt-in tests. Separate runs
+  exercised calibration, names, allocations, stress, dictionary typing,
+  benchmarks and macOS modifier flags. The macOS input-source checks ran
+  on the main and worker threads. All 78 Python tests and both JavaScript
+  fixture suites passed.
+- Three million spelling-bound comparisons, two million structured tokens
+  and 2,048 simulated minutes of 900 keypresses passed. Warm capture made
+  zero allocations on the measured thread for 4,000 letters and 500 spaces
+  in each paired run. The timing probe also made zero in 20,000 iterations.
+- Dictionary shard `0/64` visited 14,126 words. The key map could not
+  represent 32. The other entries and labeled controls yielded 70,475
+  simulated cases with zero unexpected outputs. Wrong-layout cases had
+  13,960 recoveries and 134 abstentions. This is a sample, and dictionary
+  membership alone cannot establish user intent.
+- Clippy with warnings denied and binary linking passed on Apple Silicon,
+  Intel macOS, Linux x64 and Windows x64. Cross-builds used Rust 1.100.0.
+  Live Linux and Windows editor integration and cross-application focus
+  races remain unverified. The tests never typed into another application.
+
+### Repeating the follow-up
+
+Use the `save_test_binary` function in [Reproduction](#reproduction)
+with the same release toolchain in both trees. Copy only the benchmark
+module into the starting tree for timing. To run the same conversational
+probes on the starting code, copy the test-only calibration module too
+and build a separate test executable. Pass 26 was measured against the
+code immediately preceding the vocabulary edit.
+
+```sh
+clean=$(mktemp -d)
+git archive 83b6cfa | tar -x -C "$clean"
+cp src/benchmarks.rs "$clean/src/"
+(cd "$clean" && CARGO_TARGET_DIR="$clean/target" save_test_binary "$clean/before")
+save_test_binary "$clean/after"
+python3 scripts/compare_backend.py --extended "$clean/before" "$clean/after" "$clean/runs"
+cp src/dictionary/calibration.rs "$clean/src/dictionary/"
+(cd "$clean" && CARGO_TARGET_DIR="$clean/target" save_test_binary "$clean/probes")
+for exe in "$clean/probes" "$clean/after"
+do
+    "$exe" --ignored --nocapture --test-threads=1 continuation_report calibration_report
+done
+"$clean/after" --ignored --nocapture --test-threads=1 omega_alignment_stress \
+    omega_structured_tokens impossible_minute_stress injected_events_have_only_the_requested_modifiers
+RECAST_DICTIONARY_SHARD=0/64 "$clean/after" dictionary_input_output --ignored --nocapture
+```
+
+For the CLI check, use `cargo build --release --locked` in each tree.
+Run `recast --explain recieve --layout en` as a fresh process with an empty
+temporary home and XDG config directory, no `RECAST_*` variables and standard
+streams redirected to the null device. Alternate which build goes first in
+each pair. Use six batches of 102 pairs, discarding the first two pairs
+in each. Measure process creation through exit with Python's
+`time.perf_counter_ns` and collect child CPU and peak RSS with `os.wait4`
+(macOS reports bytes). The local raw runs in `target/audit-next/` are
+ignored by Git and may be removed by Cargo cleanup.
+
+## Original audit through pass 17
+
 These paired measurements predate the 0.11.0 release fixes. See
 [candidate verification](DISTRIBUTION.md#0110-candidate-verification) for
 the larger dictionary replay, name checks and packaging results.

@@ -96,7 +96,9 @@ def replace_selection(target, expected, replacement, valid):
         if inserted_range_matches(target, start, replacement, original, count, valid):
             target.delete(start, split)
         return False
-    if not valid() or target.character_count() != count + inserted or not valid():
+    # The selection query can dispatch a same-length host edit. Verify
+    # both the inserted prefix and the original again before deleting.
+    if not inserted_range_matches(target, start, replacement, original, count, valid):
         return False
 
     def reselect(text):
@@ -231,11 +233,13 @@ def replace_suffix(target, expected, replacement, valid, begin=lambda start: Non
         return False
     position = target.caret()
     if position == end:
-        return valid()
-    # Some providers don't move the caret on deletion. Only repair a
-    # known provider position in a document whose size still matches.
+        return not target.has_selection() and valid()
+    # A provider may leave its caret at the old position on deletion.
+    # Don't move it if the user edited or selected text during the query.
     if (position not in (caret, caret + inserted)
-            or target.character_count() != count + len(replacement) - len(expected)
+            or not valid() or target.character_count() != count + len(replacement) - len(expected)
+            or not range_matches(target, start, replacement, valid)
+            or target.caret() != position or target.has_selection()
             or not valid() or not target.set_caret(end)):
         return False
     return target.caret() == end and not target.has_selection() and valid()

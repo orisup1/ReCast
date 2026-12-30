@@ -463,6 +463,14 @@ impl<P: Platform> Engine<P> {
         .then_some(focus)
     }
 
+    // Native selection reads can block. Recheck cancellation after the
+    // exact-text comparison without another round trip through accessibility.
+    #[cfg(any(target_os = "macos", target_os = "windows", test))]
+    pub(crate) fn selection_current(&self, generation: u64, focus: &P::Focus) -> bool {
+        let st = self.lock();
+        self.control.is_enabled() && st.generation == generation && st.focus.as_ref() == Some(focus)
+    }
+
     pub(super) fn rescue_selection(
         self: &Arc<Self>,
         mut st: MutexGuard<'_, AppState<P>>,
@@ -509,6 +517,15 @@ impl<P: Platform> Engine<P> {
         let Some(selected) = P::selection(&focus) else {
             return;
         };
+        if selected.start < 0
+            || selected.length <= 0
+            || selected.start.checked_add(selected.length).is_none()
+            || selected.text.is_empty()
+            || selected.text.len() > MAX_SELECTION_BYTES
+            || selected.text.contains('\0')
+        {
+            return;
+        }
         let original = {
             let mut st = self.lock();
             if st.generation != generation {
@@ -544,7 +561,7 @@ impl<P: Platform> Engine<P> {
         if st.generation != generation {
             return;
         }
-        if still_here {
+        if still_here && after.start == selected.start && after.text == text {
             st.last_action = Some(LastAction::Selection {
                 before: selected.text,
                 after,

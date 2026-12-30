@@ -214,7 +214,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
     }
     fn replace_selection(
         engine: &Engine<Self>,
-        _: &usize,
+        focus: &usize,
         expected: &Selection,
         text: &str,
         generation: u64,
@@ -231,7 +231,7 @@ impl<const QUEUE_UNDO: bool, const VERIFY: bool> Platform
             return None;
         }
         let mut selection = SELECTION.lock().unwrap();
-        if selection.as_ref() != Some(expected) {
+        if selection.as_ref() != Some(expected) || !engine.selection_current(generation, focus) {
             return None;
         }
         let mut screen = engine.injector.text.lock().unwrap();
@@ -1240,6 +1240,49 @@ fn worker_launch_failure_reopens_capture_and_allows_retry() {
     engine.ensure_word_check_worker();
     session.checks_ready();
     assert!(engine.word_worker.get().is_some());
+}
+
+#[test]
+fn word_worker_recovers_after_interrupted_search() {
+    // Isolate the deliberately broken test gate and the panic hook.
+    const CHILD: &str = "RECAST_INTERRUPTED_SEARCH_TEST";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::engine::tests::word_worker_recovers_after_interrupted_search",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+    let s = Session::new();
+    let (ready, reached) = mpsc::sync_channel(0);
+    let (proceed, resume) = mpsc::channel();
+    *CHECK_GATE.lock().unwrap() = Some(FocusGate {
+        ready,
+        proceed: resume,
+    });
+    s.type_while_checking("recieve ");
+    reached.recv_timeout(Duration::from_secs(3)).unwrap();
+    s.type_while_checking("next ");
+    let generation = s.engine.lock().generation;
+    drop(proceed); // Force the blocked search to unwind.
+    s.checks_ready();
+    assert_ne!(generation, s.engine.lock().generation);
+    assert!(s.engine.lock().word_checks.is_empty());
+    assert!(s.ready.try_recv().is_err());
+    assert_eq!(s.text(), "recieve next ");
+    s.type_text("safe recieve ");
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "recieve next safe receive ");
 }
 
 #[test]
@@ -4931,6 +4974,7 @@ fn undo_preview_tracks_the_double_tap_without_editing() {
         "stale",
         "manual",
         "unverified",
+        "hidden_suffix",
         "single",
         "suffix",
         "undo",
@@ -4948,10 +4992,12 @@ fn undo_preview_tracks_the_double_tap_without_editing() {
                 assert!(FEEDBACK.lock().unwrap().is_none());
                 continue;
             }
-            "manual" | "unverified" => {
+            "manual" | "unverified" | "hidden_suffix" => {
                 if let Some(LastAction::Fixed(fix)) = &mut s.engine.lock().last_action {
                     if action == "manual" {
                         fix.manual_conversion = true;
+                    } else if action == "hidden_suffix" {
+                        fix.suffix.push('\u{202e}');
                     } else {
                         fix.native_position = None;
                     }
@@ -8243,7 +8289,14 @@ fn typing_correction_undo_and_interrupted_replacements() {
     FOCUS.store(1, Ordering::SeqCst);
     *SELECTION.lock().unwrap() = None;
 
-    for interruption in ["none", "click", "typing", "focus", "selection"] {
+    for interruption in [
+        "none",
+        "click",
+        "typing",
+        "focus",
+        "selection",
+        "same_length",
+    ] {
         let s = Session::new();
         let original = "prefix AKUO GUKO 🙂 suffix";
         *s.engine.injector.text.lock().unwrap() = original.into();
@@ -8265,10 +8318,17 @@ fn typing_correction_undo_and_interrupted_replacements() {
             "selection" => {
                 *SELECTION.lock().unwrap() = None;
             }
+            "same_length" => {
+                SELECTION.lock().unwrap().as_mut().unwrap().text = "HOST EDIT".into();
+                *s.engine.injector.text.lock().unwrap() =
+                    original.replace("AKUO GUKO", "HOST EDIT");
+            }
             _ => {}
         }
         s.finish();
-        if interruption == "none" {
+        if interruption == "same_length" {
+            assert_eq!(s.text(), "prefix HOST EDIT 🙂 suffix");
+        } else if interruption == "none" {
             assert_eq!(s.text(), "prefix שלום עולם 🙂 suffix");
             let converted = SELECTION.lock().unwrap().take();
             s.tap(Simulated::CTRL_LEFT);

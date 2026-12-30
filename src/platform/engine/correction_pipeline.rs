@@ -458,7 +458,18 @@ impl<P: Platform> Engine<P> {
                     let Some(engine) = listener.upgrade() else {
                         break;
                     };
-                    engine.drain_word_checks();
+                    // The engine keeps a single sender for its lifetime. Keep
+                    // its receiver alive across an unwind, discard the stale
+                    // batch and require a fresh boundary before trying again.
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        engine.drain_word_checks();
+                    }))
+                    .is_err()
+                    {
+                        let mut st = engine.lock();
+                        st.word_check_worker = false;
+                        st.invalidate_text();
+                    }
                 }
             }) {
                 let _ = self.word_worker.set(wake);

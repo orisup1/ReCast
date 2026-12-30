@@ -83,11 +83,6 @@ fn selection_offsets(focus: usize) -> Option<(u32, u32)> {
     Some((start, end))
 }
 
-fn range(focus: usize) -> Option<(u32, u32)> {
-    let (start, end) = selection_offsets(focus)?;
-    (end > start && end - start <= MAX_SELECTION_BYTES as u32).then_some((start, end))
-}
-
 fn suffix_start(text: &[u16], caret: usize, expected: &[u16]) -> Option<usize> {
     let prefix = text.get(..caret)?;
     // RichEdit may expose different newline widths in WM_GETTEXT and EM_GETSEL.
@@ -340,33 +335,38 @@ fn text_pattern(focus: usize) -> Option<(Apartment, IUIAutomationTextPattern)> {
 }
 
 pub(super) fn selection(focus: usize) -> Option<Selection> {
+    read_selection(focus, None)
+}
+
+fn read_selection(focus: usize, expected: Option<(isize, isize)>) -> Option<Selection> {
     let (_apartment, pattern) = text_pattern(focus)?;
-    unsafe {
-        let (start, end) = range(focus)?;
-        let selections = pattern.GetSelection().ok()?;
-        if selections.Length().ok()? != 1 {
-            return None;
-        }
-        let native_text = selections
-            .GetElement(0)
-            .ok()?
-            .GetText(MAX_SELECTION_BYTES as i32 + 1)
-            .ok()?;
-        let text = String::try_from(&native_text).ok()?;
-        if text.len() > MAX_SELECTION_BYTES
-            || text.contains('\0')
-            || text.encode_utf16().count() != (end - start) as usize
-            || range(focus)? != (start, end)
-            || Windows::focus() != Some(focus)
-        {
-            return None;
-        }
-        Some(Selection {
-            start: start as isize,
-            length: (end - start) as isize,
-            text,
-        })
-    }
+    Selection::read_utf16(
+        expected,
+        || {
+            let (start, end) = selection_offsets(focus)?;
+            Some((
+                isize::try_from(start).ok()?,
+                isize::try_from(end.checked_sub(start)?).ok()?,
+            ))
+        },
+        |length| unsafe {
+            let selections = pattern.GetSelection().ok()?;
+            if selections.Length().ok()? != 1 {
+                return None;
+            }
+            // One extra character catches a longer selection even when
+            // its prefix is identical. The native range is bounded above.
+            let native_text = selections
+                .GetElement(0)
+                .ok()?
+                .GetText(length as i32 + 1)
+                .ok()?;
+            if Windows::focus() != Some(focus) || !writable(focus) {
+                return None;
+            }
+            String::try_from(&native_text).ok()
+        },
+    )
 }
 
 pub(super) fn replace(
@@ -376,9 +376,13 @@ pub(super) fn replace(
     text: &str,
     generation: u64,
 ) -> Option<Selection> {
-    replace_verified(focus, expected, text, || {
-        engine.replacement_valid_for(generation, &focus)
-    })
+    replace_verified(
+        focus,
+        expected,
+        text,
+        || engine.replacement_valid_for(generation, &focus),
+        || engine.selection_current(generation, &focus),
+    )
 }
 
 fn replace_verified(
@@ -386,24 +390,17 @@ fn replace_verified(
     expected: &Selection,
     text: &str,
     valid: impl Fn() -> bool,
+    current: impl FnOnce() -> bool,
 ) -> Option<Selection> {
-    if text.is_empty()
-        || text.len() > MAX_SELECTION_BYTES
-        || text.contains('\0')
-        || selection(focus).as_ref() != Some(expected)
-    {
+    if text.is_empty() || text.len() > MAX_SELECTION_BYTES || text.contains('\0') {
         return None;
     }
     let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
     let end = expected.start.checked_add(wide.len() as isize - 1)?;
-    // Focus validation can block while the selection moves inside the same control.
+    // Read both the range and its text after the blocking focus query.
     if !valid()
-        || !writable(focus)
-        || range(focus)?
-            != (
-                expected.start as u32,
-                (expected.start + expected.length) as u32,
-            )
+        || read_selection(focus, Some((expected.start, expected.length))).as_ref() != Some(expected)
+        || !current()
     {
         return None;
     }
@@ -419,8 +416,8 @@ fn replace_verified(
         return None;
     }
     message(focus, EM_SETSEL as u32, expected.start as usize, end)?;
-    let after = selection(focus)?;
-    (after.start == expected.start && after.text == text).then_some(after)
+    let after = read_selection(focus, Some((expected.start, end - expected.start)))?;
+    (after.text == text).then_some(after)
 }
 
 /// A UIA character can span multiple UTF-16 units. Check the resolved text
@@ -719,16 +716,38 @@ mod tests {
         let before = selection(focus)
             .expect("native Edit must expose its selected text; keep this test in foreground");
         assert_eq!(before.text, "akuo");
-        assert!(replace_verified(focus, &before, "שלום", || false).is_none());
+        assert!(replace_verified(
+            focus,
+            &before,
+            "שלום",
+            || {
+                set_text("left acuo right");
+                message(focus, EM_SETSEL as u32, 5, 9).unwrap();
+                true
+            },
+            || true
+        )
+        .is_none());
+        assert_eq!(selection(focus).unwrap().text, "acuo");
+        set_text("left akuo right");
+        message(focus, EM_SETSEL as u32, 5, 9).unwrap();
+        assert!(replace_verified(focus, &before, "שלום", || true, || false).is_none());
+        assert!(replace_verified(focus, &before, "שלום", || false, || true).is_none());
         assert_eq!(selection(focus).as_ref(), Some(&before));
         for move_after_write in [false, true] {
             let validated = std::cell::Cell::new(false);
-            assert!(replace_verified(focus, &before, "שלום", || {
-                if validated.replace(true) == move_after_write {
-                    message(focus, EM_SETSEL as u32, 0, 4).unwrap();
-                }
-                true
-            })
+            assert!(replace_verified(
+                focus,
+                &before,
+                "שלום",
+                || {
+                    if validated.replace(true) == move_after_write {
+                        message(focus, EM_SETSEL as u32, 0, 4).unwrap();
+                    }
+                    true
+                },
+                || true
+            )
             .is_none());
             assert_eq!(selection_offsets(focus), Some((0, 4)));
             assert_eq!(
@@ -742,10 +761,11 @@ mod tests {
             set_text("left akuo right");
             message(focus, EM_SETSEL as u32, 5, 9).unwrap();
         }
-        let after = replace_verified(focus, &before, "שלום", || true).expect("native replacement");
-        assert!(replace_verified(focus, &before, "stale", || true).is_none());
+        let after =
+            replace_verified(focus, &before, "שלום", || true, || true).expect("native replacement");
+        assert!(replace_verified(focus, &before, "stale", || true, || true).is_none());
         assert_eq!(
-            replace_verified(focus, &after, &before.text, || true).as_ref(),
+            replace_verified(focus, &after, &before.text, || true, || true).as_ref(),
             Some(&before)
         );
         unsafe {

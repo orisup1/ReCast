@@ -1,7 +1,7 @@
 //! Geometry stays native. The engine decides which characters changed and
 //! what the next undo gesture would restore, using only the verified edit.
 use super::{reading, LastFix, Platform, Selection, DOUBLE_TAP_WINDOW};
-use crate::types::{Language, MAX_WORD_KEYS};
+use crate::types::{hidden_control, Language, MAX_WORD_KEYS};
 use std::time::{Duration, Instant};
 
 pub struct UndoPreview {
@@ -43,7 +43,10 @@ impl Feedback {
         undo: bool,
         switched: Option<Language>,
     ) -> Option<Self> {
-        if start < 0 {
+        if start < 0
+            || text.chars().any(hidden_control)
+            || spelling_from.is_some_and(|word| word.chars().any(hidden_control))
+        {
             return None;
         }
         let (prefix, word) = crate::platform::correction_word(text)?;
@@ -82,14 +85,14 @@ impl Feedback {
         if fix.converts_on_double_tap()
             || fix.restore.len() > MAX_WORD_KEYS
             || word.chars().count() > MAX_WORD_KEYS
-            || word.contains(['\n', '\r'])
+            || fix.suffix.chars().any(hidden_control)
         {
             return None;
         }
         let original = reading::<P>(&fix.restore, fix.restore_layout);
         if original.is_empty()
             || original.chars().count() != fix.restore.len()
-            || original.chars().any(char::is_control)
+            || original.chars().any(hidden_control)
             || original == word
         {
             return None;
@@ -197,6 +200,22 @@ fn deletion_neighbor(after: &str, prefix: usize) -> Vec<(usize, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlays_refuse_hidden_text_in_either_direction() {
+        for text in [
+            "ab\u{202e}cd",
+            "\u{2068}word",
+            "ש\u{200b}לום",
+            "abc\tdef",
+            "abc\0def",
+        ] {
+            assert!(Feedback::edit(0, text, None, false, None).is_none());
+            assert!(Feedback::edit(0, "word", Some(text), false, None).is_none());
+        }
+        let marked = Feedback::edit(0, "שָׁלוֹם!", None, false, None).unwrap();
+        assert_eq!(marked.ranges[0].text, "שָׁלוֹם");
+    }
 
     #[test]
     fn spelling_marks_only_changes_and_respects_native_offsets() {

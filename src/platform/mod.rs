@@ -73,18 +73,18 @@ fn replay_keeps_matching_letters_for_correction_completion_and_undo() {
 /// Keep surrogate pairs together and give each payload its own press/release pair.
 #[cfg(any(target_os = "macos", test))]
 fn unicode_text_events(text: &str, mut emit: impl FnMut(&[u16], bool) -> Option<()>) -> Option<()> {
-    let utf16: Vec<u16> = text.encode_utf16().collect();
-    let mut remaining = utf16.as_slice();
-    while !remaining.is_empty() {
-        let mut count = remaining.len().min(20);
-        if count < remaining.len() && (0xd800..=0xdbff).contains(&remaining[count - 1]) {
-            count -= 1;
+    // Quartz accepts at most 20 UTF-16 units per event. Encode only one
+    // payload ahead so an interrupted expansion leaves no large temporary.
+    let mut payload = [0u16; 20];
+    let mut chars = text.chars().peekable();
+    while chars.peek().is_some() {
+        let mut used = 0;
+        while let Some(ch) = chars.next_if(|c| used + c.len_utf16() <= payload.len()) {
+            used += ch.encode_utf16(&mut payload[used..]).len();
         }
-        let (chunk, tail) = remaining.split_at(count);
         for down in [true, false] {
-            emit(chunk, down)?;
+            emit(&payload[..used], down)?;
         }
-        remaining = tail;
     }
     Some(())
 }
@@ -126,6 +126,21 @@ fn quartz_text_events_preserve_long_strings_and_surrogate_boundaries() {
                 .collect();
             assert_eq!(String::from_utf16(&received).unwrap(), text);
         }
+    }
+}
+
+#[test]
+fn quartz_stops_at_the_first_refused_event() {
+    let text = format!("{}🙂{}", "א".repeat(19), "abc🙂".repeat(16_384));
+    for stop in 1..=6 {
+        let mut calls = 0;
+        assert!(unicode_text_events(&text, |payload, _| {
+            calls += 1;
+            assert!(String::from_utf16(payload).is_ok());
+            (calls != stop).then_some(())
+        })
+        .is_none());
+        assert_eq!(calls, stop);
     }
 }
 

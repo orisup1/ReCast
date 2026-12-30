@@ -345,6 +345,47 @@ class InterruptedEditTests(unittest.TestCase):
             self.assertEqual(target.value, 'left receive Next')
             self.assertEqual(started, [])
 
+    def test_selection_query_may_replace_the_original_after_insertion(self):
+        for old, new in [('akuo', 'HOST'), ('שלום', 'אבגד')]:
+            with self.subTest(changed=old):
+                target = Target()
+                offsets = target.selection_offsets
+                intermediate = 'left שלוםakuo right'
+
+                def commit():
+                    if target.value == intermediate:
+                        target.value = intermediate.replace(old, new)
+                    return offsets()
+
+                target.selection_offsets = commit
+                self.assertFalse(replace_selection(target, target.selection(), 'שלום', lambda: True))
+                self.assertEqual(target.deleted, [])
+                self.assertEqual(target.value, intermediate.replace(old, new))
+
+    def test_caret_query_after_deletion_must_not_override_a_user_edit(self):
+        for event in ['selection', 'composition', 'move']:
+            with self.subTest(event=event):
+                target = SuffixTarget('keyboard')
+                # This provider does not update the caret on deletion.
+                target.delete = Target.delete.__get__(target)
+                target.set_caret = Mock(return_value=True)
+                caret = target.caret
+
+                def interrupt():
+                    position = caret()
+                    if target.value == 'keyboad':
+                        if event == 'selection':
+                            target.select(0, 2)
+                        elif event == 'composition':
+                            target.value = 'changed'
+                        else:
+                            target.position = 2
+                    return position
+
+                target.caret = interrupt
+                self.assertFalse(replace_suffix(target, 'keyboard', 'keyboad', lambda: True))
+                target.set_caret.assert_not_called()
+
     def test_composition_changes_selection_text_without_moving_offsets(self):
         target = Target()
         read = target.text

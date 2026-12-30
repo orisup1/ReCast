@@ -214,7 +214,7 @@ impl Platform for Mac {
         }
     }
     fn selection(focus: &Focus) -> Option<engine::Selection> {
-        selected_text(focus)
+        selected_text(focus, None)
     }
     fn replace_selection(
         engine: &Engine<Self>,
@@ -1642,73 +1642,23 @@ fn read_ax_attribute(focus: &Focus, name: &str) -> Result<core_foundation::base:
     }
 }
 
-fn selected_text(focus: &Focus) -> Option<engine::Selection> {
+fn selected_text(focus: &Focus, expected: Option<(isize, isize)>) -> Option<engine::Selection> {
     use core_foundation::string::CFString;
-    read_selection(
-        || selected_range(focus),
-        || {
+    engine::Selection::read_utf16(
+        expected,
+        || selected_range(focus).map(|range| (range.location, range.length)),
+        |length| {
             let string = ax_attribute(focus, "AXSelectedText")?.downcast::<CFString>()?;
-            (string.char_len() <= engine::MAX_SELECTION_BYTES as isize).then(|| string.to_string())
+            if string.char_len() != length
+                || (expected.is_some()
+                    && (Mac::focus_for_replacement(focus).as_ref() != Some(focus)
+                        || !Mac::replacement_allowed()))
+            {
+                return None;
+            }
+            Some(string.to_string())
         },
     )
-}
-
-/// AX exposes the range and its text separately. A same-length selection
-/// elsewhere must not inherit text read from the previous selection.
-fn read_selection(
-    mut range: impl FnMut() -> Option<core_foundation_sys::base::CFRange>,
-    text: impl FnOnce() -> Option<String>,
-) -> Option<engine::Selection> {
-    let before = range()?;
-    if !(1..=engine::MAX_SELECTION_BYTES as isize).contains(&before.length) {
-        return None;
-    }
-    let text = text()?;
-    let after = range()?;
-    if text.len() > engine::MAX_SELECTION_BYTES
-        || before.location != after.location
-        || before.length != after.length
-        || before.length as usize != text.encode_utf16().count()
-    {
-        return None;
-    }
-    Some(engine::Selection {
-        start: before.location,
-        length: before.length,
-        text,
-    })
-}
-
-#[test]
-fn selection_reads_require_stable_utf16_offsets() {
-    use core_foundation_sys::base::CFRange;
-    let original = CFRange {
-        location: 5,
-        length: 6,
-    };
-    let text = || Some("שלום🙂".to_owned());
-    assert_eq!(read_selection(|| Some(original), text).unwrap().start, 5);
-    for changed in [
-        None,
-        Some(CFRange {
-            location: 6,
-            ..original
-        }),
-        Some(CFRange {
-            length: 5,
-            ..original
-        }),
-    ] {
-        let mut ranges = [Some(original), changed].into_iter();
-        assert!(read_selection(|| ranges.next().unwrap(), text).is_none());
-    }
-    for length in [0, engine::MAX_SELECTION_BYTES as isize + 1] {
-        assert!(read_selection(
-            || Some(CFRange { length, ..original }),
-            || panic!("unexpected text read")
-        )
-        .is_none());
-    }
 }
 
 fn replace_selected_text(
@@ -1750,11 +1700,12 @@ fn replace_selected_text(
         let value = CFType::wrap_under_create_rule(value);
         let replacement = CFString::new(text);
         let end = range.location.checked_add(range.length)?;
-        if Mac::selection(focus).as_ref() != Some(expected)
-            || !engine.replacement_valid_for(generation, focus)
-            || selected_range(focus).is_none_or(|current| {
-                current.location != expected.start || current.length != expected.length
-            })
+        // The host can replace a selection with different text at exactly
+        // the same offsets while focus validation waits for accessibility.
+        if !engine.replacement_valid_for(generation, focus)
+            || selected_text(focus, Some((expected.start, expected.length))).as_ref()
+                != Some(expected)
+            || !engine.selection_current(generation, focus)
         {
             return None;
         }
@@ -1792,7 +1743,8 @@ fn replace_selected_text(
             length: range.length,
             text: text.to_owned(),
         };
-        (Mac::selection(focus).as_ref() == Some(&after)).then_some(after)
+        (selected_text(focus, Some((after.start, after.length))).as_ref() == Some(&after))
+            .then_some(after)
     }
 }
 

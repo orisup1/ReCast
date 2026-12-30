@@ -18,6 +18,79 @@ pub struct Selection {
     pub text: String,
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+impl Selection {
+    /// AX and UI Automation expose text separately from the native range.
+    /// During a retry or readback, reject a moved range before reading it.
+    /// Recheck offsets after the provider returns, including any focus query.
+    pub(crate) fn read_utf16(
+        expected: Option<(isize, isize)>,
+        mut range: impl FnMut() -> Option<(isize, isize)>,
+        read: impl FnOnce(isize) -> Option<String>,
+    ) -> Option<Self> {
+        let (start, length) = range()?;
+        if start < 0
+            || !(1..=MAX_SELECTION_BYTES as isize).contains(&length)
+            || start.checked_add(length).is_none()
+            || expected.is_some_and(|span| span != (start, length))
+        {
+            return None;
+        }
+        let text = read(length)?;
+        if text.len() > MAX_SELECTION_BYTES
+            || text.contains('\0')
+            || text.encode_utf16().count() != length as usize
+            || range()? != (start, length)
+        {
+            return None;
+        }
+        Some(Self {
+            start,
+            length,
+            text,
+        })
+    }
+}
+
+#[test]
+fn selection_reads_require_stable_utf16_offsets() {
+    let original = (5, 6);
+    let text = |units| {
+        assert_eq!(units, 6);
+        Some("שלום🙂".to_owned())
+    };
+    assert_eq!(
+        Selection::read_utf16(None, || Some(original), text)
+            .unwrap()
+            .start,
+        5
+    );
+    for changed in [None, Some((6, 6)), Some((5, 5))] {
+        let mut ranges = [Some(original), changed].into_iter();
+        assert!(Selection::read_utf16(Some(original), || ranges.next().unwrap(), text).is_none());
+    }
+    for value in ["שלום", "abcde\0", "abcdefg"] {
+        assert!(Selection::read_utf16(None, || Some(original), |_| Some(value.into())).is_none());
+    }
+}
+
+#[test]
+fn selection_read_skips_unrelated_or_invalid_ranges() {
+    for (expected, span) in [
+        (Some((5, 6)), (6, 6)),
+        (Some((5, 6)), (5, 5)),
+        (None, (-1, 6)),
+        (None, (5, 0)),
+        (None, (isize::MAX, 1)),
+        (None, (5, MAX_SELECTION_BYTES as isize + 1)),
+    ] {
+        assert!(
+            Selection::read_utf16(expected, || Some(span), |_| panic!("unexpected text read"))
+                .is_none()
+        );
+    }
+}
+
 /// A page always includes the original as its last choice.
 #[derive(Debug, PartialEq)]
 pub struct Preview {

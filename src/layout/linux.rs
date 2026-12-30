@@ -1063,11 +1063,11 @@ mod hypr {
 /// The protocol is small enough to speak directly, and worth speaking directly
 /// for the same reason Hyprland's is: `swaymsg` is a process launch per query,
 /// on the thread a correction is waiting on. A message is the six bytes
-/// `i3-ipc`, a little-endian payload length, a little-endian type, then the
+/// `i3-ipc`, a native-endian payload length, a native-endian type, then the
 /// payload; the reply has the same shape.
 mod sway {
     use crate::types::Language;
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::unix::net::UnixStream;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1075,12 +1075,13 @@ mod sway {
 
     use super::INJECTOR;
 
-    const MAGIC: &[u8; 6] = b"i3-ipc";
+    use super::super::reply::{sway_message, SWAY_MAGIC};
+
+    const INPUT_EVENT: u32 = 0x8000_0015;
     const RUN_COMMAND: u32 = 0;
     const SUBSCRIBE: u32 = 2;
     const GET_INPUTS: u32 = 100;
     const IO_TIMEOUT: Duration = Duration::from_millis(250);
-    const MAX_REPLY_BYTES: usize = 16 * 1024 * 1024;
 
     fn socket_path() -> Option<PathBuf> {
         // Recheck availability so an initial startup race is recoverable.
@@ -1097,53 +1098,11 @@ mod sway {
 
     fn send(stream: &mut UnixStream, kind: u32, payload: &str) -> Option<()> {
         let mut message = Vec::with_capacity(14 + payload.len());
-        message.extend_from_slice(MAGIC);
+        message.extend_from_slice(SWAY_MAGIC);
         message.extend_from_slice(&(payload.len() as u32).to_ne_bytes());
         message.extend_from_slice(&kind.to_ne_bytes());
         message.extend_from_slice(payload.as_bytes());
         stream.write_all(&message).ok()
-    }
-
-    /// Read one whole message off the stream.
-    ///
-    /// The header is fixed-width and the length in it is what says how much more
-    /// to read — a `read_to_string` here would block until sway closed the
-    /// connection, which it does not do between messages. Shared with the event
-    /// stream, where that property is the point rather than a hazard.
-    fn recv(stream: &mut impl Read) -> Option<String> {
-        let mut header = [0u8; 14];
-        stream.read_exact(&mut header).ok()?;
-        if &header[..6] != MAGIC {
-            return None;
-        }
-        let len = u32::from_ne_bytes(header[6..10].try_into().ok()?) as usize;
-        if len > MAX_REPLY_BYTES {
-            return None;
-        }
-        let mut body = vec![0u8; len];
-        stream.read_exact(&mut body).ok()?;
-        String::from_utf8(body).ok()
-    }
-
-    #[test]
-    fn oversized_replies_are_rejected_without_consuming_the_body() {
-        let (mut client, mut server) = UnixStream::pair().unwrap();
-        let header = |len: u32| {
-            [
-                MAGIC.as_slice(),
-                &len.to_ne_bytes(),
-                &GET_INPUTS.to_ne_bytes(),
-            ]
-            .concat()
-        };
-        server
-            .write_all(&header(MAX_REPLY_BYTES as u32 + 1))
-            .unwrap();
-        server.write_all(&header(2)).unwrap();
-        server.write_all(b"[]").unwrap();
-        server.shutdown(std::net::Shutdown::Write).unwrap();
-        assert_eq!(recv(&mut client), None);
-        assert_eq!(recv(&mut client).as_deref(), Some("[]"));
     }
 
     fn request(kind: u32, payload: &str) -> Option<String> {
@@ -1155,7 +1114,7 @@ mod sway {
         let deadline = Instant::now() + timeout;
         stream.set_write_timeout(Some(timeout)).ok()?;
         send(&mut stream, kind, payload)?;
-        recv(&mut super::super::reply::Reply(&stream, deadline))
+        sway_message(&mut super::super::reply::Reply(&stream, deadline), kind)
     }
 
     fn succeeded(reply: &serde_json::Value) -> bool {
@@ -1219,9 +1178,11 @@ mod sway {
         send(&mut stream, SUBSCRIBE, "[\"input\"]")?;
         // sway replies to the subscription itself before any event; reading it
         // here keeps the iterator's messages aligned with actual events.
-        let reply =
-            serde_json::from_str(&recv(&mut super::super::reply::Reply(&stream, deadline))?)
-                .ok()?;
+        let reply = serde_json::from_str(&sway_message(
+            &mut super::super::reply::Reply(&stream, deadline),
+            SUBSCRIBE,
+        )?)
+        .ok()?;
         if !succeeded(&reply) {
             return None;
         }
@@ -1240,6 +1201,10 @@ mod sway {
         });
         assert!(wait.recv_timeout(Duration::from_secs(2)).unwrap());
         worker.join().unwrap();
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        send(&mut server, INPUT_EVENT, r#"{"success":true}"#).unwrap();
+        assert!(subscribe_on(client, IO_TIMEOUT).is_none());
 
         let (client, mut server) = UnixStream::pair().unwrap();
         send(&mut server, SUBSCRIBE, r#"{"success" : true}"#).unwrap();
@@ -1261,7 +1226,7 @@ mod sway {
 
         fn next(&mut self) -> Option<()> {
             loop {
-                let body = recv(&mut self.stream)?;
+                let body = sway_message(&mut self.stream, INPUT_EVENT)?;
                 if body.contains("xkb_layout") {
                     return Some(());
                 }

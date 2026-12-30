@@ -37,6 +37,8 @@ appears when the keyboard switches.
 With the default shortcuts, tap **Ctrl** once to see the original word in amber
 without editing anything. Tap again within 500 ms to undo. Amber briefly marks
 the restored word. The optional single-tap undo shortcut skips the preview.
+ReCast skips visual feedback for text containing control characters or hidden
+direction markers. This display check leaves the underlying undo action alone.
 
 The tint fades within 650 ms, sooner if you keep typing. With reduced motion
 enabled, supported desktops show a brief static cue. All indicators let clicks
