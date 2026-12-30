@@ -6,7 +6,7 @@
 
 ReCast runs in the background and fixes English/Hebrew keyboard-layout mistakes
 as you type. It switches layouts and replaces the mistyped word, corrects English
-and Hebrew spelling, and offers word completion and custom abbreviations.
+and Hebrew spelling, and offers word and phrase completion and custom abbreviations.
 Everything runs locally, with dictionaries embedded in the executable. Your
 clipboard is never touched.
 
@@ -306,7 +306,7 @@ layout conversion can still use the latest fully tracked finished word.
 | --- | --- |
 | Keep the current word once | Hold either **Shift** and press **Space**. Skips automatic correction and expansion for this occurrence only. On macOS this also dismisses a pending preview. |
 | Request spelling alternatives | Tap **Left Shift** before or after Space; on macOS, preview choices in a quiet caret strip, repeat to advance, type or Space to accept. Windows/Linux cycle replacements directly. |
-| Complete an English or Hebrew word | Tap your completion key (**Right Shift** by default) before or after Space. On macOS, preview choices; repeat to advance, type or Space to accept. Windows/Linux cycle replacements directly. |
+| Complete an English or Hebrew word or phrase | Tap your completion key (**Right Shift** by default) before or after Space. On macOS, preview choices, repeat to advance, then type or press Space to accept. Windows/Linux cycle replacements directly. |
 | Reconsider an unchanged word | Tap **Ctrl twice** immediately, before or after its Space |
 | Rescue selected text (supported controls) | Select text in an editable field, then tap **Ctrl twice**; repeat to restore it |
 | Convert an unchanged last word to the other layout | Tap **Ctrl twice within half a second**, even for unknown words |
@@ -389,6 +389,39 @@ can leave both texts rather than risk deleting the original. See the
 [integration limits](integrations/README.md).
 App exclusions, pause/disabled state, and Secure Input still apply.
 
+**Complete a phrase**
+
+Type `Good`, press **Space**, then tap **Right Shift**. The first choice is
+`Good morning`. On macOS, start typing the next word to accept the highlight.
+Windows and Linux insert the choice immediately. The space you already typed
+stays after the phrase. Double-tap **Ctrl** to undo the whole completion.
+
+| Type | Request completion | First choice | Second choice |
+| --- | --- | --- | --- |
+| `Good` | Before Space | `Goodbye` | `Good morning` |
+| `Good` | After Space | `Good morning` | `Goodbye` |
+| `תודה` | After Space | `תודה רבה` | `תודיע` |
+| `keyb` | Before Space | `keyboard` | `keyboard layout` |
+
+These examples use the default settings and bundled vocabulary.
+**Settings > General > Live preview** shows the first page after Space
+for `good` and `תודה`.
+
+The [phrase list](src/complete/phrases.txt) covers conversation, correspondence
+and technical terms in both languages. In Full correction mode ReCast can use
+the words you just typed to finish a longer phrase. For example, after
+`let me` and Space, the choice `me know` completes `let me know`. Only the word
+at the cursor changes. Manual only mode offers phrases without using earlier
+words. No phrase appears automatically when you press Space.
+
+Before Space, the leading word stays first when one is available. A literal
+prefix of at least four letters can also offer a phrase beginning with that
+leading word. After Space, an exact phrase starter takes priority. A configured
+abbreviation for the same input takes precedence in either position. Phrase
+suggestions respect the minimum completion length and use the current language.
+To keep word completion and abbreviations alone, turn off **Suggest common
+phrases** in General or set `phrase_completion = false`.
+
 **Rescue mixed English and Hebrew text**
 
 Turn on **Settings > Shortcuts > Smart selection rescue**. Select a passage
@@ -450,9 +483,10 @@ Queued input that changes the cursor or makes the text unknown clears that conte
 
 The macOS/Windows tray opens a native **Settings** window with General, Shortcuts,
 Applications, and Word rules sections. General offers language preference,
-spelling, completion, spelling sensitivity, and Start at login. Sensitivity ranges from no automatic
-spelling edits to Conservative (one edit), Balanced (two), and Flexible (three);
-shorter words still have stricter limits. The status submenu suggests Conservative
+spelling, completion, **Suggest common phrases**, **Fix merged words**, spelling sensitivity, and Start at login.
+Sensitivity ranges from no automatic spelling edits to Conservative (one edit),
+Balanced (two), and Flexible (three). Shorter words still have stricter limits.
+The status submenu suggests Conservative
 spelling if you undo at least five automatic spelling corrections and those undos
 account for at least a third of this session’s spelling corrections. Layout-only
 changes, abbreviation expansions, and completion choices don’t count.
@@ -481,6 +515,9 @@ recast -g              # Terminal dashboard (Linux/Windows)
 recast -w              # Control window (Linux only)
 recast --stop          # Linux/macOS; on Windows, quit from the tray
 recast --status        # Running state and configuration diagnostics
+recast --complete "keyb" --layout en # Preview the first page before Space
+recast --complete "תודה" --layout he --after-space # Preview after Space
+recast --complete "me" --layout en --context "let" --after-space
 recast --explain "recieve" --layout en  # Preview a correction without typing
 recast --explain "akuoguko" --layout en # Preview a layout change and a missing space
 recast --explain=--quiet --layout en    # Preview text beginning with two hyphens
@@ -543,6 +580,13 @@ Keep only the header to leave the draft unchanged. Checks cover retained
 suggestions only, so use the same draft throughout. Keep the output path
 separate from the input because shell redirection truncates the output file.
 
+`--complete` shows the first page of choices for one visible word or prefix,
+including the layout of each choice. Add `--after-space` to preview completion
+for the finished word. Supply preceding words separately with `--context`.
+This offline preview assumes Full correction mode and uses the supplied word
+as written, even if an automatic correction would normally change it.
+It does not capture keys, edit a document or train personalization.
+
 `--explain` accepts one visible word with optional trailing punctuation and requires
 an explicit `en` or `he` layout. It reports the replacement, planner operation,
 layout evidence, spelling candidates, and protection or rejection reasons,
@@ -594,7 +638,7 @@ to single-tap undo in Settings.
 | Windows | `%APPDATA%\recast\` |
 
 Live UI settings save to `config.toml` and apply immediately. Changing spelling,
-merged words, completion, smart selection rescue, or language preference cancels
+merged words, word or phrase completion, smart selection rescue, or language preference cancels
 pending corrections and previews.
 Manual edits to that file require a restart. If a pending edit conflicts with a change in the UI,
 ReCast keeps the file intact and asks you to restart. Environment variables
@@ -610,6 +654,7 @@ Keys are environment names lowercased without `RECAST_`; for example,
 prefer = "balanced" # balanced (default), english, or hebrew
 spell_dist = 1      # Single-edit spelling fixes (default ceiling: 3)
 complete = true    # Completion and abbreviations (default: true)
+phrase_completion = true # Include common phrases in completion (default: true)
 smart_selection = true # Rescue only likely wrong-layout words in selections (default: false)
 split = true       # Restore spaces and check merged-word endings (default: true)
 personal = false   # Persistent personalization (default: false)
@@ -981,6 +1026,15 @@ the same evidence thresholds and raw dictionary/top-20,000 frequency trust.
 For example, `for` after `task` ranks `force` ahead of `forget`. Eligible weights
 are prepared at build time and cached for the previous finished word; overlapping
 phrase sources use their maximum weight.
+
+Missing-space correction uses a separate index built from `src/intent_counts.tsv`,
+`src/phrases.tsv`, and [reviewed phrases](src/dictionary/spacing.txt). Measured
+phrases need a unique segmentation, at least six letters, common component
+words, and at least five occurrences. Automatic correction requires at least
+15 occurrences for two words or eight for longer phrases. Measured phrases
+that resemble a common word stay in manual suggestions. The
+[spacing tests](src/dictionary/spacing.rs) replay every indexed form through
+the offline preview.
 
 Automatic spelling and explicit suggestions also recognize common English and
 Hebrew requests. For example, `send me the lnik` can become `send me the link`

@@ -51,6 +51,8 @@ pub struct Config {
     /// and abbreviations from `<config>/recast/abbrev.txt` expand when a word
     /// is finished.
     pub complete_enabled: bool,
+    /// Include common phrases in explicit completion requests.
+    pub phrase_completion: bool,
     /// Shortest partial word the completer will finish. Two-letter prefixes
     /// use exact matches; edited-prefix recovery requires more letters.
     pub complete_min_len: usize,
@@ -82,6 +84,7 @@ impl Default for Config {
             spell_max_rank: DEFAULT_SPELL_MAX_RANK,
             spell_max_dist: DEFAULT_SPELL_MAX_DIST,
             complete_enabled: true,
+            phrase_completion: true,
             complete_min_len: DEFAULT_COMPLETE_MIN_LEN,
             complete_max_rank: DEFAULT_COMPLETE_MAX_RANK,
         }
@@ -89,6 +92,8 @@ impl Default for Config {
 }
 
 pub const MERGED_WORDS_HINT: &str = "Restore spaces in common phrases when spelling is on. Other merged words may be replaced by their corrected ending alone.";
+
+pub const PHRASE_COMPLETION_LABEL: &str = "Suggest common phrases";
 
 pub const MERGED_WORDS_LABEL: &str = "Fix merged words";
 
@@ -168,6 +173,7 @@ impl Config {
     /// RECAST_SPELL_DIST – maximum edit distance, 0 to 3 (default: 3; 0 disables).
     /// RECAST_COMPLETE   – set to `0` to disable auto-complete (default:
     ///                     enabled).
+    /// RECAST_PHRASE_COMPLETION – set to 0 for single words and abbreviations only.
     /// RECAST_COMPLETE_MIN  – shortest completable prefix (default: 2).
     /// RECAST_COMPLETE_RANK – worst frequency rank a completion may have
     ///                        (default: 100000).
@@ -200,6 +206,7 @@ impl Config {
             spell_max_rank: env_num("RECAST_SPELL_RANK", DEFAULT_SPELL_MAX_RANK),
             spell_max_dist: env_num("RECAST_SPELL_DIST", DEFAULT_SPELL_MAX_DIST),
             complete_enabled: crate::settings::flag("RECAST_COMPLETE", true),
+            phrase_completion: crate::settings::flag("RECAST_PHRASE_COMPLETION", true),
             complete_min_len: env_num("RECAST_COMPLETE_MIN", DEFAULT_COMPLETE_MIN_LEN),
             complete_max_rank: env_num("RECAST_COMPLETE_RANK", DEFAULT_COMPLETE_MAX_RANK),
             ..Self::default()
@@ -525,6 +532,7 @@ pub const BOOLEAN_KEYS: &[&str] = &[
     "RECAST_FREQ",
     "RECAST_SPELL",
     "RECAST_COMPLETE",
+    "RECAST_PHRASE_COMPLETION",
     "RECAST_DEBUG",
 ];
 
@@ -549,6 +557,7 @@ pub const ALL_KEYS: &[&str] = &[
     "RECAST_SPELL_RANK",
     "RECAST_SPELL_DIST",
     "RECAST_COMPLETE",
+    "RECAST_PHRASE_COMPLETION",
     "RECAST_COMPLETE_MIN",
     "RECAST_COMPLETE_RANK",
     "RECAST_INJECT_PRESS_GAP",

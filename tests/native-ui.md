@@ -40,6 +40,11 @@ it does not verify native drawing, privacy grants, focus, or display scaling.
    verify `how are you`. Try `תודהרבה` and `akuoguko`, then turn off **Fix merged
    words**. Check that the selected example stays unchanged and the preview
    explains why. Restore the original settings.
+   Turn on completion and **Suggest common phrases**. Choose the `good` and
+   `תודה` completion examples. Check the keyboard follows each example and the
+   first choices are `good morning` and `תודה רבה`. Turn phrases off and check
+   that word choices remain. Disable completion and check that the phrase
+   control becomes unavailable without losing its value. Restore both settings.
    Preview must not type, switch the OS layout, learn, or increment correction counts.
    Change sensitivity and preview again. Verify selection and results remain stable
    across tray refreshes. Check original/replacement alignment separately with
@@ -198,6 +203,26 @@ Linux Hyprland/GTK trials are recorded in `CORRECTION-UX.md` and `PERFORMANCE.md
 Other native desktops and Windows still require runtime checks. Cross-target
 compilation, engine simulations, and fixture checks must not be reported as
 native acceptance or measured end-to-end typing latency.
+
+### Phrase completion
+
+Use default settings with no custom rules for these examples.
+
+1. Type `Good`, press Space twice, then tap Right Shift. Check the first
+   choice reads `Good morning`. On macOS, ensure the document still reads
+   `Good` followed by two spaces. Type `team` to accept. On every platform
+   the two spaces should now separate `morning` and `team`. In a verified
+   editor, undo and check that both spaces and `team` survive.
+2. In Hebrew, type `תודה` and Space. Request completion. Look for `תודה רבה`
+   and `תודה מראש` on the first page. Cycle to the original, check the
+   layout stays Hebrew, then continue to the next page.
+3. In Full mode, type `let me` and Space. The first choice should complete
+   `let me know`. Repeat after clicking into a different field between
+   `let` and `me`. The second field must not inherit the continuation.
+4. Type `keyb` without Space. Check the first two choices are `keyboard`
+   and `keyboard layout`. Choose the phrase, press Space and undo. The
+   original prefix and one space should remain. In macOS previews also try
+   Escape and Enter before acceptance. Neither should insert a phrase.
 
 ### Two-field focus changes on Hyprland
 

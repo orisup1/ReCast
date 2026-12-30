@@ -1453,3 +1453,125 @@ fn spacing_previews_respect_limits_preferences_and_word_rules() {
         );
     }
 }
+
+#[test]
+fn completion_preview_uses_the_requested_position_layout_and_context() {
+    let home = tempfile::tempdir().unwrap();
+    let run = |args: &[&str], settings: &[(&str, &str)]| {
+        let result = fixture_command(env!("CARGO_BIN_EXE_recast"), home.path())
+            .args(args)
+            .env("RECAST_PERSONAL", "1")
+            .env("RECAST_RULE_STATS", "1")
+            .envs(settings.iter().copied())
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let good = ["--complete", "Good", "--layout", "en", "--after-space"];
+    let before = run(&good[..4], &[]);
+    let after = run(&good, &[]);
+    assert!(before.contains("2. \"Good morning\" (English)"), "{before}");
+    assert!(after.contains("1. \"Good morning\" (English)"), "{after}");
+    assert!(after.contains("Original: \"Good\""));
+    assert!(!after.contains("5. "));
+    let plain = run(&good, &[("RECAST_PHRASE_COMPLETION", "0")]);
+    assert!(!plain.contains("Good morning"));
+    assert!(plain.contains(before.lines().nth(1).unwrap()));
+    assert!(run(&good, &[("RECAST_COMPLETE", "0")]).contains("completion is off"));
+    assert!(run(&good, &[("RECAST_COMPLETE_MIN", "7")]).contains("No suggestions"));
+    for (word, lang, prior, expected) in [
+        ("תודה", "he", "", "תודה רבה"),
+        ("שבוע", "he", "סוף", "שבוע נעים"),
+        ("(Good!),", "en", "", "(Good morning!),"),
+        ("me", "en", "Please LET", "me know"),
+    ] {
+        let show = |context| {
+            run(
+                &[
+                    "--complete",
+                    word,
+                    "--layout",
+                    lang,
+                    "--context",
+                    context,
+                    "--after-space",
+                ],
+                &[],
+            )
+        };
+        let choices = show(prior);
+        assert!(choices.contains(&format!("1. {expected:?}")), "{choices}");
+        if !prior.is_empty() {
+            assert!(!show(&format!("{prior}\n")).contains(expected));
+        }
+    }
+    // These complete Hebrew words have no local word extensions. Keep the
+    // leading alternate-layout word before Space and the phrase after it.
+    for (word, phrase) in [("גם", "גם לך"), ("שם", "שם פרטי")] {
+        let args = ["--complete", word, "--layout", "he", "--after-space"];
+        let plain = run(&args[..4], &[("RECAST_PHRASE_COMPLETION", "0")]);
+        let before = run(&args[..4], &[]);
+        let after = run(&args, &[]);
+        assert_eq!(plain.lines().nth(1), before.lines().nth(1));
+        assert!(
+            before.contains(&format!("2. {phrase:?} (Hebrew)")),
+            "{before}"
+        );
+        assert!(
+            after.contains(&format!("1. {phrase:?} (Hebrew)")),
+            "{after}"
+        );
+    }
+    let partial = run(&["--complete=keyb", "--layout", "en"], &[]);
+    assert!(partial.contains("1. \"keyboard\"") && partial.contains("2. \"keyboard layout\""));
+    assert!(run(&["--complete", "לקטנם", "--layout", "he"], &[]).contains("\"keyboard\" (English)"));
+    #[cfg(unix)]
+    {
+        let dir = if cfg!(target_os = "macos") {
+            home.path().join("Library/Application Support/recast")
+        } else {
+            home.path().join("recast")
+        };
+        assert!(!dir.join("personal").exists());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("abbrev.txt"), "good = custom answer\n").unwrap();
+        let custom = run(&good, &[]);
+        assert!(custom.contains("1. \"Custom answer\""), "{custom}");
+        assert!(!custom.contains("Good morning"));
+        assert!(!dir.join("personal").exists());
+    }
+}
+
+#[test]
+fn completion_preview_rejects_ambiguous_or_unsupported_requests() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        &["--complete"][..],
+        &["--complete=good", "--layout", "fr"],
+        &["--complete=good", "--layout", "en", "--explain", "good"],
+        &["--complete", "good morning", "--layout", "en"],
+        &["--complete", "🙂", "--layout", "he"],
+        &[
+            "--complete",
+            "good",
+            "--layout",
+            "en",
+            "--after-space",
+            "--after-space",
+        ],
+        &["--explain", "good", "--layout", "en", "--after-space"],
+        &["--complete", "good", "--layout", "en", "--stop"],
+    ] {
+        let result = fixture_command(env!("CARGO_BIN_EXE_recast"), home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(result.stdout.is_empty());
+    }
+}

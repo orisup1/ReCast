@@ -131,12 +131,13 @@ impl Window {
                     break;
                 }
                 100 => control.set_enabled(self.form.checked(100)),
-                101 | 102 | 107 | 208 => crate::settings::set_live(
+                101 | 102 | 107 | 112 | 208 => crate::settings::set_live(
                     control,
                     match action {
                         101 => "spell",
                         102 => "complete",
                         107 => "split",
+                        112 => "phrase_completion",
                         _ => "smart_selection",
                     },
                     if self.form.checked(action) {
@@ -381,7 +382,7 @@ impl Window {
                     ),
                     (
                         202,
-                        "Complete a word · single tap",
+                        "Completion · single tap",
                         crate::config::MODIFIER_SHORTCUTS,
                         &config.completion_shortcut,
                         430.,
@@ -457,10 +458,11 @@ impl Window {
             scene.extend([
                 E::new(30, K::Label, sensitivity, [24.0, 264.0, content, 40.0]),
                 E::new(107, K::Check(config.split_enabled), crate::config::MERGED_WORDS_LABEL, [24.0, 304.0, column, 30.0]),
+                E::new(112, K::Check(config.phrase_completion), crate::config::PHRASE_COMPLETION_LABEL, [right, 304.0, column, 30.0]).enabled(config.complete_enabled),
                 E::new(34, K::Label, crate::config::MERGED_WORDS_HINT, [24.0, 336.0, content, 44.0]),
                 E::new(31, K::Heading, "Live preview", [24.0, 384.0, content, 28.0]),
                 E::new(110, K::Label, "Example word", [24.0, 424.0, column, 22.0]),
-                E::new(108, K::Choice(crate::explain::EXAMPLES.iter().map(|example| example.to_string()).collect(), self.example), "Example word", [24.0, 448.0, column, 32.0]),
+                E::new(108, K::Choice(crate::explain::EXAMPLES.iter().map(|example| example.label()).collect(), self.example), "Example word", [24.0, 448.0, column, 32.0]),
                 E::new(111, K::Label, "Keyboard layout", [right, 424.0, column, 22.0]),
                 E::new(109, K::Choice(vec!["English".into(), "Hebrew".into()], self.keyboard), "Preview keyboard layout", [right, 448.0, column, 32.0]),
                 E::new(32, K::Text("Live preview result"), &self.preview.text, [24.0, 490.0, content, 68.0]),

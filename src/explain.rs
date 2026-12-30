@@ -1,4 +1,4 @@
-//! Offline correction preview. Only the supplied text is inspected.
+//! Offline correction and completion previews. Only the supplied text is inspected.
 
 use crate::complete::PhraseContext;
 use crate::dictionary::{self, Fix, History, Run};
@@ -6,23 +6,106 @@ use crate::types::Language;
 
 const MAX_CONTEXT_WORDS: usize = 16;
 
-pub const EXAMPLES: &[&str] = &[
-    "recieve",
-    "xocmputer",
-    "akuo",
-    "thbyrbhy",
-    "תודדה",
-    "goodmorning",
-    "תודהרבה",
-    "howareyou",
-    "forthefirsttime",
-    "akuoguko",
+#[derive(Clone, Copy)]
+pub enum Example {
+    Correction(&'static str),
+    Completion(&'static str),
+}
+
+impl Example {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Correction(word) | Self::Completion(word) => word,
+        }
+    }
+
+    pub fn label(self) -> String {
+        match self {
+            Self::Correction(word) => word.to_owned(),
+            Self::Completion(word) => format!("{word} · Complete after Space"),
+        }
+    }
+}
+
+pub const EXAMPLES: &[Example] = &[
+    Example::Correction("recieve"),
+    Example::Correction("xocmputer"),
+    Example::Correction("akuo"),
+    Example::Correction("thbyrbhy"),
+    Example::Correction("תודדה"),
+    Example::Completion("good"),
+    Example::Completion("תודה"),
+    Example::Correction("goodmorning"),
+    Example::Correction("תודהרבה"),
+    Example::Correction("howareyou"),
+    Example::Correction("forthefirsttime"),
+    Example::Correction("akuoguko"),
 ];
 
 pub fn example_is_hebrew(index: usize) -> bool {
     EXAMPLES
         .get(index)
-        .is_some_and(|word| word.chars().any(|c| ('א'..='ת').contains(&c)))
+        .is_some_and(|example| example.word().chars().any(|c| ('א'..='ת').contains(&c)))
+}
+
+fn completion_page(
+    word: &str,
+    layout: Language,
+    context: Option<&str>,
+    finished: bool,
+) -> Result<Vec<(String, Language)>, String> {
+    let mut phrase = context.map_or_else(PhraseContext::default, |text| preceding_context(text).0);
+    if finished {
+        phrase.observe(word, false);
+    }
+    let before = context
+        .unwrap_or_default()
+        .rsplit(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+        .next()
+        .unwrap_or_default();
+    crate::platform::engine::preview_completions(word, layout, &phrase, before, finished)
+}
+
+fn example_result(example: Example, layout: Language) -> Result<String, String> {
+    let word = example.word();
+    if matches!(example, Example::Completion(_)) {
+        let config = crate::config::Config::global();
+        if !config.complete_enabled {
+            return Ok("Word completion is off.".into());
+        }
+        if config.completion_shortcut == "none" {
+            return Ok("Assign a completion key in Shortcuts to try this example.".into());
+        }
+        let choices = completion_page(word, layout, None, true)?;
+        if choices.is_empty() {
+            return Ok("No completion choices for this example.".into());
+        }
+        let choices = choices
+            .iter()
+            .map(|(text, _)| {
+                // A configured expansion can be much longer than the example field.
+                let mut chars = text.chars().filter(|&c| !crate::types::hidden_control(c));
+                let mut label: String = chars.by_ref().take(28).collect();
+                if chars.next().is_some() {
+                    label.push('…');
+                }
+                format!("\u{2068}{label}\u{2069}")
+            })
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        return Ok(format!(
+            "After \u{2068}{word}\u{2069} and Space, {}.\n{choices}",
+            config.completion_gesture()
+        ));
+    }
+    let (after, reason, _) = preview(word, layout, None)?;
+    if after == word {
+        Ok(format!("Unchanged · \u{2068}{word}\u{2069}\n{reason}"))
+    } else {
+        Ok(format!(
+            "\u{2068}{word}\u{2069} becomes \u{2068}{after}\u{2069}\n{reason}"
+        ))
+    }
 }
 
 /// Keep the dictionary off the UI thread. A newer selection replaces the
@@ -49,7 +132,7 @@ impl LivePreview {
             .is_some_and(|(i, h, old)| (*i, *h) == (index, hebrew) && Arc::ptr_eq(old, config))
         {
             self.request = Some((index, hebrew, Arc::clone(config)));
-            let word = EXAMPLES.get(index).copied().unwrap_or(EXAMPLES[0]);
+            let example = EXAMPLES.get(index).copied().unwrap_or(EXAMPLES[0]);
             let layout = if hebrew {
                 Language::Hebrew
             } else {
@@ -59,15 +142,7 @@ impl LivePreview {
             self.pending = Some(receive);
             self.text = "Checking example…".into();
             let _ = std::thread::Builder::new().spawn(move || {
-                let result = match preview(word, layout, None) {
-                    Ok((after, reason, _)) if after == word => {
-                        format!("Unchanged · \u{2068}{word}\u{2069}\n{reason}")
-                    }
-                    Ok((after, reason, _)) => {
-                        format!("\u{2068}{word}\u{2069} becomes \u{2068}{after}\u{2069}\n{reason}")
-                    }
-                    Err(error) => error,
-                };
+                let result = example_result(example, layout).unwrap_or_else(|error| error);
                 if send.send(result).is_ok() {
                     wake();
                 }
@@ -86,22 +161,30 @@ impl LivePreview {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut word = None;
+    let mut completion = false;
+    let mut finished = false;
     let mut layout = None;
     let mut context = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            option if word.is_none() && option.starts_with("--explain=") => {
-                word = option.strip_prefix("--explain=");
+            option
+                if word.is_none()
+                    && (option.starts_with("--explain=") || option.starts_with("--complete=")) =>
+            {
+                completion = option.starts_with("--complete=");
+                word = option.split_once('=').map(|(_, text)| text);
             }
-            "--explain" if word.is_none() => {
+            "--explain" | "--complete" if word.is_none() => {
+                completion = arg == "--complete";
                 word = Some(
                     args.next()
                         .map(String::as_str)
                         .filter(|value| !value.starts_with("--"))
-                        .ok_or("--explain requires a word")?,
+                        .ok_or_else(|| format!("{arg} requires a word"))?,
                 );
             }
+            "--after-space" if !finished => finished = true,
             "--layout" if layout.is_none() => {
                 layout = Some(
                     args.next()
@@ -119,11 +202,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("Unexpected preview option: {arg}")),
         }
     }
-    let word = word
-        .ok_or("Usage: recast --explain WORD --layout en|he [--context 'prior visible words']")?;
+    let word = word.ok_or("Supply --explain WORD or --complete WORD with --layout en|he")?;
+    if finished && !completion {
+        return Err("--after-space requires --complete".into());
+    }
     let current = match layout.map(String::as_str) {
         Some("en") => Language::English,
         Some("he") => Language::Hebrew,
+        _ if completion => return Err("--complete requires --layout en|he".into()),
         _ => return Err("--explain requires --layout en|he".into()),
     };
     if word.is_empty() || word.chars().any(char::is_whitespace) {
@@ -148,6 +234,26 @@ pub fn run(args: &[String]) -> Result<(), String> {
         crate::config::ALL_KEYS,
     ) {
         eprintln!("{complaint}");
+    }
+    if completion {
+        let choices = completion_page(word, current, context.map(String::as_str), finished)?;
+        let position = if finished {
+            "after Space"
+        } else {
+            "before Space"
+        };
+        println!("Completions for {word:?} in {current:?} {position}");
+        if !crate::config::Config::global().complete_enabled {
+            println!("Word completion is off.");
+        } else if choices.is_empty() {
+            println!("No suggestions.");
+        } else {
+            for (i, (choice, lang)) in choices.iter().enumerate() {
+                println!("{}. {choice:?} ({lang:?})", i + 1);
+            }
+            println!("Original: {word:?}");
+        }
+        return Ok(());
     }
     let (after, reason, details) = preview(word, current, context.map(String::as_str))?;
     println!(
@@ -283,7 +389,10 @@ mod tests {
         live.request = Some((0, false, Arc::clone(&config)));
         live.pending = Some(old_rx);
         let (wake, ready) = mpsc::channel();
-        let next = EXAMPLES.iter().position(|&word| word == "akuo").unwrap();
+        let next = EXAMPLES
+            .iter()
+            .position(|example| example.word() == "akuo")
+            .unwrap();
         live.update(next, false, &config, move || {
             let _ = wake.send(());
         });

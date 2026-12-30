@@ -958,6 +958,13 @@ impl<P: Platform> Engine<P> {
             }
         }
         if st.generation == generation {
+            // The physical keys before this write no longer describe the field.
+            // Do not use them to suggest a continuation on a later shortcut.
+            st.last_write = if verified && layout_stayed {
+                st.text_presses.wrapping_sub(buffered.len() as u64)
+            } else {
+                st.text_presses
+            };
             st.pending_learning = pending_learning;
             let accepted_offer = st.commit_offer(undo.as_ref(), &buffered);
             // Undo may refer to an older word; editing follows the last finished replayed word.

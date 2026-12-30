@@ -545,6 +545,12 @@ fn diagnostics(control: Option<&AppControl>) -> String {
     .unwrap();
     writeln!(
         out,
+        "    phrase completion    {}",
+        on_off(cfg.complete_enabled && cfg.phrase_completion),
+    )
+    .unwrap();
+    writeln!(
+        out,
         "    personalization      {}{}",
         on_off(cfg.personal_enabled),
         personal::data_dir()

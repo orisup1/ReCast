@@ -64,6 +64,8 @@ Options:
       --rescue-preview  List proposed layout edits from stdin as TSV
       --rescue      Fix likely wrong-layout words in mixed text from stdin
                     (UTF-8, up to 64 KiB). Write only the result to stdout.
+      --complete WORD --layout en|he [--after-space] [--context 'prior visible words']
+                    Show the first page of completion choices without typing
       --explain=--flag --layout en   Preview a literal command-line flag
       --explain WORD --layout en|he [--context 'prior visible words']
                     Preview one visible word using an explicit layout, then exit
@@ -99,6 +101,7 @@ Settings:
   RECAST_SPELL_RANK=n Worst frequency rank a suggestion may have (default 75000)
   RECAST_SPELL_DIST=n Maximum edit distance, 0 to 3 (0 disables; default 3)
   RECAST_COMPLETE=0   Disable completion and abbreviations
+  RECAST_PHRASE_COMPLETION=0  Omit common phrases from completion choices
   RECAST_COMPLETE_MIN=n  Shortest prefix that will be completed (default 2)
   RECAST_COMPLETE_RANK=n Worst frequency rank a completion may have (default 100000)
   RECAST_PERSONAL=1   Opt in to local word/correction/timing personalization;
@@ -146,6 +149,7 @@ scrambled, or if you want them faster and are willing to measure):
 Auto-complete:
   Default shortcuts (change in Settings or config.toml):
   Tap Right Shift before or after Space to complete the tracked word.
+  After Space, try good for good morning or תודה for תודה רבה.
   macOS previews choices first: type or Space to accept; Enter cancels.
   Four choices, then your original text; keep tapping for the next page.
   Tracked trailing spaces survive every choice and undo.
@@ -274,7 +278,11 @@ fn main() {
     }
     if args.iter().any(|arg| {
         arg.starts_with("--explain=")
-            || matches!(arg.as_str(), "--explain" | "--layout" | "--context")
+            || arg.starts_with("--complete=")
+            || matches!(
+                arg.as_str(),
+                "--explain" | "--complete" | "--after-space" | "--layout" | "--context"
+            )
     }) {
         if let Err(error) = explain::run(&args) {
             eprintln!("{error}");

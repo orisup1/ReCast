@@ -1,0 +1,301 @@
+# Explicit suggestions only. Put the most useful continuation first.
+# Each line must be a complete phrase, in a single script.
+
+# Conversation
+good morning
+good night
+good evening
+good afternoon
+good luck
+good to know
+good to see you
+great job
+great work
+happy birthday
+happy new year
+hello there
+hello everyone
+hey there
+how are you
+how is it going
+how about you
+how can I help
+how was your day
+what do you think
+what about you
+what time works for you
+when are you free
+where are you
+nice to meet you
+nice to see you
+no problem
+no worries
+no rush
+no thank you
+of course
+sounds good
+sounds like a plan
+makes sense
+that sounds good
+that makes sense
+that works for me
+on my way
+on the way
+running late
+see you soon
+see you tomorrow
+see you later
+see you then
+talk to you soon
+talk to you later
+take care
+have a nice day
+have a good weekend
+have a great day
+have a good one
+you are welcome
+you too
+well done
+welcome back
+get well soon
+congratulations on your new job
+
+# Correspondence
+thank you
+thank you very much
+thank you so much
+thank you for your help
+thank you for your time
+thanks again
+thanks for your help
+thanks in advance
+thanks a lot
+thanks for the update
+many thanks
+much appreciated
+best regards
+best wishes
+kind regards
+warm regards
+all the best
+looking forward to it
+looking forward to hearing from you
+looking forward to seeing you
+please let me know
+please find attached
+please take a look
+please keep me posted
+let me know
+let me check
+let me know what you think
+keep me posted
+feel free to reach out
+sorry for the delay
+sorry to hear that
+hope you are well
+hope this helps
+as soon as possible
+as discussed
+as requested
+at the moment
+at your convenience
+by the way
+by the end of the day
+can you help me
+can you send me
+could you please
+could you let me know
+do you have time
+do you want to
+for example
+for more information
+for your information
+in the meantime
+in my opinion
+in other words
+just in case
+just a moment
+long time no see
+next week
+next time
+right now
+so far so good
+
+# Work and technology
+artificial intelligence
+machine learning
+customer service
+customer support
+data analysis
+data science
+email address
+phone number
+first name
+last name
+full name
+file name
+error message
+keyboard layout
+keyboard shortcut
+operating system
+open source
+project manager
+public transport
+pull request
+code review
+source code
+software engineer
+technical support
+test case
+user interface
+user experience
+version control
+web browser
+working from home
+work from home
+
+# Hebrew conversation
+שלום לכולם
+שלום רב
+שלום עולם
+היי לכולם
+בוקר טוב
+בוקר טוב לכולם
+בוקר אור
+צהריים טובים
+אחר צהריים טובים
+ערב טוב
+לילה טוב
+שבת שלום
+שבת שלום לכולם
+שבוע טוב
+שבוע טוב לכולם
+סוף שבוע נעים
+סוף שבוע טוב
+חג שמח
+חג שמח לכולם
+שנה טובה
+שנה טובה ומתוקה
+יום טוב
+יום הולדת שמח
+יום נפלא
+מזל טוב
+מזל טוב ליום ההולדת
+עד מאה ועשרים
+כל הכבוד
+כל טוב
+בהצלחה רבה
+בהצלחה לכולם
+ברוך הבא
+ברוכה הבאה
+ברוכים הבאים
+בריאות שלמה
+רפואה שלמה
+מה שלומך
+מה נשמע
+מה קורה
+מה העניינים
+מה דעתך
+מה שלומכם
+איך הולך
+איך היה
+איך אפשר לעזור
+מתי נוח לך
+איפה אתה
+איפה את
+הכל בסדר
+בסדר גמור
+אין בעיה
+אין צורך
+אין לי מושג
+אני בדרך
+אני מגיע
+אני מגיעה
+אני לא יודע
+אני לא יודעת
+אני אוהב אותך
+אני אוהבת אותך
+נעים מאוד
+נעים להכיר
+כיף לשמוע
+נשמע טוב
+עוד מעט
+עוד כמה דקות
+כבר מגיע
+כבר מגיעה
+נתראה בקרוב
+נתראה מחר
+נדבר אחר כך
+נדבר מחר
+להתראות בקרוב
+שיהיה לך יום טוב
+שיהיה בהצלחה
+תודה רבה
+תודה מראש
+תודה לך
+תודה לכם
+תודה רבה לך
+תודה רבה לכולם
+תודה על העזרה
+תודה על העדכון
+המון תודה
+בכיף גדול
+גם לך
+גם אני
+
+# Hebrew correspondence and work
+אפשר בבקשה
+אשמח לדעת
+אשמח לעזור
+אשמח לשמוע
+אשמח לקבל
+בבקשה תעדכן אותי
+בבקשה תעדכני אותי
+סליחה על האיחור
+סליחה על ההפרעה
+מצטער על האיחור
+מצטערת על האיחור
+בברכה ותודה
+בהמשך לשיחתנו
+בהקדם האפשרי
+בכל מקרה
+בינתיים הכל בסדר
+דרך אגב
+לידיעתך בלבד
+לכל שאלה
+לפרטים נוספים
+לפי דעתי
+ככל הנראה
+כמה שיותר מהר
+כל הזמן
+כל אחד
+קודם כל
+אחר כך
+בדרך כלל
+בזמן האחרון
+בפעם הבאה
+בשלב הזה
+בשבוע הבא
+מספר טלפון
+כתובת מייל
+כתובת דואר אלקטרוני
+דואר אלקטרוני
+שם פרטי
+שם משפחה
+שם מלא
+שירות לקוחות
+תמיכה טכנית
+מערכת הפעלה
+פריסת מקלדת
+קיצור מקשים
+קוד פתוח
+הודעת שגיאה
+ממשק משתמש
+חוויית משתמש
+בינה מלאכותית
+למידת מכונה
+עבודה מהבית
+בית ספר
+בית חולים
+תחבורה ציבורית
+תל אביב

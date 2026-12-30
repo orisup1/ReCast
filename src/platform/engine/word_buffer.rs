@@ -421,6 +421,8 @@ pub struct AppState<P: Platform> {
     /// Bounded suffix of tracked text/space presses, so a delayed check can
     /// reconstruct everything typed after the word it is checking.
     pub(super) tracked_text: VecDeque<Typed<P::Key>>,
+    /// Only keys since the most recent write can be literal phrase evidence.
+    pub(super) last_write: u64,
 }
 
 impl<P: Platform> AppState<P> {
@@ -474,6 +476,7 @@ impl<P: Platform> AppState<P> {
             deletion_tail: None,
             preserved_word_tail: None,
             tracked_text: VecDeque::new(),
+            last_write: 0,
         }
     }
 
@@ -706,7 +709,7 @@ pub fn reading<P: Platform>(keys: &[Typed<P::Key>], lang: Language) -> String {
         .collect()
 }
 
-fn visible_char<P: Platform>(t: Typed<P::Key>, lang: Language) -> Option<char> {
+pub(super) fn visible_char<P: Platform>(t: Typed<P::Key>, lang: Language) -> Option<char> {
     match lang {
         _ if P::is_terminator(t.key) => Some(if P::is_line_break(t.key) { '\n' } else { ' ' }),
         Language::English => {

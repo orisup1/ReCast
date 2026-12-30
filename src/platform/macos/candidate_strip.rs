@@ -320,7 +320,14 @@ unsafe fn build_page(panel: id, choices: engine::Preview, available: f64) -> Pag
             size = msg_send![label, fittingSize];
         }
         let _: () = msg_send![string, release];
-        widths.push((size.width + 16.).clamp(36., 200.));
+        // Give multi-word continuations room to differ in the middle. The
+        // shared budget below still protects shorter neighbors on narrow screens.
+        let limit = if !original && choice.contains(' ') {
+            280.
+        } else {
+            200.
+        };
+        widths.push((size.width + 16.).clamp(36., limit));
         labels.push(label);
     }
     fit_widths(&mut widths, budget);

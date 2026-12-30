@@ -128,7 +128,7 @@ fn same_live_setting(key: &str, left: Option<&str>, right: Option<&str>) -> bool
         return true;
     }
     match key {
-        "spell" | "complete" | "split" | "smart_selection" => {
+        "spell" | "complete" | "phrase_completion" | "split" | "smart_selection" => {
             let default = if key == "smart_selection" {
                 "false"
             } else {
@@ -285,7 +285,8 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         return Err(format!("{key} is controlled by an environment variable. Remove that override and relaunch to change it here."));
     }
     match key {
-        "spell" | "complete" | "split" | "smart_selection" if parse_flag(value).is_some() => (),
+        "spell" | "complete" | "phrase_completion" | "split" | "smart_selection"
+            if parse_flag(value).is_some() => {}
         "spell_dist" if parse_number("RECAST_SPELL_DIST", value).is_ok() => (),
         "prefer" if crate::config::LanguagePreference::parse(value).is_some() => (),
         "exclude_apps" | "layout_only_apps" | "manual_only_apps"
@@ -300,6 +301,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         "split" => candidate.split_enabled = parse_flag(value).unwrap(),
         "smart_selection" => candidate.smart_selection = parse_flag(value).unwrap(),
         "complete" => candidate.complete_enabled = parse_flag(value).unwrap(),
+        "phrase_completion" => candidate.phrase_completion = parse_flag(value).unwrap(),
         "spell_dist" => candidate.spell_max_dist = value.trim().parse().unwrap(),
         "prefer" => {
             candidate.language_preference = crate::config::LanguagePreference::parse(value).unwrap()
@@ -338,6 +340,7 @@ pub fn set_live(control: &crate::types::AppControl, key: &str, value: &str) -> R
         || candidate.split_enabled != live.split_enabled
         || candidate.smart_selection != live.smart_selection
         || candidate.complete_enabled != live.complete_enabled
+        || candidate.phrase_completion != live.phrase_completion
         || candidate.language_preference != live.language_preference;
     crate::config::Config::update_live(|cfg| *cfg = candidate);
     if key == "exclude_apps" {
@@ -906,6 +909,7 @@ pub fn sample() -> String {
 #spell_rank = {spell_rank}      # worst frequency rank a suggestion may have
 #spell_dist = {spell_dist}          # maximum edit distance, 0 to 3 (0 disables)
 #complete = true       # word completion + abbreviation expansion
+#phrase_completion = true # include common phrases when requesting completion
 #complete_min = {complete_min}        # shortest prefix that will be completed
 #complete_rank = {complete_rank}   # ordinary completion cutoff; long exact dictionary matches may exceed it
 #debug = false         # log every word check and switch decision
@@ -1305,6 +1309,7 @@ mod tests {
                 .env("RECAST_MENU_TEST_CHILD", "1")
                 .env_remove("RECAST_SPLIT")
                 .env_remove("RECAST_SMART_SELECTION")
+                .env_remove("RECAST_PHRASE_COMPLETION")
                 .env_remove("RECAST_SPELL")
                 .env_remove("RECAST_COMPLETE")
                 .env_remove("RECAST_SPELL_DIST")
@@ -1336,6 +1341,18 @@ mod tests {
             .any(|message| message.contains("correction shortcut disabled")));
         std::env::remove_var("RECAST_CORRECTION_SHORTCUT");
         std::env::remove_var("RECAST_COMPLETION_SHORTCUT");
+        assert!(same_live_setting("phrase_completion", None, Some("1")));
+        assert!(crate::config::Config::global().phrase_completion);
+        set_live(&control, "phrase_completion", "false").unwrap();
+        assert!(!crate::config::Config::global().phrase_completion);
+        assert!(!crate::config::Config::from_env().phrase_completion);
+        assert!(crate::config::Config::global().complete_enabled);
+        assert!(set_live(&control, "phrase_completion", "maybe").is_err());
+        std::env::set_var("RECAST_PHRASE_COMPLETION", "1");
+        assert!(crate::config::Config::from_env().phrase_completion);
+        assert!(set_live(&control, "phrase_completion", "true").is_err());
+        std::env::remove_var("RECAST_PHRASE_COMPLETION");
+        set_live(&control, "phrase_completion", "true").unwrap();
         assert!(same_live_setting("split", None, Some("1")));
         let try_phrase = || {
             crate::explain::preview("goodmorning", crate::types::Language::English, None)

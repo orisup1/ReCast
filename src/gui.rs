@@ -346,9 +346,10 @@ impl eframe::App for App {
                 for (label, key, mut checked) in [
                     ("Correct English/Hebrew spelling", "spell", cfg.spell_enabled),
                     ("Word completion and abbreviations", "complete", cfg.complete_enabled),
+                    (crate::config::PHRASE_COMPLETION_LABEL, "phrase_completion", cfg.phrase_completion),
                     (crate::config::MERGED_WORDS_LABEL, "split", cfg.split_enabled),
                 ] {
-                    if ui.checkbox(&mut checked, label).changed() {
+                    if ui.add_enabled(key != "phrase_completion" || cfg.complete_enabled, egui::Checkbox::new(&mut checked, label)).changed() {
                         let value = if checked { "true" } else { "false" };
                         self.error = crate::settings::set_live(&self.control, key, value).err();
                     }
@@ -364,8 +365,8 @@ impl eframe::App for App {
                 ui.separator();
                 ui.strong("Live preview");
                 let previous = self.example;
-                egui::ComboBox::from_id_source("example").selected_text(crate::explain::EXAMPLES[self.example]).show_ui(ui, |ui| {
-                    for (index, word) in crate::explain::EXAMPLES.iter().enumerate() { ui.selectable_value(&mut self.example, index, *word); }
+                egui::ComboBox::from_id_source("example").selected_text(crate::explain::EXAMPLES[self.example].label()).show_ui(ui, |ui| {
+                    for (index, word) in crate::explain::EXAMPLES.iter().enumerate() { ui.selectable_value(&mut self.example, index, word.label()); }
                 });
                 if previous != self.example {
                     self.preview_hebrew = crate::explain::example_is_hebrew(self.example);

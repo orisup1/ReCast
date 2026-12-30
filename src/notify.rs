@@ -40,7 +40,11 @@ pub fn typing_actions(config: &crate::config::Config) -> [String; 5] {
         format!("Undo a change    {}", config.undo_gesture()),
         "Keep this word once    Shift + Space".into(),
         format!("Convert word or selection    {}", config.action_gesture()),
-        format!("Complete a word    {completion}"),
+        if config.complete_enabled && config.phrase_completion {
+            format!("Complete a word or phrase    {completion}")
+        } else {
+            format!("Complete a word    {completion}")
+        },
         format!("Try another spelling    {}", config.correction_gesture()),
     ]
 }

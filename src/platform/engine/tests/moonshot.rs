@@ -3,6 +3,7 @@ use super::*;
 
 mod capture;
 mod impossible_minute;
+mod phrase_completion;
 
 fn isolated() -> bool {
     const CHILD: &str = "RECAST_MOONSHOT_CHILD";

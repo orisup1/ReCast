@@ -5,7 +5,8 @@
 //!
 //! - [`event_handler`]: physical input, held keys, and focus validation.
 //! - [`word_buffer`]: tracked text, undo state, and context invalidation.
-//! - [`correction_pipeline`]: automatic correction, suggestions, and planning.
+//! - [`correction_pipeline`]: automatic correction, cycling, and replacement planning.
+//! - [`suggestions`]: shared search for live shortcuts and offline previews.
 //! - [`gesture_detector`]: modifier taps and shortcut binding changes.
 //! - [`injection`]: guarded replacement workers, replay, and retry context.
 //! - [`layout_switching`]: layout hotkeys and deferred switch confirmation.
@@ -24,6 +25,7 @@ mod gesture_detector;
 mod injection;
 mod layout_switching;
 mod platform;
+mod suggestions;
 mod trace;
 mod word_buffer;
 
@@ -31,6 +33,7 @@ pub use feedback::Feedback;
 pub use gesture_detector::{DOUBLE_TAP_WINDOW, TAP_MAX};
 pub use injection::{Injection, Plan};
 pub use platform::{Platform, Preview, Selection, TimingKey, MAX_SELECTION_BYTES};
+pub(crate) use suggestions::preview_completions;
 pub use word_buffer::{reading, AppState, Cycle, LastAction, LastFix, LastSkip, Typed};
 
 // Resource exhaustion must never unwind through a native input callback.

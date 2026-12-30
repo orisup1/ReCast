@@ -1,6 +1,7 @@
 //! Automatic correction, explicit suggestions, and replacement planning.
 
 use super::injection::{Commit, RetryContext};
+use super::suggestions::{Request, Search};
 use super::word_buffer::{
     hebrew_char, non_empty, KeySnapshot, Retype, SpellingEdit, MAX_SUGGESTION_REQUESTS,
     MAX_UNDO_SPACES, MAX_UNDO_SUFFIX,
@@ -8,12 +9,8 @@ use super::word_buffer::{
 use super::{
     reading, AppState, Cycle, Engine, LastAction, LastFix, LastSkip, Plan, Platform, Typed,
 };
-use crate::dictionary::{
-    all_completion_candidates, check_and_correct_in_context, correction_candidates,
-    declined_by_list, Fix,
-};
+use crate::dictionary::{check_and_correct_in_context, declined_by_list, Fix};
 use crate::types::{lock_forgiving, AutomaticCheck, FixKind, Language};
-use std::collections::HashSet;
 use std::sync::{Arc, MutexGuard};
 
 impl<P: Platform> Cycle<P> {
@@ -1008,45 +1005,6 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    // A spelling request can also be a typo in the other layout. Reuse the
-    // ordinary confidence and punctuation rules, without switching anything
-    // until the user actually chooses the offer. Never offer a partial suffix.
-    fn other_layout_repair(
-        &self,
-        keys: &[Typed<P::Key>],
-        lang: Language,
-        context: Option<&crate::complete::PhraseContext>,
-    ) -> Option<String> {
-        let outcome = crate::personal::without_personalization(|| {
-            check_and_correct_in_context(
-                keys,
-                |t| P::english_char(t.key, t.shift),
-                hebrew_char::<P>,
-                |t| t.shift,
-                crate::dictionary::Run::default(),
-                self.en_dict,
-                self.he_dict,
-                Some(lang),
-                false,
-                context,
-                |_| crate::layout::LayoutSwitch::Switched,
-            )
-        });
-        match outcome.fix? {
-            Fix::Layout {
-                start: 0,
-                text,
-                lang: target,
-            }
-            | Fix::LayoutSpelling { text, lang: target }
-                if target == lang.other() && P::retype_completion(&text, target).is_some() =>
-            {
-                Some(text)
-            }
-            _ => None,
-        }
-    }
-
     /// Completion and explicit correction share cycling and undo, but search
     /// separately so an exact completion cannot hide spelling alternatives.
     fn suggestion_tap<'a>(
@@ -1210,128 +1168,36 @@ impl<P: Platform> Engine<P> {
                     return;
                 }
                 let visible = reading::<P>(&source_keys, lang);
-                let (frame_start, frame_end) =
-                    crate::dictionary::frame_bounds_for_layout(&visible, lang);
-                let framed_keys: Vec<_> = source_keys
-                    .iter()
-                    .copied()
-                    .enumerate()
-                    .map(|(index, typed)| (typed, index < frame_start || index >= frame_end))
-                    .collect();
-                let candidate_char = |(typed, wrapper): (Typed<P::Key>, bool), candidate_lang| {
-                    match if wrapper { lang } else { candidate_lang } {
-                        Language::English => P::english_char(typed.key, typed.shift),
-                        Language::Hebrew => (!typed.shift
-                            || P::english_char_plain(typed.key)
-                                .is_some_and(|c| !c.is_ascii_alphabetic()))
-                        .then(|| hebrew_char::<P>(typed))
-                        .flatten(),
-                    }
-                };
                 // Candidate search can be expensive. Snapshot bounded context so
                 // capture can keep canceling/replaying input without waiting for it.
                 let generation = st.generation;
                 let manual_only = st.mode == crate::config::AppMode::ManualOnly;
                 let phrase = (!st.practice && !manual_only).then(|| st.phrase.clone());
-                drop(st);
-                let offers = |candidate_lang| {
-                    let candidates = if correction {
-                        correction_candidates
-                    } else {
-                        all_completion_candidates
-                    };
-                    let search = || {
-                        candidates(
-                            &framed_keys,
-                            |typed| candidate_char(typed, candidate_lang),
-                            |(typed, _): (Typed<P::Key>, bool)| typed.shift,
-                            if candidate_lang == Language::English {
-                                self.en_dict
-                            } else {
-                                self.he_dict
-                            },
-                            Some(candidate_lang),
-                            phrase.as_ref(),
-                        )
-                    };
-                    if manual_only {
-                        crate::personal::without_personalization(search)
-                    } else {
-                        search()
-                    }
-                };
-                let typeable_offers = |lang| {
-                    offers(lang)
-                        .into_iter()
-                        .filter(|word| P::retype_completion(word, lang).is_some())
-                        .collect::<Vec<_>>()
-                };
-                let mut candidates = typeable_offers(lang);
-                let prefix = visible.to_lowercase();
-                let dict = if lang == Language::English {
-                    self.en_dict
+                let before = if !correction && crate::config::Config::global().phrase_completion {
+                    st.phrase_prefix(&source_keys, &separators, lang)
                 } else {
-                    self.he_dict
+                    String::new()
                 };
-                let strong = dict.contains(&prefix)
-                    || crate::dictionary::completion_abbreviation(&prefix, lang).is_some_and(
-                        |(key, expansion)| {
-                            let text = format!(
-                                "{}{expansion}{}",
-                                &prefix[..key.start],
-                                &prefix[key.end..]
-                            );
-                            P::retype_completion(&text, lang).is_some()
-                        },
-                    )
-                    || candidates.iter().any(|word| {
-                        crate::dictionary::completion_matches_prefix(&prefix, &word.to_lowercase())
-                    });
-                let mut candidate_langs = vec![lang; candidates.len()];
-                if correction && !strong {
-                    if let Some(repair) =
-                        self.other_layout_repair(&source_keys, lang, phrase.as_ref())
-                    {
-                        // A confident whole-word repair outranks speculative
-                        // alternatives. Keep all local spellings reachable.
-                        candidates.insert(0, repair);
-                        candidate_langs.insert(0, lang.other());
-                    }
-                } else if !correction {
-                    let alternate_prefix: String = framed_keys
-                        .iter()
-                        .copied()
-                        .filter_map(|typed| candidate_char(typed, lang.other()))
-                        .collect();
-                    let alternate_prefix = alternate_prefix.to_lowercase();
-                    // Shared identifiers can be typed in either layout.
-                    // Offer the visible text once, using the active layout.
-                    let local: HashSet<_> = candidates.iter().map(String::as_str).collect();
-                    let alternate: Vec<_> = typeable_offers(lang.other())
-                        .into_iter()
-                        .filter(|word| {
-                            !local.contains(word.as_str())
-                                && crate::dictionary::completion_matches_prefix(
-                                    &alternate_prefix,
-                                    &word.to_lowercase(),
-                                )
-                        })
-                        .collect();
-                    if !alternate_prefix.is_empty() && !alternate.is_empty() {
-                        let alternate_langs = vec![lang.other(); alternate.len()];
-                        if strong {
-                            candidates.extend(alternate);
-                            candidate_langs.extend(alternate_langs);
-                        } else {
-                            let mut combined = alternate;
-                            combined.extend(candidates);
-                            candidates = combined;
-                            let mut combined_langs = alternate_langs;
-                            combined_langs.extend(candidate_langs);
-                            candidate_langs = combined_langs;
+                drop(st);
+                let search = Search {
+                    en_dict: self.en_dict,
+                    he_dict: self.he_dict,
+                    context: phrase.as_ref(),
+                    request: if correction {
+                        Request::Spelling
+                    } else {
+                        Request::Completion {
+                            finished: !separators.is_empty(),
+                            before: &before,
                         }
-                    }
-                }
+                    },
+                };
+                let lookup = || search.offers::<P>(&source_keys, &visible, lang);
+                let (mut candidates, candidate_langs) = if manual_only {
+                    crate::personal::without_personalization(lookup)
+                } else {
+                    lookup()
+                };
                 st = self.lock();
                 if st.generation != generation || st.is_replacing {
                     return;
@@ -1478,7 +1344,7 @@ impl<P: Platform> Engine<P> {
                 } else if correction {
                     format!("Requested spelling alternatives. Choices in order: {first_page}. Automatic spelling protections remain unchanged.")
                 } else {
-                    format!("Requested completion. First page: {first_page}. {} choices remain reachable across pages.\nRanking balances frequency, a bounded letters-saved benefit, context, and prefix-edit penalties. Configured abbreviations take priority.", candidates.len())
+                    format!("Requested completion. First page: {first_page}. {} choices remain reachable across pages.\nWord choices balance frequency, context, letters saved and typing errors. Matching phrases can lead after Space. Configured abbreviations take priority.", candidates.len())
                 },
                 deferred_layout: (active_lang != target_lang).then_some(target_lang),
             })

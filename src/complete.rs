@@ -28,6 +28,8 @@
 //! It also owns the session [`suppress`] list: the words an undo
 //! has taken back, which nothing may correct again until restart.
 
+pub(crate) mod phrases;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
