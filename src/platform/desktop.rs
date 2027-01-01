@@ -24,6 +24,7 @@ pub enum Kind {
     Check(bool),
     Choice(Vec<String>, usize),
     Input,
+    Draft,
     Text(&'static str),
 }
 
@@ -158,6 +159,31 @@ impl Window {
 
     pub fn checked(&self, id: u16) -> bool {
         self.native.checked(id)
+    }
+
+    pub(crate) fn select_text(&self, field: u16, text: &str, span: std::ops::Range<usize>) {
+        #[cfg(target_os = "windows")]
+        let start = windows_lines(&text[..span.start]).encode_utf16().count();
+        #[cfg(target_os = "macos")]
+        let start = text[..span.start].encode_utf16().count();
+        self.focus(field);
+        self.native
+            .select_text(field, start, text[span].encode_utf16().count());
+    }
+
+    pub(crate) fn active(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.window.is_focused()
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.native.active()
+        }
+    }
+
+    pub(crate) fn draft(&self, id: u16) -> Result<String, String> {
+        self.native.draft(id)
     }
 
     pub fn clear_input(&self, id: u16) {

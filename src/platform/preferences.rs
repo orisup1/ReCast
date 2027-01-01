@@ -217,13 +217,13 @@ impl Window {
                     self.refresh_apps(control, application);
                     break;
                 }
-                401..=403 => {
+                401..=404 => {
                     commands.push(Action::Edit(
                         crate::complete::RuleKind::ALL[(action - 401) as usize],
                     ));
                     continue;
                 }
-                404 => crate::complete::try_reload_user_files(),
+                405 => crate::complete::try_reload_user_files(),
                 _ => Ok(()),
             };
             self.message = match result {
@@ -234,7 +234,7 @@ impl Window {
                 Ok(()) if action == 207 => {
                     "Suggestion keys swapped. Swap again to switch back.".into()
                 }
-                Ok(()) if action == 404 => "Word lists reloaded.".into(),
+                Ok(()) if action == 405 => "Word lists reloaded.".into(),
                 Ok(()) => "Saved. Changes are active now.".into(),
             };
         }
@@ -418,7 +418,7 @@ impl Window {
             }
             _ => {
                 for (index, kind) in crate::complete::RuleKind::ALL.iter().enumerate() {
-                    let y = 136.0 + index as f64 * 98.0;
+                    let y = 136.0 + index as f64 * 76.0;
                     scene.push(E::new(
                         401 + index as u16,
                         K::Button,
@@ -432,12 +432,13 @@ impl Window {
                             "Words ReCast should leave unchanged.",
                             "Previously saved exceptions. Undo does not add words.",
                             "Custom shortcuts and their expansions.",
+                            "Suggest your own phrases with the completion key.",
                         ][index],
-                        [24.0, y + 40.0, content, 44.0],
+                        [24.0, y + 34.0, content, 40.0],
                     ));
                 }
                 scene.push(E::new(
-                    404,
+                    405,
                     K::Button,
                     "Reload lists",
                     [24.0, 444.0, 150.0, 32.0],

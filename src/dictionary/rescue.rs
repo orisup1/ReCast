@@ -8,9 +8,9 @@ use super::{
 use crate::types::{Language, MAX_WORD_KEYS};
 use std::ops::Range;
 
-struct Edit {
-    range: Range<usize>,
-    replacement: String,
+pub(crate) struct Edit {
+    pub(crate) range: Range<usize>,
+    pub(crate) replacement: String,
     target: Language,
     strong: bool,
 }
@@ -73,8 +73,8 @@ fn review(text: &str, mut accept: impl FnMut(&str) -> bool) -> String {
     })
 }
 
-fn render(text: &str, mut record: impl FnMut(&str, &Edit) -> bool) -> String {
-    let mut edits = Vec::new();
+/// Preserve source offsets so callers can treat omitted code as a boundary.
+pub(crate) fn prose_tokens<'a>(text: &'a str, mut visit: impl FnMut(&'a str, usize)) {
     let mut offset = 0;
     let mut code_ticks = 0;
     let mut fence = None;
@@ -112,27 +112,43 @@ fn render(text: &str, mut record: impl FnMut(&str, &Edit) -> bool) -> String {
                     }
                 }
             } else if code_ticks == 0 {
-                if let Some(edit) = candidate(token, start) {
-                    edits.push(edit);
-                }
+                visit(token, start);
             }
         }
     }
+}
 
+pub(crate) fn layout_edits(text: &str) -> Vec<Edit> {
+    let mut edits = Vec::new();
+    prose_tokens(text, |token, start| {
+        if let Some(edit) = candidate(token, start) {
+            edits.push(edit);
+        }
+    });
+
+    // A short correction needs an independently strong neighbor. Decide
+    // before filtering so rejected edits never connect distant words.
+    let mut keep = Vec::with_capacity(edits.len());
+    for (index, edit) in edits.iter().enumerate() {
+        keep.push(
+            edit.strong
+                || index
+                    .checked_sub(1)
+                    .is_some_and(|i| edits[i].strong && adjacent(text, &edits[i], edit))
+                || edits
+                    .get(index + 1)
+                    .is_some_and(|next| next.strong && adjacent(text, edit, next)),
+        );
+    }
+    let mut keep = keep.into_iter();
+    edits.retain(|_| keep.next().unwrap());
+    edits
+}
+
+fn render(text: &str, mut record: impl FnMut(&str, &Edit) -> bool) -> String {
     let mut output = String::with_capacity(text.len());
     let mut cursor = 0;
-    for (index, edit) in edits.iter().enumerate() {
-        // Do not let a chain of ambiguous short words justify itself.
-        if !edit.strong
-            && !index
-                .checked_sub(1)
-                .is_some_and(|i| edits[i].strong && adjacent(text, &edits[i], edit))
-            && !edits
-                .get(index + 1)
-                .is_some_and(|next| next.strong && adjacent(text, edit, next))
-        {
-            continue;
-        }
+    for edit in &layout_edits(text) {
         let skipped = &text[cursor..edit.range.start];
         output.push_str(skipped);
         if record(skipped, edit) {
@@ -153,7 +169,7 @@ fn adjacent(text: &str, left: &Edit, right: &Edit) -> bool {
             .all(|c| matches!(c, ' ' | '\t' | '\u{a0}'))
 }
 
-fn protected(word: &str) -> bool {
+pub(crate) fn protected(word: &str) -> bool {
     crate::complete::ignored(word)
         || crate::complete::learned(word)
         || crate::complete::suppressed(word)

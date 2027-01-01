@@ -29,6 +29,7 @@ mod personal;
 mod platform;
 mod practice;
 mod prefs;
+mod review;
 mod settings;
 mod spell;
 mod status;
@@ -60,6 +61,9 @@ Options:
                     new ReCast replaces the old one — two at once correct every
                     word twice)
       --status      Show settings and the last automatic check without typed text
+      --review      Review layout, spelling and spacing from stdin as TSV
+      --review-apply FILE  Apply retained review rows to the original stdin
+      --find-phrases  Suggest repeated phrases from stdin (UTF-8, up to 64 KiB)
       --rescue-apply FILE  Apply only retained preview rows to stdin
       --rescue-preview  List proposed layout edits from stdin as TSV
       --rescue      Fix likely wrong-layout words in mixed text from stdin
@@ -150,6 +154,8 @@ Auto-complete:
   Default shortcuts (change in Settings or config.toml):
   Tap Right Shift before or after Space to complete the tracked word.
   After Space, try good for good morning or תודה for תודה רבה.
+  Save phrases in Settings > Word rules > Personal phrases. Type initials
+  for three or more words and tap Right Shift before Space to look them up.
   macOS previews choices first: type or Space to accept; Enter cancels.
   Four choices, then your original text; keep tapping for the next page.
   Tracked trailing spaces survive every choice and undo.
@@ -185,13 +191,40 @@ Undo or convert (Ctrl tapped twice within half a second):
 Your files (<config dir>/recast/):
   config.toml `key = value` per line, everything under Settings above
   abbrev.txt  `abbr = expansion` per line
+  phrases.txt one English or Hebrew phrase per line for explicit completion
   ignore.txt  skip spelling fixes for these words, one per line
   personal/   created with RECAST_PERSONAL=1 or RECAST_RULE_STATS=1;
               word files exist only with RECAST_PERSONAL=1
-  The two lists are re-read within a couple of seconds of being edited;
+  Word lists are re-read within a couple of seconds of being edited;
   config.toml is read once, so a change to it takes a restart.";
 
-fn rescue_stdin(preview: bool, review: Option<&str>) -> Result<(), String> {
+fn read_sample() -> Result<String, String> {
+    use platform::engine::MAX_SELECTION_BYTES;
+    use std::io::{self, Read};
+
+    let mut bytes = Vec::new();
+    io::stdin()
+        .lock()
+        .take(MAX_SELECTION_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("Could not read stdin: {error}"))?;
+    if bytes.len() > MAX_SELECTION_BYTES || bytes.contains(&0) {
+        return Err("Expected up to 64 KiB of text without NUL characters.".into());
+    }
+    String::from_utf8(bytes).map_err(|_| "Expected UTF-8 text on stdin.".into())
+}
+
+fn find_phrases() -> Result<(), String> {
+    use std::io::Write;
+    let sample = read_sample()?;
+    let report = complete::discovery::find(&sample, "")?;
+    std::io::stdout()
+        .lock()
+        .write_all(report.as_bytes())
+        .map_err(|error| format!("Could not write phrases: {error}"))
+}
+
+fn process_draft(command: &str, review: Option<&str>) -> Result<(), String> {
     use platform::engine::MAX_SELECTION_BYTES;
     use std::io::{self, Read, Write};
 
@@ -209,33 +242,31 @@ fn rescue_stdin(preview: bool, review: Option<&str>) -> Result<(), String> {
             Ok(report)
         })
         .transpose()?;
-    let mut bytes = Vec::new();
-    io::stdin()
-        .lock()
-        .take(MAX_SELECTION_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("Could not read stdin: {error}"))?;
-    if bytes.len() > MAX_SELECTION_BYTES || bytes.contains(&0) {
-        return Err("Expected up to 64 KiB of text without NUL characters.".into());
-    }
-    let text = std::str::from_utf8(&bytes).map_err(|_| "Expected UTF-8 text on stdin.")?;
-    let (size, result) = if preview {
-        dictionary::rescue::preview(text)
+    let input = read_sample()?;
+    let result = if matches!(command, "--review" | "--review-apply") {
+        require_readable_config();
+        config::Config::update_live(|cfg| *cfg = config::Config::from_env());
+        review::command(input, report.as_deref())?
     } else {
-        let result = match report {
-            Some(report) => dictionary::rescue::apply_review(text, &report)?,
-            None => dictionary::rescue::convert(text),
+        let (size, result) = if command == "--rescue-preview" {
+            dictionary::rescue::preview(&input)
+        } else {
+            let result = match report {
+                Some(report) => dictionary::rescue::apply_review(&input, &report)?,
+                None => dictionary::rescue::convert(&input),
+            };
+            (result.len(), result)
         };
-        (result.len(), result)
+        if size > MAX_SELECTION_BYTES {
+            return Err("Rescued text exceeds the 64 KiB selection limit.".into());
+        }
+        result
     };
-    if size > MAX_SELECTION_BYTES {
-        return Err("Rescued text exceeds the 64 KiB selection limit.".into());
-    }
     let mut stdout = io::stdout().lock();
     stdout
         .write_all(result.as_bytes())
         .and_then(|()| stdout.flush())
-        .map_err(|error| format!("Could not write rescued text: {error}"))
+        .map_err(|error| format!("Could not write output: {error}"))
 }
 
 fn main() {
@@ -290,19 +321,20 @@ fn main() {
         }
         return;
     }
-    if args.iter().any(|arg| arg == "--rescue-apply") {
+    if let Some(action) = args
+        .iter()
+        .find(|arg| matches!(arg.as_str(), "--rescue-apply" | "--review-apply"))
+    {
         match args.as_slice() {
-            [flag, path]
-                if flag == "--rescue-apply" && !path.is_empty() && !path.starts_with('-') =>
-            {
-                if let Err(error) = rescue_stdin(false, Some(path)) {
+            [flag, path] if flag == action && !path.is_empty() && !path.starts_with('-') => {
+                if let Err(error) = process_draft(flag, Some(path)) {
                     eprintln!("{error}");
                     process::exit(1);
                 }
                 return;
             }
             _ => {
-                eprintln!("Usage: recast --rescue-apply FILE < original.txt");
+                eprintln!("Usage: recast {action} FILE < original.txt");
                 process::exit(2);
             }
         }
@@ -312,6 +344,8 @@ fn main() {
             matches!(
                 arg.as_str(),
                 "-s" | "--stop"
+                    | "--find-phrases"
+                    | "--review"
                     | "--rescue"
                     | "--rescue-preview"
                     | "--status"
@@ -340,8 +374,15 @@ fn main() {
             "-s" | "--stop" => with_kill = true,
             "-f" | "--foreground" => with_foreground = true,
             "--keep-others" => keep_others = true,
-            "--rescue" | "--rescue-preview" => {
-                if let Err(error) = rescue_stdin(arg == "--rescue-preview", None) {
+            "--find-phrases" => {
+                if let Err(error) = find_phrases() {
+                    eprintln!("{error}");
+                    process::exit(1);
+                }
+                return;
+            }
+            "--rescue" | "--rescue-preview" | "--review" => {
+                if let Err(error) = process_draft(arg, None) {
                     eprintln!("{error}");
                     process::exit(1);
                 }

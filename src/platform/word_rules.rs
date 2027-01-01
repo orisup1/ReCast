@@ -17,8 +17,15 @@ pub fn edit(kind: RuleKind, control: &crate::types::AppControl) {
     control.set_word_rules_open(false);
 }
 
-#[cfg(target_os = "macos")]
 fn show(mut editor: RuleEditor) -> Result<(), String> {
+    // A fresh native control per page keeps Undo in the list from
+    // restoring a sample or unreviewed suggestions.
+    while !show_page(&mut editor)? {}
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn show_page(editor: &mut RuleEditor) -> Result<bool, String> {
     use cocoa::appkit::NSApp;
     use cocoa::base::{id, nil, NO, YES};
     use cocoa::foundation::{NSPoint, NSRect, NSSize, NSString};
@@ -27,10 +34,10 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
         let _: () = msg_send![NSApp(), activateIgnoringOtherApps: YES];
         let alert: id = msg_send![class!(NSAlert), new];
         let string = |s: &str| NSString::alloc(nil).init_str(s);
-        let title = string(editor.kind.title());
+        let title = string(editor.title());
         let _: () = msg_send![alert, setMessageText: title];
         let _: () = msg_send![title, release];
-        for label in ["Save", "Cancel"] {
+        for label in editor.buttons() {
             let label = string(label);
             let _: id = msg_send![alert, addButtonWithTitle: label];
             let _: () = msg_send![label, release];
@@ -46,7 +53,7 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
         let _: () = msg_send![text, setAutomaticQuoteSubstitutionEnabled: NO];
         let _: () = msg_send![text, setAutomaticDashSubstitutionEnabled: NO];
         let _: () = msg_send![text, setVerticallyResizable: YES];
-        let label = string(editor.kind.title());
+        let label = string(editor.title());
         let _: () = msg_send![text, setAccessibilityLabel: label];
         let _: () = msg_send![label, release];
         let initial = string(&editor.text);
@@ -59,17 +66,17 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
         let window: id = msg_send![alert, window];
         let _: () = msg_send![window, setInitialFirstResponder: text];
         let mut error = String::new();
-        loop {
+        let done = loop {
             let hint = string(&format!(
                 "{}\nCorrection pauses while this editor is open.{}",
-                editor.kind.hint(),
+                editor.hint(),
                 error
             ));
             let _: () = msg_send![alert, setInformativeText: hint];
             let _: () = msg_send![hint, release];
             let response: isize = msg_send![alert, runModal];
-            if response != 1000 {
-                break;
+            if !matches!(response, 1000 | 1002) {
+                break editor.act(1);
             }
             let value: id = msg_send![text, string];
             let bytes: *const std::ffi::c_char = msg_send![value, UTF8String];
@@ -79,51 +86,32 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
             }
             let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), value.len());
             editor.text = String::from_utf8_lossy(bytes).into_owned();
-            match editor.save() {
-                Ok(()) => break,
+            match editor.act((response - 1000) as usize) {
+                Ok(done) => break Ok(done),
                 Err(message) => error = format!("\n\n{message}"),
             }
-        }
+        };
         let _: () = msg_send![text, release];
         let _: () = msg_send![scroll, release];
         let _: () = msg_send![alert, release];
+        done
     }
-    Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn show(mut editor: RuleEditor) -> Result<(), String> {
+fn show_page(editor: &mut RuleEditor) -> Result<bool, String> {
+    use super::desktop::windows::read_text;
     use winapi::shared::{minwindef::*, windef::HWND};
     use winapi::um::winuser::*;
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
-    }
-    unsafe fn read_text(field: HWND) -> Result<String, String> {
-        use winapi::um::errhandlingapi::{GetLastError, SetLastError};
-
-        if field.is_null() {
-            return Err("The word rules editor is unavailable.".into());
-        }
-        SetLastError(0);
-        let len = GetWindowTextLengthW(field);
-        if len == 0 && GetLastError() != 0 {
-            return Err("Could not read the edited rules.".into());
-        }
-        let mut buffer = vec![0u16; len as usize + 1];
-        SetLastError(0);
-        let read = GetWindowTextW(field, buffer.as_mut_ptr(), len + 1);
-        if read != len || (read == 0 && GetLastError() != 0) {
-            return Err("Could not read the complete edited rules.".into());
-        }
-        String::from_utf16(&buffer[..read as usize])
-            .map_err(|_| "The edited rules contain invalid Unicode.".into())
     }
     unsafe extern "system" fn dialog(hwnd: HWND, message: UINT, w: WPARAM, l: LPARAM) -> isize {
         match message {
             WM_INITDIALOG => {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, l);
                 let editor = &*(l as *const RuleEditor);
-                SetWindowTextW(hwnd, wide(editor.kind.title()).as_ptr());
+                SetWindowTextW(hwnd, wide(editor.title()).as_ptr());
                 let mut rect = std::mem::zeroed();
                 GetClientRect(hwnd, &mut rect);
                 let width = rect.right;
@@ -151,7 +139,7 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
                 };
                 let hint = format!(
                     "{}\r\nCorrection pauses while this editor is open.",
-                    editor.kind.hint()
+                    editor.hint()
                 );
                 make("STATIC", &hint, 12, 12, width - 24, 64, 0, 100);
                 let text = make(
@@ -181,7 +169,7 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
                 SendMessageW(text, EM_SETLIMITTEXT.into(), 1024 * 1024, 0);
                 make(
                     "BUTTON",
-                    "Save",
+                    editor.buttons()[0],
                     width - 188,
                     height - 40,
                     80,
@@ -191,7 +179,7 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
                 );
                 make(
                     "BUTTON",
-                    "Cancel",
+                    editor.buttons()[1],
                     width - 96,
                     height - 40,
                     84,
@@ -199,6 +187,9 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
                     WS_TABSTOP,
                     IDCANCEL,
                 );
+                if let Some(label) = editor.buttons().get(2) {
+                    make("BUTTON", label, 12, height - 40, 140, 28, WS_TABSTOP, 102);
+                }
                 SetFocus(text);
                 super::desktop::windows::layout_rules(hwnd);
                 0
@@ -232,7 +223,7 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
                 super::desktop::windows::clear_dialog_font(hwnd);
                 0
             }
-            WM_COMMAND if (w & 0xffff) as i32 == IDOK => {
+            WM_COMMAND if matches!((w & 0xffff) as i32, IDOK | 102) => {
                 let editor = &mut *(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RuleEditor);
                 let field = GetDlgItem(hwnd, 101);
                 let result = read_text(field).and_then(|text| {
@@ -242,17 +233,17 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
                     } else {
                         text.replace("\r\n", "\n")
                     };
-                    editor.save()
+                    editor.act(if (w & 0xffff) == 102 { 2 } else { 0 })
                 });
                 match result {
-                    Ok(()) => {
-                        EndDialog(hwnd, IDOK as isize);
+                    Ok(done) => {
+                        EndDialog(hwnd, if done { 1 } else { 2 });
                     }
                     Err(error) => {
                         MessageBoxW(
                             hwnd,
                             wide(&error).as_ptr(),
-                            wide("Rules not saved").as_ptr(),
+                            wide(editor.title()).as_ptr(),
                             MB_OK | MB_ICONERROR,
                         );
                     }
@@ -299,12 +290,12 @@ fn show(mut editor: RuleEditor) -> Result<(), String> {
             template.as_ptr() as _,
             std::ptr::null_mut(),
             Some(dialog),
-            &mut editor as *mut _ as isize,
+            editor as *mut _ as isize,
         )
     };
-    if result == -1 {
-        Err(std::io::Error::last_os_error().to_string())
-    } else {
-        Ok(())
+    match result {
+        -1 => Err(std::io::Error::last_os_error().to_string()),
+        0 => editor.act(1),
+        _ => Ok(result == 1),
     }
 }

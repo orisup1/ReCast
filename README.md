@@ -25,6 +25,10 @@ cursor in the same field throughout.
 Keep a word exactly as typed with **Shift + Space**. For immediate undo with one tap,
 open **Settings > Shortcuts** and review the suggested Ctrl keys.
 
+To try ReCast on a whole passage, choose **Review draft… > Try example**.
+Select the changes you want and copy the result. [Draft review](#review-a-draft)
+also works from the command line.
+
 ## How it works
 
 ReCast checks words when you finish them with Space, preserving trailing punctuation.
@@ -414,6 +418,12 @@ the words you just typed to finish a longer phrase. For example, after
 at the cursor changes. Manual only mode offers phrases without using earlier
 words. No phrase appears automatically when you press Space.
 
+Try typing `looking fo` or `יום הו` and tapping **Right Shift**. In Full mode,
+ReCast can offer `forward to it` or `הולדת שמח` from the preceding word, even
+when a different word ranks first. This works from two letters by default.
+Keep typing through `looking for` and the phrase remains available. Pressing
+Space confirms `for` and gives priority to phrases such as `for example`.
+
 Before Space, the leading word stays first when one is available. A literal
 prefix of at least four letters can also offer a phrase beginning with that
 leading word. After Space, an exact phrase starter takes priority. A configured
@@ -506,6 +516,33 @@ With the defaults, choosing **Use Right Ctrl for undo** assigns a single tap of
 Right Ctrl to undo and keeps the double tap on Left Ctrl. Review the proposed
 keys before enabling it. Shared keys keep the half-second wait for a double tap.
 
+### Review a draft
+
+Choose **Review draft…** from the macOS or Windows tray menu or the Linux
+control window. Paste up to 64 KiB of plain text and choose **Review draft**,
+or choose **Try example** with an empty field. English and Hebrew can share a
+line. Live correction pauses while you edit in the active draft window.
+
+1. Check the original and proposed wording. Every suggestion starts unchecked.
+   The line and column refer to the original draft.
+2. Check individual changes or use the layout, spelling and spacing buttons
+   to select a whole category. Category selections, **Select all** and
+   **Select none** apply across every page.
+3. Choose **Locate** to highlight that occurrence in the result. It follows
+   the replacement even when earlier changes have shifted the text.
+4. Select and copy the result before closing. **Edit original** returns to
+   the input and discards your selections. You can cancel a running review.
+
+The reviewer uses the original passage for context. A checked suggestion
+never changes how another word is evaluated. Layout checks use the same
+evidence as selection rescue. Spelling and spacing use your current settings.
+Saved exceptions and abbreviation keys are protected. The reviewer skips
+links, mixed-script tokens, inline backtick code and fenced code. This is a
+plain-text check, so review the proposed changes before using them.
+
+ReCast keeps the draft in memory. It does not save it, send it to another
+app, switch keyboards, or train personalization. Copying is manual.
+
 ### Command line
 
 ```bash
@@ -515,6 +552,8 @@ recast -g              # Terminal dashboard (Linux/Windows)
 recast -w              # Control window (Linux only)
 recast --stop          # Linux/macOS; on Windows, quit from the tray
 recast --status        # Running state and configuration diagnostics
+recast --review < draft.txt  # Preview spelling, layout and spacing changes
+recast --find-phrases < sample.txt # Review recurring phrases without saving
 recast --complete "keyb" --layout en # Preview the first page before Space
 recast --complete "תודה" --layout he --after-space # Preview after Space
 recast --complete "me" --layout en --context "let" --after-space
@@ -547,6 +586,25 @@ include both layout readings, dictionary/form matches, frequency ranks, and spel
 scores and competing candidates when spelling was evaluated. Evidence is captured
 when the decision is made, stays in the bounded in-memory history, and is not
 recomputed using later settings. Inspecting a correction does not add a word rule.
+
+Use `--review` to check a draft from stdin. The report is tab-separated and
+includes each original word, proposed replacement, location and category.
+Keep the header and delete any rows you do not want. Leave the remaining
+rows unchanged and in order.
+
+```sh
+recast --review < draft.txt > changes.tsv
+# Review changes.tsv in a text editor, then run
+recast --review-apply changes.tsv < draft.txt > revised.txt
+```
+
+Both commands accept up to 64 KiB of UTF-8 without NUL characters. Line
+and column numbers start at 1 and count LF breaks and Unicode characters.
+Byte offsets start at 0 and exclude the end. The apply command recomputes
+suggestions and rejects invalid, duplicated or reordered rows before writing
+any output. It checks retained rows only. Use the same original throughout.
+Use separate file names because shell redirection truncates its destination.
+The report contains text from your draft. Keep it private.
 
 `--rescue` runs smart selection rescue offline, even when the desktop option
 is off. It reads UTF-8 from standard input and writes the result to standard
@@ -746,6 +804,7 @@ uses the first-run default of enabled.
 | --- | --- |
 | `config.toml` | Settings; optional until created or saved from the UI |
 | `abbrev.txt` | Custom `abbr = expansion` rules; `#` comments allowed |
+| `phrases.txt` | Personal English and Hebrew phrases for explicit completion |
 | `ignore.txt` | Words to leave alone, one per line; `#` comments allowed |
 | `learned.txt` | Legacy saved exceptions; no longer populated by undo |
 | `state.txt` | Saved enabled/disabled state |
@@ -753,17 +812,88 @@ uses the first-run default of enabled.
 | `setup-complete` | macOS setup marker; missing requirements still reopen setup |
 | `personal/` | Opt-in personalization files, `rules.txt` rule counts, `abstains.txt` aggregate near-miss counts, and `usefulness.txt` usage counts |
 
-ReCast watches `abbrev.txt`, `ignore.txt`, and `learned.txt` for changes on
+ReCast watches `abbrev.txt`, `phrases.txt`, `ignore.txt`, and `learned.txt` for changes on
 macOS and Linux. Windows and the fallback watcher check every two seconds.
 Settings, word lists and personal data have an 8 MiB limit per file.
 ReCast rejects oversized files without reading a partial set of rules.
 
 **Settings > General > Advanced settings** opens the config file in your editor,
 creating it if needed without overwriting existing content. **Settings > Word
-rules** opens the native editors for ignored words, learned exceptions, and
-abbreviations. **Reload lists** reports any files ReCast couldn't read. Those
+rules** opens the native editors for ignored words, learned exceptions,
+abbreviations, and personal phrases. **Reload lists** reports any files ReCast couldn't read. Those
 lists keep their last loaded rules. Other lists still update, and deleting a file
 clears its rules.
+
+### Personal phrases
+
+Open **Settings > Word rules > Personal phrases** or edit `phrases.txt`.
+Put your most useful phrases first. For example,
+
+```text
+# Team greetings
+good morning team
+good morning everyone
+יום הולדת נפלא
+Zyquora release notes
+```
+
+Save, type `Good`, press Space, then tap **Right Shift**. The first choice
+is `Good morning team`. Try `Zyq` before Space to find a project name even
+when the dictionary doesn't know it. Personal phrases can match from three
+letters of the first word, subject to your completion minimum. In Full mode
+they also work from the middle of a phrase, such as `יום הו`.
+
+Use up to 1,024 unique phrases, each with at least two words and at most 64
+characters. Use English letters or Hebrew letters per line with single spaces.
+Blank lines and lines starting with `#` are ignored. ReCast keeps the letters
+you typed and copies the remaining capitalization from your phrase.
+
+Longer matching context wins. Personal entries come before bundled entries
+for the same context. Abbreviations still take priority. Turning off **Suggest
+common phrases** hides both lists. Personal phrases stay in a local plain text
+file and appear only when you request completion. Avoid storing secrets.
+
+**Use initials.** For any saved phrase of three or more words, type the first
+letter of each word and tap **Right Shift** before Space. Try `gmt` for
+`good morning team`, `ZRN` for `Zyquora release notes` or `יהנ` for
+`יום הולדת נפלא`. A word suggestion may appear first. Tap again to cycle
+through matching phrases in list order. Initials preserve the saved spelling
+and capitalization. They never trigger automatic expansion. An abbreviation
+for the same letters takes priority.
+
+### Find phrases in a writing sample
+
+1. Open **Settings > Word rules > Personal phrases > Find phrases…**.
+2. Paste a sample of your own writing and choose **Analyze**. ReCast uses
+   only this sample. It does not collect text from your typing history.
+3. Review the counts and initials. Delete unwanted lines and edit the rest.
+   **Back to list** discards the sample or review and restores your draft.
+4. Choose **Add to list**. Check the combined list, reorder it if needed,
+   then choose **Save**. Only this last step writes the file.
+
+For example, paste these two lines into **Find phrases**.
+
+```text
+Weekly Project Update. The draft is ready.
+Weekly Project Update. The review is complete.
+```
+
+ReCast suggests `Weekly Project Update` with two occurrences. After saving,
+type `wpu` and tap **Right Shift** to try it. Undo restores `wpu`.
+
+The finder accepts up to 64 KiB of UTF-8. It ranks up to 20 phrases by
+frequency and length, requires two separate occurrences, and groups English
+capitalization variants under the first spelling. Candidates contain 2–12
+words and 7–64 characters. Line breaks, punctuation, changes of script and
+code spans break matches. The finder skips bundled phrases and, in the
+editor, phrases already in your draft. Review results for sensitive text.
+
+For a standalone report, run `recast --find-phrases < sample.txt`. The command
+reads only stdin and the built-in phrase list. It writes suggestions to stdout
+with counts and initials on comment lines. An empty result means nothing
+qualified. Paste selected lines into **Personal phrases** to keep them.
+
+### Abbreviations
 
 For abbreviations, add rules to `abbrev.txt`:
 
@@ -873,7 +1003,7 @@ and an accessible focused control. Application rules use the executable basename
 there; Hyprland, Sway, and X11 retain their existing application identifiers.
 After returning to an allowed app, finish the current word with Space/Enter to resume.
 
-The compact tray menu contains Status, Pause, Recent corrections, Language preference,
+The compact tray menu contains Status, Pause, Review draft, Recent corrections, Language preference,
 Settings, Help, and Quit. Status includes the current application mode, recovery details, and
 correction counts. **Pause correction** groups temporary pauses and **Disable until
 I enable it again**, which persists across restarts. The icon distinguishes active,
@@ -890,8 +1020,9 @@ silent. `--status` exposes the same status from the running process.
 
 Open **Settings** in the tray/menubar and select the **Word rules** section, or
 expand **Settings > Word rules** in the Linux control window.
-Choose **Ignored words**, **Learned exceptions**, or **Abbreviations**. Add or
-remove words one per line; write abbreviations as `shortcut = expansion`.
+Choose **Ignored words**, **Learned exceptions**, **Abbreviations**, or
+[**Personal phrases**](#personal-phrases). Enter one word or phrase per line.
+Write abbreviations as `shortcut = expansion`.
 Learned exceptions shows legacy saved exceptions; new undos never add entries. Single-undo
 session exceptions are not listed. Other lists still apply when you remove a word.
 

@@ -173,3 +173,33 @@ fn disabling_phrases_ends_direct_cycling_but_keeps_undo() {
     s.finish();
     assert_eq!(s.text(), "please ");
 }
+
+#[test]
+fn discover_review_and_complete_by_initials_then_undo() {
+    if !isolated() {
+        return;
+    }
+    let mut editor = crate::complete::RuleEditor::open(crate::complete::RuleKind::Phrases).unwrap();
+    assert!(!editor.act(2).unwrap());
+    editor.text = "Weekly Project Update. Weekly Project Update. sentinelquartz.".into();
+    assert!(!editor.act(0).unwrap());
+    assert!(!editor.act(0).unwrap());
+    assert_eq!(editor.text, "Weekly Project Update");
+    assert!(editor.act(0).unwrap());
+    let s = Session::new();
+    s.type_text("wpu");
+    for _ in 0..2 {
+        s.tap(Simulated::SHIFT_RIGHT);
+        s.pending();
+        s.finish();
+        if s.text() == "Weekly Project Update" {
+            break;
+        }
+    }
+    assert_eq!(s.text(), "Weekly Project Update");
+    s.undo();
+    s.pending();
+    s.finish();
+    assert_eq!(s.text(), "wpu");
+    assert_eq!(SIMULATED_LAYOUT.load(Ordering::SeqCst), 0);
+}

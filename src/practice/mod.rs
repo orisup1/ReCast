@@ -98,6 +98,9 @@ pub fn step(control: &AppControl, config: &Config) -> Step {
             Some(Recovery::Resume),
         );
     }
+    if control.draft_editing() {
+        return blocked("Leave the draft editor to resume practice.", None);
+    }
     if control.word_rules_open() {
         return blocked("Save or cancel the word editor to resume practice.", None);
     }

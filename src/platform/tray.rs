@@ -22,6 +22,26 @@ pub fn run(control: Arc<AppControl>) {
         use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
         event_loop.set_activation_policy(ActivationPolicy::Accessory);
     }
+    // AppKit routes Command-C/V/A through the application menu. A tray
+    // menu alone does not supply these actions to the focused NSTextView.
+    #[cfg(target_os = "macos")]
+    let editing_menu = {
+        let edit = Submenu::with_items(
+            "Edit",
+            true,
+            &[
+                &PredefinedMenuItem::undo(None),
+                &PredefinedMenuItem::redo(None),
+                &PredefinedMenuItem::separator(),
+                &PredefinedMenuItem::cut(None),
+                &PredefinedMenuItem::copy(None),
+                &PredefinedMenuItem::paste(None),
+                &PredefinedMenuItem::select_all(None),
+            ],
+        )
+        .expect("build native edit commands");
+        Menu::with_items(&[&Submenu::new("ReCast", true), &edit]).expect("build application menu")
+    };
     let proxy = event_loop.create_proxy();
     let menu = Menu::new();
     let health_menu = Submenu::new("Starting keyboard listener…", true);
@@ -59,6 +79,7 @@ pub fn run(control: Arc<AppControl>) {
         .append(&toggle_item)
         .expect("append enable control");
 
+    let review_item = MenuItem::new("Review draft…", true, None);
     let recent_item = MenuItem::new("Recent corrections…", true, None);
     let settings_item = MenuItem::new("Settings…", true, None);
     let preference_menu = Submenu::new("Language preference", true);
@@ -96,6 +117,7 @@ pub fn run(control: Arc<AppControl>) {
     menu.append(&pause_menu).expect("append pause");
     menu.append(&PredefinedMenuItem::separator())
         .expect("append separator");
+    menu.append(&review_item).expect("append draft review");
     menu.append(&recent_item).expect("append history");
     menu.append(&preference_menu)
         .expect("append language preference");
@@ -115,6 +137,7 @@ pub fn run(control: Arc<AppControl>) {
     let mut menu_resumes_app = false;
     let mut practice_window: Option<crate::practice::native::Window> = None;
     let mut preferences_window: Option<super::preferences::Window> = None;
+    let mut review_window: Option<crate::review::native::Window> = None;
     let mut history_window: Option<super::history::Window> = None;
     let mut log_window: Option<super::log_viewer::Window> = None;
     let mut practice_offered = false;
@@ -152,6 +175,12 @@ pub fn run(control: Arc<AppControl>) {
                 .is_some_and(|w| w.form.window.id() == *window_id)
             {
                 preferences_window = None;
+            }
+            if review_window
+                .as_ref()
+                .is_some_and(|w| w.form.window.id() == *window_id)
+            {
+                review_window = None;
             }
             if history_window
                 .as_ref()
@@ -243,6 +272,8 @@ pub fn run(control: Arc<AppControl>) {
             last_health_check = Instant::now();
         }
         if let Event::NewEvents(StartCause::Init) = event {
+            #[cfg(target_os = "macos")]
+            editing_menu.init_for_nsapp();
             if let Some(menu) = pending_menu.take() {
                 let state = super::tray_icon::state(&health);
                 #[allow(unused_mut)]
@@ -303,6 +334,16 @@ pub fn run(control: Arc<AppControl>) {
                     }
                 }
                 Err(error) => report_ui_error(&mut last_ui_error, error),
+            }
+        }
+        if let Some(window) = &mut review_window {
+            match window.update() {
+                Ok(true) => review_window = None,
+                Ok(false) => (),
+                Err(error) => {
+                    review_window = None;
+                    report_ui_error(&mut last_ui_error, error);
+                }
             }
         }
         if let Some(history) = &mut history_window {
@@ -435,6 +476,16 @@ pub fn run(control: Arc<AppControl>) {
                     ) {
                         Ok(window) => preferences_window = Some(window),
                         Err(error) => crate::notify::notify("Could not open Settings", &error),
+                    }
+                }
+            } else if event.id == *review_item.id() {
+                if let Some(window) = &review_window {
+                    window.form.show();
+                } else {
+                    match crate::review::native::Window::new(target, proxy.clone(), control.clone())
+                    {
+                        Ok(window) => review_window = Some(window),
+                        Err(error) => crate::notify::notify("Could not open draft review", &error),
                     }
                 }
             } else if event.id == *recent_item.id() {

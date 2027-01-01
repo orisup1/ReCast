@@ -379,3 +379,51 @@ Run `RECAST_MINUTE_SEED=2901 make impossible-minute` through seed 2910 for ten
 additional typing schedules. Omit the variable for the full 2,048-seed sweep.
 These checks exercise the engine, CLI and fixtures. Live keyboard permissions,
 screen readers and host editors still require native checks.
+
+## Personal phrase discovery
+
+1. In a test profile, open **Settings > Word rules > Personal phrases**.
+   Type `draft greeting` without saving. Choose **Find phrases…**, type a
+   unique sentence and choose **Analyze**. Check that the empty result keeps
+   the text editable. **Back to list** should restore the unsaved greeting.
+2. Choose **Find phrases…** again. Paste the sample below and analyze it.
+
+   ```text
+   Weekly Project Update. Private singleton.
+   Weekly Project Update.
+   יום הולדת נפלא
+   יום הולדת נפלא
+   ```
+
+3. Check for two suggestions with counts and initials. Delete one suggestion,
+   choose **Add to list** and check that only the retained phrase and the
+   original greeting appear. Undo in the editor must never reveal the sample.
+   Cancel. Reopen and confirm the original file has not changed.
+4. Repeat and save both suggestions. Check the file contains no count lines
+   or singleton. Type `wpu` and, separately, `יהנ` in their respective layouts.
+   Request completion before Space, cycle to the saved phrase, accept and undo.
+   Confirm exact initials and original layout return. Disable phrase
+   suggestions and verify neither saved phrase is offered.
+
+## Draft review
+
+1. Use default settings and a clean profile. Open **Review draft…** in the tray
+   or Linux control window. Type `akuo ` into the draft and verify the original
+   stays intact. Switch to a regular editor and confirm correction resumes.
+   Return, clear the field and choose **Try example**.
+2. Expect six unchecked changes on two pages. Check that `lnik` becomes
+   `link`, `recieve` becomes `receive`, `akuo guko` becomes `שלום עולם`,
+   `קישיר` becomes `קישור` and `goodmorning` becomes `good morning`.
+   Select only spelling. Confirm all three spelling changes across both
+   pages and no other changes. Clear spelling and select layout.
+3. On the second page, use **Locate** on the spacing change. Check the
+   highlighted word, then check the change and locate the full replacement.
+   Repeat with an emoji and blank lines at the start of the original.
+   Choose **Select all**, **Select none**, then copy the result by hand.
+   Verify punctuation, spacing, line breaks and the current layout.
+4. Resize to minimum dimensions. Navigate with Tab, including **Locate** and
+   the result field. Check that long suggestions remain inspectable in the
+   result. Choose **Edit original** and verify the original input returns.
+5. Review a long passage, cancel, then review a different draft. The previous
+   result must never replace the new review. Close while a review is running.
+   Reopen and verify the input is empty and live correction still works.

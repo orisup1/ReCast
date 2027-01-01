@@ -12,6 +12,26 @@ pub fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(Some(0)).collect()
 }
 
+pub(crate) unsafe fn read_text(field: HWND) -> Result<String, String> {
+    use winapi::um::errhandlingapi::{GetLastError, SetLastError};
+
+    if field.is_null() {
+        return Err("The editor is unavailable.".into());
+    }
+    SetLastError(0);
+    let len = GetWindowTextLengthW(field);
+    if len == 0 && GetLastError() != 0 {
+        return Err("Could not read the text.".into());
+    }
+    let mut buffer = vec![0u16; len as usize + 1];
+    SetLastError(0);
+    let read = GetWindowTextW(field, buffer.as_mut_ptr(), len + 1);
+    if read != len || (read == 0 && GetLastError() != 0) {
+        return Err("Could not read the complete text.".into());
+    }
+    String::from_utf16(&buffer[..read as usize])
+        .map_err(|_| "The text contains invalid Unicode.".into())
+}
 unsafe fn user32_function(name: &[u8]) -> FARPROC {
     GetProcAddress(
         GetModuleHandleW(wide("user32.dll").as_ptr()),
@@ -115,18 +135,19 @@ pub unsafe fn layout_rules(parent: HWND) {
             rect.right - 2 * gutter,
             (rect.bottom - px(152.0)).max(px(60.0)),
         ),
+        (102, gutter, rect.bottom - px(48.0), px(148.0), px(32.0)),
         (
             IDOK,
-            rect.right - px(204.0),
+            rect.right - px(268.0),
             rect.bottom - px(48.0),
-            px(88.0),
+            px(120.0),
             px(32.0),
         ),
         (
             IDCANCEL,
-            rect.right - px(104.0),
+            rect.right - px(136.0),
             rect.bottom - px(48.0),
-            px(88.0),
+            px(120.0),
             px(32.0),
         ),
     ] {
@@ -149,8 +170,11 @@ pub unsafe fn layout_rules(parent: HWND) {
         if !font.is_null() {
             let font_key = wide("ReCastDialogFont");
             let previous = GetPropW(parent, font_key.as_ptr());
-            for id in [100, 101, IDOK, IDCANCEL] {
-                SendMessageW(GetDlgItem(parent, id), WM_SETFONT, font as usize, 1);
+            for id in [100, 101, 102, IDOK, IDCANCEL] {
+                let child = GetDlgItem(parent, id);
+                if !child.is_null() {
+                    SendMessageW(child, WM_SETFONT, font as usize, 1);
+                }
             }
             SetPropW(parent, font_key.as_ptr(), font as _);
             SetPropW(parent, dpi_key.as_ptr(), dpi as usize as _);
@@ -295,6 +319,16 @@ unsafe extern "system" fn procedure(
             let _ = callback.proxy.send_event(());
         }
     }
+    // Classic multiline EDIT controls do not supply Ctrl+A on every
+    // Windows version. Handle the translated character only in text fields.
+    if message == WM_CHAR && w == 1 && GetKeyState(VK_CONTROL) < 0 {
+        let mut name = [0u16; 16];
+        let len = GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32);
+        if String::from_utf16_lossy(&name[..len as usize]).eq_ignore_ascii_case("edit") {
+            SendMessageW(hwnd, EM_SETSEL.into(), 0, -1);
+            return 0;
+        }
+    }
     if message == WM_KEYDOWN && w == VK_TAB as usize {
         let next = GetNextDlgTabItem(
             callback.parent,
@@ -430,14 +464,18 @@ impl Native {
                             ("COMBOBOX", WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST)
                         }
                         Kind::Input => ("EDIT", WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL),
-                        Kind::Text(_) => (
+                        Kind::Draft | Kind::Text(_) => (
                             "EDIT",
                             WS_TABSTOP
                                 | WS_BORDER
                                 | WS_VSCROLL
                                 | ES_MULTILINE
                                 | ES_AUTOVSCROLL
-                                | ES_READONLY,
+                                | if matches!(element.kind, Kind::Draft) {
+                                    ES_WANTRETURN
+                                } else {
+                                    ES_READONLY
+                                },
                         ),
                         _ => ("STATIC", SS_LEFT | SS_NOPREFIX),
                     };
@@ -492,7 +530,7 @@ impl Native {
                                 );
                             }
                         }
-                        Kind::Input | Kind::Text(_) => {
+                        Kind::Input | Kind::Draft | Kind::Text(_) => {
                             SendMessageW(child, EM_SETLIMITTEXT.into(), 1024 * 1024, 0);
                         }
                         _ => (),
@@ -598,6 +636,28 @@ impl Native {
             }
         }
     }
+    pub fn active(&self) -> bool {
+        unsafe { GetForegroundWindow() == self.parent }
+    }
+
+    pub fn select_text(&self, field: u16, start: usize, len: usize) {
+        if let Some((_, control)) = self.controls.iter().find(|(e, _)| e.id == field) {
+            unsafe {
+                SendMessageW(*control, EM_SETSEL.into(), start, (start + len) as isize);
+                SendMessageW(*control, EM_SCROLLCARET.into(), 0, 0);
+            }
+        }
+    }
+
+    pub fn draft(&self, field: u16) -> Result<String, String> {
+        let (_, handle) = self
+            .controls
+            .iter()
+            .find(|(e, _)| e.id == field && matches!(e.kind, Kind::Draft))
+            .ok_or("Draft field is unavailable.")?;
+        unsafe { read_text(*handle) }
+    }
+
     pub fn clear_input(&self, id: u16) {
         if let Some((_, control)) = self.controls.iter().find(|(element, _)| element.id == id) {
             unsafe {

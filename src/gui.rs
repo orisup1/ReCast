@@ -15,6 +15,7 @@ struct App {
     history_message: Option<Result<String, String>>,
     show_shortcuts: bool,
     rule_editor: Option<crate::complete::RuleEditor>,
+    review: Option<crate::review::linux::Window>,
     show_log: bool,
     health: String,
     show_practice: bool,
@@ -124,20 +125,29 @@ impl eframe::App for App {
             self.control.live_log.close();
         }
 
+        if let Some(window) = &mut self.review {
+            if !window.show(ctx, &self.control) {
+                self.review = None;
+            }
+        }
+
         if let Some(editor) = &mut self.rule_editor {
             let mut open = true;
             let mut done = false;
-            egui::Window::new(editor.kind.title())
+            let page = editor.title();
+            let field = egui::Id::new("word_rules_text");
+            egui::Window::new(page)
                 .open(&mut open)
                 .default_size([600.0, 420.0])
                 .show(ctx, |ui| {
-                    ui.label(editor.kind.hint());
+                    ui.label(editor.hint());
                     ui.label("Correction pauses while this editor is open.");
                     egui::ScrollArea::vertical()
                         .max_height(280.0)
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut editor.text)
+                                    .id(field)
                                     .desired_width(f32::INFINITY)
                                     .desired_rows(12),
                             );
@@ -146,21 +156,29 @@ impl eframe::App for App {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
                     ui.horizontal(|ui| {
-                        if ui.button("Save").clicked() {
-                            match editor.save() {
-                                Ok(()) => {
-                                    done = true;
-                                    self.error = None;
+                        for (index, label) in editor.buttons().iter().enumerate() {
+                            if ui.button(*label).clicked() {
+                                match editor.act(index) {
+                                    Ok(close) => {
+                                        done = close;
+                                        self.error = None;
+                                    }
+                                    Err(error) => self.error = Some(error),
                                 }
-                                Err(error) => self.error = Some(error),
+                                break;
                             }
-                        }
-                        if ui.button("Cancel").clicked() {
-                            done = true;
                         }
                     });
                 });
-            if done || !open {
+            if !open {
+                done = editor.act(1).unwrap_or(true);
+                self.error = None;
+            }
+            if done || page != editor.title() {
+                // Never restore a sample from Undo in another page or session.
+                egui::TextEdit::store_state(ctx, field, Default::default());
+            }
+            if done {
                 self.rule_editor = None;
                 self.preview = Default::default();
                 self.error = None;
@@ -263,6 +281,10 @@ impl eframe::App for App {
                     );
                 }
                 ui.separator();
+                if ui.add_enabled(self.review.is_none(), egui::Button::new("Review draft…")).clicked() {
+                    self.review = Some(Default::default());
+                    self.control.set_draft_editing(true);
+                }
                 let history = self.control.history();
                 egui::CollapsingHeader::new(format!("Recent corrections ({})", history.len())).id_source("recent_corrections").show(ui, |ui| {
                     ui.label("Expand a correction to inspect why it changed.");
@@ -512,6 +534,7 @@ pub fn run(control: Arc<AppControl>) -> Result<(), eframe::Error> {
                 history_message: None,
                 show_shortcuts: false,
                 rule_editor: None,
+                review: None,
                 show_log: false,
                 health: "Starting…".into(),
                 show_practice: false,

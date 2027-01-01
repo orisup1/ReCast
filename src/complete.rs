@@ -28,6 +28,7 @@
 //! It also owns the session [`suppress`] list: the words an undo
 //! has taken back, which nothing may correct again until restart.
 
+pub(crate) mod discovery;
 pub(crate) mod phrases;
 
 use std::borrow::Cow;
@@ -1611,6 +1612,13 @@ fn reload_rules(read: impl Fn(&str) -> std::io::Result<Option<String>>) -> Resul
             }
         };
         match kind {
+            RuleKind::Phrases => match phrases::parse(&text) {
+                Ok(index) => replace_rules(phrases::live(), index),
+                Err(error) => failures.push((
+                    name,
+                    std::io::Error::new(std::io::ErrorKind::InvalidData, error),
+                )),
+            },
             RuleKind::Abbreviations => {
                 replace_rules(abbreviations(), parse_abbreviations(&text));
             }
@@ -1708,7 +1716,7 @@ pub fn list_counts() -> (usize, usize, usize) {
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The files this watches, and the only ones the user is meant to edit.
-const WATCHED: [&str; 3] = ["abbrev.txt", "ignore.txt", LEARNED_FILE];
+const WATCHED: [&str; 4] = ["phrases.txt", "abbrev.txt", "ignore.txt", LEARNED_FILE];
 
 /// Watch user word rule files and reload them in place.
 ///
@@ -4119,20 +4127,27 @@ mod watch_tests {
     }
 }
 
-/// The three lists users can review without finding their configuration folder.
+/// The lists users can review without finding their configuration folder.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RuleKind {
     Ignored,
     Learned,
     Abbreviations,
+    Phrases,
 }
 
 impl RuleKind {
-    pub const ALL: [Self; 3] = [Self::Ignored, Self::Learned, Self::Abbreviations];
+    pub const ALL: [Self; 4] = [
+        Self::Ignored,
+        Self::Learned,
+        Self::Abbreviations,
+        Self::Phrases,
+    ];
     pub fn title(self) -> &'static str {
         match self {
             Self::Ignored => "Ignored words",
             Self::Learned => "Learned exceptions",
+            Self::Phrases => "Personal phrases",
             Self::Abbreviations => "Abbreviations",
         }
     }
@@ -4140,6 +4155,7 @@ impl RuleKind {
         match self {
             Self::Ignored => "One word per line. Add a word to skip spelling fixes for it. Remove it to allow spelling fixes again.",
             Self::Learned => "Saved exceptions, one word per line. Undo no longer adds exceptions. Remove a word to allow correction, or add one to protect it.",
+            Self::Phrases => "One English or Hebrew phrase per line, up to 64 characters. Type gmt and request completion for good morning team.",
             Self::Abbreviations => "One shortcut = expansion per line. Example: btw = by the way",
         }
     }
@@ -4147,12 +4163,20 @@ impl RuleKind {
         match self {
             Self::Ignored => "ignore.txt",
             Self::Learned => LEARNED_FILE,
+            Self::Phrases => "phrases.txt",
             Self::Abbreviations => "abbrev.txt",
         }
     }
 }
 
+enum RulePage {
+    List,
+    Sample { draft: String },
+    Review { draft: String },
+}
+
 pub struct RuleEditor {
+    page: RulePage,
     pub kind: RuleKind,
     pub text: String,
     original: Option<String>,
@@ -4183,15 +4207,96 @@ impl RuleEditor {
             contents.to_owned()
         };
         Ok(Self {
+            page: RulePage::List,
             kind,
             text,
             original,
         })
     }
 
+    pub fn title(&self) -> &'static str {
+        match self.page {
+            RulePage::List => self.kind.title(),
+            RulePage::Sample { .. } => "Find phrases",
+            RulePage::Review { .. } => "Review phrases",
+        }
+    }
+
+    pub fn hint(&self) -> &'static str {
+        match self.page {
+            RulePage::List => self.kind.hint(),
+            RulePage::Sample { .. } => "Paste a writing sample up to 64 KiB. ReCast looks for repeated English and Hebrew phrases locally and discards the sample after analysis.",
+            RulePage::Review { .. } => "Delete unwanted phrases or edit the wording. Lines starting with # are skipped. Review your list before saving.",
+        }
+    }
+
+    pub fn buttons(&self) -> &'static [&'static str] {
+        match self.page {
+            RulePage::List if self.kind == RuleKind::Phrases => {
+                &["Save", "Cancel", "Find phrases…"]
+            }
+            RulePage::List => &["Save", "Cancel"],
+            RulePage::Sample { .. } => &["Analyze", "Back to list"],
+            RulePage::Review { .. } => &["Add to list", "Back to list"],
+        }
+    }
+
+    /// Returns true only when the editor should close. Keep the unsaved
+    /// list and its original file snapshot intact across both extra pages.
+    pub fn act(&mut self, button: usize) -> Result<bool, String> {
+        match (&self.page, button) {
+            (RulePage::List, 0) => return self.save().map(|()| true),
+            (RulePage::List, 2) if self.kind == RuleKind::Phrases => {
+                phrases::personal_entries(&self.text)?;
+                self.page = RulePage::Sample {
+                    draft: std::mem::take(&mut self.text),
+                };
+            }
+            (RulePage::Sample { draft }, 0) => {
+                let review = discovery::find(&self.text, draft)?;
+                if review.is_empty() {
+                    return Err("No new repeated phrases found. Try a longer sample with a phrase used at least twice.".into());
+                }
+                self.text = review;
+                self.page = RulePage::Review {
+                    draft: draft.clone(),
+                };
+            }
+            (RulePage::Review { draft }, 0) => {
+                let mut merged = draft.clone();
+                let newline = if draft.contains("\r\n") { "\r\n" } else { "\n" };
+                let additions = phrases::personal_entries(&self.text)?;
+                if additions.is_empty() {
+                    return Err("Keep at least one phrase or choose Back to list.".into());
+                }
+                for phrase in additions {
+                    if !merged.is_empty() && !merged.ends_with('\n') {
+                        merged.push_str(newline);
+                    }
+                    merged.push_str(phrase);
+                }
+                phrases::personal_entries(&merged).map_err(|e| format!("Combined list: {e}"))?;
+                self.text = merged;
+                self.page = RulePage::List;
+            }
+            (RulePage::Sample { draft } | RulePage::Review { draft }, _) => {
+                self.text = draft.clone();
+                self.page = RulePage::List;
+            }
+            _ => return Ok(true),
+        }
+        Ok(false)
+    }
+
     pub fn save(&mut self) -> Result<(), String> {
+        if !matches!(self.page, RulePage::List) {
+            return Err("Return to the phrase list before saving.".into());
+        }
         // Validate before touching either disk or the live tables. Existing
         // file parsers remain forgiving of hand-written files.
+        let phrase_index = (self.kind == RuleKind::Phrases)
+            .then(|| phrases::parse(&self.text))
+            .transpose()?;
         for (index, line) in self.text.lines().enumerate() {
             if line.contains('\0') {
                 return Err(format!("Line {}: remove the NUL character", index + 1));
@@ -4203,7 +4308,9 @@ impl RuleEditor {
             if self.kind == RuleKind::Abbreviations {
                 abbreviation_parts(line)
                     .map_err(|reason| format!("Line {}: {reason}", index + 1))?;
-            } else if line.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            } else if self.kind != RuleKind::Phrases
+                && line.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
                 return Err(format!("Line {}: enter one word without spaces", index + 1));
             }
         }
@@ -4218,6 +4325,11 @@ impl RuleEditor {
                 .map_err(|e| format!("Could not save word rules: {e}"))
         };
         let text = match self.kind {
+            RuleKind::Phrases => {
+                write(&self.text)?;
+                replace_rules(phrases::live(), phrase_index.unwrap());
+                self.text.clone()
+            }
             RuleKind::Ignored => {
                 let old = parse_ignore_list(previous.unwrap_or_default());
                 let words = parse_ignore_list(&self.text);
@@ -4292,6 +4404,23 @@ mod rule_editor_tests {
         assert_eq!(expand("btw").as_deref(), Some("by the way"));
 
         let stamps = poll_once(None);
+        let mut editor = RuleEditor::open(RuleKind::Phrases).unwrap();
+        editor.text = "good morning team\nיום הולדת נפלא".into();
+        editor.save().unwrap();
+        assert_eq!(phrases::personal_count(), 2);
+        editor.text.push_str("\ninvalid");
+        assert!(editor.save().unwrap_err().contains("Line 3"));
+        let path = dir.join("phrases.txt");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "good morning team\nיום הולדת נפלא"
+        );
+        std::fs::write(&path, "broken").unwrap();
+        assert!(try_reload_user_files().unwrap_err().contains("Line 1"));
+        assert_eq!(phrases::personal_count(), 2);
+        std::fs::remove_file(path).unwrap();
+        try_reload_user_files().unwrap();
+        assert_eq!(phrases::personal_count(), 0);
         let modified = std::fs::metadata(&ignore).unwrap().modified().unwrap();
         std::fs::write(&ignore, "recieve\nadditional\n").unwrap();
         std::fs::File::options()
@@ -4325,7 +4454,7 @@ mod rule_editor_tests {
         assert!(learned("hostname"));
         suppress("recieve");
 
-        for path in [&ignore, &abbrev, &learned_path] {
+        for path in [&ignore, &abbrev, &learned_path, &dir.join("phrases.txt")] {
             std::fs::write(path, [0xff]).unwrap();
         }
         let error = try_reload_user_files().unwrap_err();
@@ -4339,6 +4468,7 @@ mod rule_editor_tests {
         assert_eq!(expand("btw").as_deref(), Some("by the way"));
         assert!(learned("recieve"));
 
+        std::fs::remove_file(dir.join("phrases.txt")).unwrap();
         std::fs::write(&ignore, "keybord\n").unwrap();
         let error = reload_rules(|name| {
             // Even a slow read must leave all live tables available to typing.

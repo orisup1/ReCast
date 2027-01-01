@@ -288,6 +288,28 @@ pub fn preview(
     {
         return Err("Enter one word, optionally with trailing punctuation.".into());
     }
+    let (phrase, run) = context.map_or_else(
+        || (PhraseContext::default(), Run::default()),
+        preceding_context,
+    );
+    let result = decision(word, current, run, context.map(|_| &phrase))?;
+    Ok((result.after, result.reason.to_string(), result.details))
+}
+
+pub(crate) struct Decision {
+    pub after: String,
+    pub rule: Option<&'static str>,
+    reason: &'static str,
+    details: String,
+}
+
+/// Pure planner shared by single-word preview and whole-draft review.
+pub(crate) fn decision(
+    word: &str,
+    current: Language,
+    run: Run,
+    phrase: Option<&PhraseContext>,
+) -> Result<Decision, String> {
     let keys: Vec<_> = word
         .chars()
         .map(|c| {
@@ -295,10 +317,6 @@ pub fn preview(
                 .ok_or_else(|| format!("Unsupported character {c:?} for this layout"))
         })
         .collect::<Result<_, _>>()?;
-    let (phrase, run) = context.map_or_else(
-        || (PhraseContext::default(), Run::default()),
-        preceding_context,
-    );
     let result = dictionary::check_and_correct_in_context(
         &keys,
         |k| Some(k.0),
@@ -309,7 +327,7 @@ pub fn preview(
         dictionary::he_dict(),
         Some(current),
         false,
-        context.map(|_| &phrase),
+        phrase,
         |_| crate::layout::LayoutSwitch::Switched,
     );
     let after = match result.fix {
@@ -323,7 +341,12 @@ pub fn preview(
             | Fix::Suffix { text, .. },
         ) => text,
     };
-    Ok((after, result.reason.to_string(), result.details))
+    Ok(Decision {
+        after,
+        rule: result.rule,
+        reason: result.reason,
+        details: result.details,
+    })
 }
 
 fn preceding_context(text: &str) -> (PhraseContext, Run) {

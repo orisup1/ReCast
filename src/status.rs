@@ -406,6 +406,12 @@ fn diagnostics(control: Option<&AppControl>) -> String {
         None => writeln!(out, "  config.toml:    (none — no OS config directory)").unwrap(),
     }
     let (abbrevs, ignored, learned) = complete::list_counts();
+    writeln!(
+        out,
+        "  phrases.txt:    {} personal phrase(s)",
+        complete::phrases::personal_count()
+    )
+    .unwrap();
     writeln!(out, "  abbrev.txt:     {abbrevs} abbreviation(s)").unwrap();
     writeln!(out, "  ignore.txt:     {ignored} word(s)").unwrap();
     writeln!(out, "  learned.txt:    {learned} saved legacy exception(s)").unwrap();

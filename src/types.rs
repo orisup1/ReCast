@@ -568,6 +568,7 @@ pub struct AppControl {
     pub listener_ready: AtomicBool,
     pub practice_open: AtomicBool,
     word_rules_open: AtomicBool,
+    draft_editing: AtomicBool,
     on_capture_change: OnceLock<Box<dyn Fn(CaptureChange) + Send + Sync>>,
     pub practice_stage: std::sync::atomic::AtomicU8,
     enabled: AtomicBool,
@@ -601,6 +602,7 @@ impl AppControl {
             listener_ready: AtomicBool::new(false),
             practice_open: AtomicBool::new(false),
             word_rules_open: AtomicBool::new(false),
+            draft_editing: AtomicBool::new(false),
             on_capture_change: OnceLock::new(),
             practice_stage: std::sync::atomic::AtomicU8::new(0),
             enabled: AtomicBool::new(true),
@@ -651,8 +653,18 @@ impl AppControl {
         }
     }
 
+    pub(crate) fn draft_editing(&self) -> bool {
+        self.draft_editing.load(Ordering::Relaxed)
+    }
+
     pub fn word_rules_open(&self) -> bool {
-        self.word_rules_open.load(Ordering::Relaxed)
+        self.word_rules_open.load(Ordering::Relaxed) || self.draft_editing()
+    }
+
+    pub(crate) fn set_draft_editing(&self, active: bool) {
+        if !self.draft_editing.swap(active, Ordering::Relaxed) && active {
+            self.cancel_capture(CaptureChange::Interrupt);
+        }
     }
 
     pub fn set_word_rules_open(&self, open: bool) {

@@ -181,13 +181,23 @@ impl Native {
                             }
                             (menu, menu)
                         }
-                        Kind::Text(_) => {
+                        Kind::Text(_) | Kind::Draft => {
                             let scroll: id = msg_send![class!(NSScrollView), alloc];
                             let scroll: id = msg_send![scroll, initWithFrame: frame];
                             let _: () = msg_send![scroll, setHasVerticalScroller: YES];
                             let text: id = msg_send![class!(NSTextView), alloc];
                             let text: id = msg_send![text, initWithFrame: frame];
-                            let _: () = msg_send![text, setEditable: NO];
+                            let draft = matches!(element.kind, Kind::Draft);
+                            let _: () = msg_send![text, setEditable: if draft { YES } else { NO }];
+                            if draft {
+                                let _: () =
+                                    msg_send![text, setAutomaticSpellingCorrectionEnabled: NO];
+                                let _: () = msg_send![text, setAutomaticTextReplacementEnabled: NO];
+                                let _: () =
+                                    msg_send![text, setAutomaticQuoteSubstitutionEnabled: NO];
+                                let _: () =
+                                    msg_send![text, setAutomaticDashSubstitutionEnabled: NO];
+                            }
                             let _: () = msg_send![text, setRichText: NO];
                             let _: () = msg_send![text, setSelectable: YES];
                             let _: () = msg_send![text, setVerticallyResizable: YES];
@@ -227,6 +237,7 @@ impl Native {
                     // stays stable as the displayed text changes.
                     let name = match element.kind {
                         Kind::Text(name) => Some(name),
+                        Kind::Draft => Some("Draft to review"),
                         Kind::Input | Kind::Choice(..) => Some(element.text.as_str()),
                         _ => None,
                     };
@@ -266,6 +277,7 @@ impl Native {
                                 | Kind::Check(_)
                                 | Kind::Choice(..)
                                 | Kind::Input
+                                | Kind::Draft
                                 | Kind::Text(_)
                         )
                     })
@@ -285,7 +297,7 @@ impl Native {
                 if moved {
                     let _: () = msg_send![control.view, setFrame: frame];
                 }
-                if moved && matches!(element.kind, Kind::Text(_)) {
+                if moved && matches!(element.kind, Kind::Text(_) | Kind::Draft) {
                     let content: NSSize = msg_send![control.view, contentSize];
                     let previous: NSRect = msg_send![control.value, frame];
                     let _: () = msg_send![control.value, setFrameSize: NSSize::new(content.width, previous.size.height.max(content.height))];
@@ -297,7 +309,7 @@ impl Native {
                             let _: () = msg_send![control.value, setTitle: text];
                         }
                         Kind::Choice(..) => (),
-                        Kind::Text(_) => {
+                        Kind::Text(_) | Kind::Draft => {
                             let _: () = msg_send![control.value, setString: text];
                         }
                         _ => {
@@ -389,6 +401,33 @@ impl Native {
             }
         }
     }
+    pub fn select_text(&self, field: u16, start: usize, len: usize) {
+        if let Some(control) = self.controls.iter().find(|c| c.element.id == field) {
+            unsafe {
+                let range = cocoa::foundation::NSRange::new(start as _, len as _);
+                let _: () = msg_send![control.value, setSelectedRange: range];
+                let _: () = msg_send![control.value, scrollRangeToVisible: range];
+            }
+        }
+    }
+
+    pub fn draft(&self, field: u16) -> Result<String, String> {
+        let control = self
+            .controls
+            .iter()
+            .find(|c| c.element.id == field && matches!(c.element.kind, Kind::Draft))
+            .ok_or("Draft field is unavailable.")?;
+        unsafe {
+            let value: id = msg_send![control.value, string];
+            let bytes: *const std::ffi::c_char = msg_send![value, UTF8String];
+            if bytes.is_null() {
+                return Err("Could not read the draft.".into());
+            }
+            let bytes = std::slice::from_raw_parts(bytes.cast::<u8>(), value.len());
+            String::from_utf8(bytes.to_vec()).map_err(|_| "Invalid draft text.".into())
+        }
+    }
+
     pub fn clear_input(&self, id: u16) {
         if let Some(control) = self.controls.iter().find(|c| c.element.id == id) {
             unsafe {

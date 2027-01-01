@@ -892,6 +892,8 @@ fn cli_reports_version_help_and_bad_options() {
 #[test]
 fn standalone_commands_reject_other_flags_in_either_order() {
     for (command, extra) in [
+        ("--find-phrases", "--stop"),
+        ("--review", "--stop"),
         ("--status", "--unknown-check"),
         ("--version", "--unknown-check"),
         ("-h", "--unknown-check"),
@@ -1472,6 +1474,16 @@ fn completion_preview_uses_the_requested_position_layout_and_context() {
         );
         String::from_utf8(result.stdout).unwrap()
     };
+    for (lang, prior, prefix, phrase) in [
+        ("en", "looking", "for", "forward to it"),
+        ("he", "יום", "הו", "הולדת שמח"),
+    ] {
+        let args = ["--complete", prefix, "--layout", lang, "--context", prior];
+        let choices = run(&args, &[]);
+        assert!(choices.contains(phrase), "{choices}");
+        assert!(!run(&args, &[("RECAST_PHRASE_COMPLETION", "0")]).contains(phrase));
+        assert!(!run(&args[..4], &[]).contains(phrase));
+    }
     let good = ["--complete", "Good", "--layout", "en", "--after-space"];
     let before = run(&good[..4], &[]);
     let after = run(&good, &[]);
@@ -1539,7 +1551,41 @@ fn completion_preview_uses_the_requested_position_layout_and_context() {
         };
         assert!(!dir.join("personal").exists());
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("abbrev.txt"), "good = custom answer\n").unwrap();
+        std::fs::write(
+            dir.join("phrases.txt"),
+            "good morning team\nZyquora release notes\nיום הולדת נפלא",
+        )
+        .unwrap();
+        assert!(run(&good, &[]).contains("1. \"Good morning team\""));
+        assert!(
+            run(&["--complete", "Zyq", "--layout", "en"], &[]).contains("Zyquora release notes")
+        );
+        assert!(run(
+            &["--complete", "הו", "--layout", "he", "--context", "יום"],
+            &[]
+        )
+        .contains("הולדת נפלא"));
+        assert!(!run(&good, &[("RECAST_PHRASE_COMPLETION", "0")]).contains("morning team"));
+        for (key, layout, expected) in [
+            ("gmt", "en", "good morning team"),
+            ("(ZRN!)", "en", "(Zyquora release notes!)"),
+            ("יהנ", "he", "יום הולדת נפלא"),
+        ] {
+            let args = ["--complete", key, "--layout", layout];
+            let choices = run(&args, &[]);
+            assert!(choices.contains(expected), "{choices}");
+            assert!(!run(&args, &[("RECAST_PHRASE_COMPLETION", "0")]).contains(expected));
+        }
+        std::fs::write(
+            dir.join("abbrev.txt"),
+            "good = custom answer\ngmt = custom time\n",
+        )
+        .unwrap();
+        let initials = run(&["--complete", "gmt", "--layout", "en"], &[]);
+        assert!(
+            initials.contains("custom time") && !initials.contains("morning team"),
+            "{initials}"
+        );
         let custom = run(&good, &[]);
         assert!(custom.contains("1. \"Custom answer\""), "{custom}");
         assert!(!custom.contains("Good morning"));
@@ -1573,5 +1619,113 @@ fn completion_preview_rejects_ambiguous_or_unsupported_requests() {
             .unwrap();
         assert_eq!(result.status.code(), Some(2), "{args:?}");
         assert!(result.stdout.is_empty());
+    }
+}
+
+#[test]
+fn phrase_discovery_is_read_only_and_rejects_bad_input_before_output() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let run = |input: &[u8]| {
+        let mut child = fixture_command(env!("CARGO_BIN_EXE_recast"), home.path())
+            .arg("--find-phrases")
+            .env("RECAST_PERSONAL", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let out = run("Release notes ready. Release notes ready. Private content.".as_bytes());
+    assert!(out.status.success() && out.stderr.is_empty());
+    assert_eq!(
+        out.stdout,
+        "# 2 occurrences · initials rnr\nRelease notes ready\n".as_bytes()
+    );
+    let empty = run(b"Nothing repeated.");
+    assert!(empty.status.success() && empty.stdout.is_empty());
+    for input in [vec![0xff], vec![0], vec![b'x'; 65537]] {
+        let failure = run(&input);
+        assert!(!failure.status.success() && failure.stdout.is_empty());
+    }
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn draft_review_round_trip_skips_rules_and_never_writes_source_or_learning() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let home = tempfile::tempdir().unwrap();
+    let report = home.path().join("review.tsv");
+    let run = |flag: &str, input: &[u8]| {
+        let mut child = fixture_command(env!("CARGO_BIN_EXE_recast"), home.path())
+            .arg(flag)
+            .args((flag == "--review-apply").then_some(&report))
+            .env("RECAST_PERSONAL", "1")
+            .env("RECAST_RULE_STATS", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let draft = "🙂 (akuo)\t“recieve!”\r\ngoodmorning. שלחתי לך קישיר.".as_bytes();
+    let result = run("--review", draft);
+    assert!(result.status.success() && result.stderr.is_empty());
+    assert_eq!(std::fs::read_dir(home.path()).unwrap().count(), 0);
+    let rows = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(rows.lines().count(), 5, "{rows}");
+    std::fs::write(&report, &rows).unwrap();
+    let applied = run("--review-apply", draft);
+    assert!(applied.status.success() && applied.stderr.is_empty());
+    assert_eq!(
+        applied.stdout,
+        "🙂 (שלום)\t“receive!”\r\ngood morning. שלחתי לך קישור.".as_bytes()
+    );
+    let subset = rows
+        .lines()
+        .filter(|s| !s.ends_with("spelling"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(&report, subset).unwrap();
+    assert_eq!(
+        run("--review-apply", draft).stdout,
+        "🙂 (שלום)\t“recieve!”\r\ngood morning. שלחתי לך קישיר.".as_bytes()
+    );
+    std::fs::write(&report, rows.replace("receive", "forged")).unwrap();
+    let failed = run("--review-apply", draft);
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    for input in [vec![0xff], vec![0], vec![b'x'; 65537]] {
+        let failed = run("--review", &input);
+        assert!(!failed.status.success() && failed.stdout.is_empty());
+    }
+    #[cfg(unix)]
+    {
+        let dir = if cfg!(target_os = "macos") {
+            home.path().join("Library/Application Support/recast")
+        } else {
+            home.path().join("recast")
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("ignore.txt"), "akuo\n").unwrap();
+        std::fs::write(dir.join("abbrev.txt"), "recieve = private expansion\n").unwrap();
+        std::fs::write(dir.join("config.toml"), "split = false\nspell = false\n").unwrap();
+        let protected = run("--review", draft);
+        assert!(protected.status.success());
+        assert_eq!(
+            String::from_utf8(protected.stdout).unwrap().lines().count(),
+            1
+        );
+        std::fs::write(&report, &rows).unwrap();
+        let stale = run("--review-apply", draft);
+        assert!(!stale.status.success() && stale.stdout.is_empty());
+        assert!(!dir.join("personal").exists());
     }
 }

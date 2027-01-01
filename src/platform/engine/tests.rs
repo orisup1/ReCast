@@ -3068,6 +3068,26 @@ fn layout_queries_leave_the_engine_available_for_input_cancellation() {
 }
 
 #[test]
+fn review_input_interrupts_capture_and_respects_other_open_editors() {
+    let s = Session::new();
+    s.type_text("aku");
+    assert!(!s.engine.lock().keys.is_empty());
+    let control = &s.engine.control;
+    control.set_draft_editing(true);
+    s.type_text("o recieve ");
+    s.tap(Simulated::SHIFT_RIGHT);
+    assert!(s.engine.lock().keys.is_empty());
+    assert!(s.engine.lock().word_checks.is_empty());
+    assert!(!s.engine.lock().is_replacing);
+    control.set_word_rules_open(true);
+    control.set_draft_editing(false);
+    assert!(control.word_rules_open());
+    control.set_word_rules_open(false);
+    s.type_text("ak");
+    assert_eq!(s.engine.lock().keys.len(), 2);
+}
+
+#[test]
 fn word_rule_editor_preserves_physical_modifiers_without_arming_gestures() {
     let s = Session::new();
     s.engine.control.set_word_rules_open(true);

@@ -305,6 +305,9 @@ fn status_summary<P: engine::Platform>(
     if !control.is_switched_on() {
         return "Disabled until you enable it — choose Enable correction in Settings or the tray. This setting survives restarts.".into();
     }
+    if control.draft_editing() {
+        return "Paused while editing a draft — switch windows or start review to resume.".into();
+    }
     if control.word_rules_open() {
         return "Paused while editing word rules — save or cancel the editor to resume.".into();
     }
